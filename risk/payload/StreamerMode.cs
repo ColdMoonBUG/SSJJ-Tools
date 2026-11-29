@@ -114,7 +114,13 @@ namespace SsjjRisk
         private static PropertyInfo _pConnectPlayerName;
 
         // Contexts 反射缓存（实时切换开关 & 退出还原内存昵称 + VipLevels 同步）
-        private static bool _contextsResolved;
+        private static readonly object _contextsLock = new object();
+        private static volatile bool _contextsResolved;
+        private static int _lastScoreSyncTick;
+        private static bool _scoreSyncAttempted;
+        private static bool _scoreIdWaitLogged;
+        private static bool _scoreSyncedLogged;
+        private static int _lastScoreLogTick;
         private static PropertyInfo _pContextsShared;
         private static PropertyInfo _pPlayerCtx;
         private static PropertyInfo _pMyPlayerEntity;
@@ -322,6 +328,17 @@ namespace SsjjRisk
                 {
                     SetString(current, _pEntityPlayerName, fake);
                 }
+                // 计分信息可能早于本机玩家 ID 到达；在本机实体更新时补一次已有条目。
+                // 在游戏线程执行并节流，避免后台线程并发访问游戏集合。
+                int now = Environment.TickCount;
+                if (!_scoreSyncAttempted || unchecked(now - _lastScoreSyncTick) < 0 ||
+                    unchecked(now - _lastScoreSyncTick) >= 500)
+                {
+                    _scoreSyncAttempted = true;
+                    _lastScoreSyncTick = now;
+                    EnsureContextsReflection();
+                    UpdateBattleRoomScoreName(fake);
+                }
                 EnsureVipLevelSynced(fake);
             }
             else if (!string.IsNullOrEmpty(_realLocalName) &&
@@ -448,6 +465,11 @@ namespace SsjjRisk
 
             int localId = WeaponSwapper.GetLocalPlayerId();
             if (localId <= 0) return;
+
+            // 增量包未携带名字时原处理器会从旧条目继承；先同步旧条目，
+            // 防止首次计分包早于本机 ID 时遗留的原名继续传播。
+            EnsureContextsReflection();
+            UpdateBattleRoomScoreName(_fakeName);
 
             IList list = _pAllKillList.GetValue(data, null) as IList;
             if (list == null || list.Count == 0) return;
@@ -849,7 +871,16 @@ namespace SsjjRisk
             if (all == null || all.Count == 0) return;
 
             int localId = WeaponSwapper.GetLocalPlayerId();
-            if (localId <= 0) return;
+            if (localId <= 0)
+            {
+                if (!_scoreIdWaitLogged)
+                {
+                    _scoreIdWaitLogged = true;
+                    Loader.Log("[streamer] Tab 本机 ID 尚未就绪，等待后续同步");
+                }
+                return;
+            }
+            _scoreIdWaitLogged = false;
 
             for (int i = 0; i < all.Count; i++)
             {
@@ -859,7 +890,18 @@ namespace SsjjRisk
                 if (_pOneKillId == null || _pOneKillName == null) return;
                 if (GetInt(item, _pOneKillId) == localId)
                 {
-                    SetString(item, _pOneKillName, targetName);
+                    bool changed = !string.Equals(GetString(item, _pOneKillName), targetName,
+                                                  StringComparison.Ordinal);
+                    if (changed) SetString(item, _pOneKillName, targetName);
+                    int now = Environment.TickCount;
+                    int sinceLog = unchecked(now - _lastScoreLogTick);
+                    if ((!_scoreSyncedLogged || (changed && (sinceLog < 0 || sinceLog >= 10000))) &&
+                        string.Equals(GetString(item, _pOneKillName), targetName, StringComparison.Ordinal))
+                    {
+                        _scoreSyncedLogged = true;
+                        _lastScoreLogTick = now;
+                        Loader.Log("[streamer] Tab 本机计分条目已同步（无昵称内容）");
+                    }
                     break;
                 }
             }
@@ -1078,28 +1120,40 @@ namespace SsjjRisk
         private static void EnsureContextsReflection()
         {
             if (_contextsResolved) return;
-            _contextsResolved = true;
-            try
+            lock (_contextsLock)
             {
-                Type tCtx = FindType("Contexts", "Contexts");
-                if (tCtx == null) return;
-                _pContextsShared = tCtx.GetProperty("sharedInstance", All);
-                _pPlayerCtx = tCtx.GetProperty("player", All);
-                if (_pPlayerCtx != null)
-                    _pMyPlayerEntity = _pPlayerCtx.PropertyType.GetProperty("myPlayerEntity", All);
-
-                _pBattleRoomCtx = tCtx.GetProperty("battleRoom", All);
-                if (_pBattleRoomCtx != null)
+                if (_contextsResolved) return;
+                try
                 {
-                    _pPlayerInfo = _pBattleRoomCtx.PropertyType.GetProperty("playerInfo", All);
-                    if (_pPlayerInfo != null)
-                    {
-                        _fPlayerInfoAll = _pPlayerInfo.PropertyType.GetField("All", All);
-                        _fPlayerInfoVipLevels = _pPlayerInfo.PropertyType.GetField("VipLevels", All);
-                    }
+                    Type tCtx = FindType("Contexts", "Contexts");
+                    if (tCtx == null) return;
+                    PropertyInfo shared = tCtx.GetProperty("sharedInstance", All);
+                    PropertyInfo player = tCtx.GetProperty("player", All);
+                    PropertyInfo myPlayer = player == null ? null :
+                        player.PropertyType.GetProperty("myPlayerEntity", All);
+                    PropertyInfo battleRoom = tCtx.GetProperty("battleRoom", All);
+                    PropertyInfo playerInfo = battleRoom == null ? null :
+                        battleRoom.PropertyType.GetProperty("playerInfo", All);
+                    FieldInfo all = playerInfo == null ? null :
+                        playerInfo.PropertyType.GetField("All", All);
+                    FieldInfo vipLevels = playerInfo == null ? null :
+                        playerInfo.PropertyType.GetField("VipLevels", All);
+                    if (shared == null || player == null || myPlayer == null ||
+                        battleRoom == null || playerInfo == null || all == null)
+                        return;
+
+                    _pContextsShared = shared;
+                    _pPlayerCtx = player;
+                    _pMyPlayerEntity = myPlayer;
+                    _pBattleRoomCtx = battleRoom;
+                    _pPlayerInfo = playerInfo;
+                    _fPlayerInfoAll = all;
+                    _fPlayerInfoVipLevels = vipLevels;
+                    _contextsResolved = true;
+                    Loader.Log("[streamer] 本地玩家和计分数据入口已就绪");
                 }
+                catch { }
             }
-            catch { }
         }
 
         private static object GetMyPlayerEntity()

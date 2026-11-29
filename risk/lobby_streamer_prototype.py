@@ -16,6 +16,12 @@ _PORTRAIT = "lobby.view.main.SubNewPlayerProtrait"
 _ROOM = "lobby.view.room.TeamCellRenderer"
 _JOIN_ROOM = "lobby.controller.UserJoinRoomCommand"
 _JOIN_GLOBAL_ROOM = "globalRoom.controller.room.UserJoinGRoomCommand"
+_REPORT_CLASSES = (
+    ("lobby.view.report.NewBattleReportItem", "_loc4_"),
+    ("lobby.view.report.DeathMatchItem", "_loc3_"),
+    ("globalRoom.view.report.NewBattleReportItem", "_loc3_"),
+    ("globalRoom.view.report.DeathMatchItem", "_loc3_"),
+)
 
 _IMPORTS = """   import flash.events.Event;
    import flash.utils.getTimer;
@@ -160,6 +166,36 @@ def patch_join_source(source, config_path, diagnostic=False):
     return source
 
 
+def patch_report_source(source, config_path, report_var):
+    """Replace only the local player's displayed name in a report row."""
+    if report_var not in ("_loc3_", "_loc4_"):
+        raise ValueError("不支持的战报变量")
+    helper = _config_helper(config_path).replace(
+        "cfg.enabled && cfg.lobby_overlay && cfg.fake_name",
+        "cfg.enabled && cfg.fake_name")
+    helper += """
+      private function streamerReportName(original:String, self:Boolean) : String
+      {
+         if(!self) return original;
+         var shown:String = streamerName(original);
+         if(shown == original) return original;
+         return shown.split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;");
+      }
+"""
+    if "   import flash.utils.getDefinitionByName;" not in source:
+        source = _once(source, "   import flash.display.DisplayObject;",
+                       "   import flash.utils.getDefinitionByName;\n"
+                       "   import flash.display.DisplayObject;")
+    source = _once(source, "      private var _rankTf:TextField;",
+                   helper + "      private var _rankTf:TextField;")
+    old = report_var + ".playerName"
+    if source.count(old) != 3 and source.count(old) != 2:
+        raise ValueError("战报脚本与预期版本不一致：%r 出现 %d 次" %
+                         (old, source.count(old)))
+    return source.replace(old, "streamerReportName(%s.playerName,%s.isSelf)" %
+                          (report_var, report_var))
+
+
 def _run(args):
     result = subprocess.run(args, capture_output=True, text=True, errors="replace")
     if result.returncode:
@@ -179,7 +215,9 @@ def build_prototype(ffdec, source, output, config_path, diagnostic=False):
         raise ValueError("直播配置路径必须为绝对路径")
     with tempfile.TemporaryDirectory(prefix="ssjj-streamer-") as tmp:
         tmp = Path(tmp)
-        _run([str(ffdec), "-selectclass", ",".join((_PORTRAIT, _ROOM, _JOIN_ROOM, _JOIN_GLOBAL_ROOM)),
+        classes = (_PORTRAIT, _ROOM, _JOIN_ROOM, _JOIN_GLOBAL_ROOM) + tuple(
+            name for name, _ in _REPORT_CLASSES)
+        _run([str(ffdec), "-selectclass", ",".join(classes),
               "-export", "script", str(tmp / "export"), str(source)])
         base = tmp / "export" / "scripts"
         portrait = (base / "lobby/view/main/SubNewPlayerProtrait.as").read_text(encoding="utf-8-sig")
@@ -195,10 +233,17 @@ def build_prototype(ffdec, source, output, config_path, diagnostic=False):
         rfile.write_text(room, encoding="utf-8")
         jfile.write_text(join, encoding="utf-8")
         gfile.write_text(global_join, encoding="utf-8")
+        report_args = []
+        for index, (name, report_var) in enumerate(_REPORT_CLASSES):
+            script = base.joinpath(*name.split(".")).with_suffix(".as")
+            result = patch_report_source(script.read_text(encoding="utf-8-sig"), config_path, report_var)
+            patched = tmp / ("report-%d.as" % index)
+            patched.write_text(result, encoding="utf-8")
+            report_args.extend((name, str(patched)))
         built = tmp / "result.swf"
         _run([str(ffdec), "-air", "-replace", str(source), str(built),
               _PORTRAIT, str(pfile), _ROOM, str(rfile),
-              _JOIN_ROOM, str(jfile), _JOIN_GLOBAL_ROOM, str(gfile)])
+              _JOIN_ROOM, str(jfile), _JOIN_GLOBAL_ROOM, str(gfile)] + report_args)
         if not built.is_file() or built.stat().st_size == 0:
             raise RuntimeError("FFDec 未生成大厅实验副本")
         output.parent.mkdir(parents=True, exist_ok=True)

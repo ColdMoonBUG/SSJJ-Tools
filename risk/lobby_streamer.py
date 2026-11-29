@@ -15,9 +15,9 @@ import swf_fps
 
 
 _BASE_SHA256 = "eccd118a33474dc495104d416493b21b42e8ab69c141d062b5097b60678adef3"
-_TEMPLATE_SHA256 = "e808cd93d70edf95eabbd2f19e67e6cfc425cca81bcb40ad0cf7ae6feb0fb0ed"
+_TEMPLATE_SHA256 = "3cfbec7adc2646cb4cd721e1693a9e7c57c0b3bee279175673499617e2e6b535"
 _PLACEHOLDER = b"C:\\__SSJJ_STREAMER_CONFIG__|" + b"~" * 512
-_DELTA = Path(__file__).resolve().parent / "data" / "lobby_streamer_eccd118a.bsdiff"
+_DELTA = Path(__file__).resolve().parent / "data" / "lobby_streamer_eccd118a_report.bsdiff"
 
 
 def _number(data):

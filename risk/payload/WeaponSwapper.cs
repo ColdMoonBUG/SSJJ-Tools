@@ -123,6 +123,20 @@ namespace SsjjRisk
         private static readonly List<KeyValuePair<IntPtr, byte[]>> _hookOrig =
             new List<KeyValuePair<IntPtr, byte[]>>();
         private static readonly object _hookLock = new object();
+        private static readonly object _hudIconLock = new object();
+        private static IntPtr _hudIconSource;
+        private static byte[] _hudIconOriginal;
+        private static byte[] _hudIconJump;
+        private static Action<object, string, string> _hudIconOriginalCall;
+        private static Func<int> _hudCameraOwnerId;
+        private static readonly object _weaponUiLoadLock = new object();
+        private static IntPtr _weaponUiLoadSource;
+        private static byte[] _weaponUiLoadOriginal;
+        private static byte[] _weaponUiLoadJump;
+        private static Action<object, object> _weaponUiLoadCall;
+        private static FieldInfo _weaponUiWeaponContext;
+        private static bool _weaponUiMappedLogged;
+        private static volatile bool _weaponUiLoadInstalled;
 
         private static readonly Dictionary<string, Dictionary<string, object>> _backups =
             new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
@@ -330,6 +344,10 @@ namespace SsjjRisk
             string target;
             if (map != null && map.TryGetValue(weaponName, out target) && !string.IsNullOrEmpty(target))
                 return target;
+            // 跨武器换模但未指定目标皮肤时，原武器的特效皮肤会优先提供模型，
+            // 盖住目标建模。只有本地目标副本已就绪时才清空这个显示用皮肤。
+            if (_selfOnly && LookupLocalWeaponInfoClone(weaponName, null) != null)
+                return "";
             return origSkin;
         }
 
@@ -725,6 +743,8 @@ namespace SsjjRisk
 
         private static void TryInstallVisualHooks()
         {
+            TryInstallHudIconHook();
+            TryInstallWeaponUiHooks();
             try
             {
                 Type binding = FindType("SSJJUIEditor.RunTime.EditorUiBinding");
@@ -854,6 +874,318 @@ namespace SsjjRisk
             catch (Exception ex)
             {
                 Loader.Log("[skin] WeaponSkinInfo.SetWeaponName Hook 失败: " + ex.GetType().Name + " " + ex.Message);
+            }
+        }
+
+        private static void TryInstallHudIconHook()
+        {
+            try
+            {
+                Type model = FindType("Assets.Sources.Ui.Model.Common.WeaponStateModel");
+                Type cond = FindType("Assets.Sources.Modules.Ui.UiEventCondition.UiIEventCondition");
+                MethodInfo method = model == null ? null :
+                    model.GetMethod("UpdatePrimaryWeapon", BindingFlags.Instance | BindingFlags.NonPublic,
+                                    null, new[] { typeof(string), typeof(string) }, null);
+                MethodInfo camera = cond == null ? null :
+                    cond.GetMethod("Get_cameraOwnerData_PlayerId", BindingFlags.Public | BindingFlags.Static);
+                if (method == null || method.ReturnType != typeof(void) || camera == null ||
+                    camera.ReturnType != typeof(int) || camera.GetParameters().Length != 0)
+                    return;
+
+                DynamicMethod original = new DynamicMethod("SsjjHudIconOriginal", typeof(void),
+                    new[] { typeof(object), typeof(string), typeof(string) }, typeof(WeaponSwapper).Module, true);
+                ILGenerator oldIl = original.GetILGenerator();
+                oldIl.Emit(OpCodes.Ldarg_0);
+                oldIl.Emit(OpCodes.Castclass, model);
+                oldIl.Emit(OpCodes.Ldarg_1);
+                oldIl.Emit(OpCodes.Ldarg_2);
+                oldIl.Emit(OpCodes.Call, method);
+                oldIl.Emit(OpCodes.Ret);
+                Action<object, string, string> originalCall =
+                    (Action<object, string, string>)original.CreateDelegate(typeof(Action<object, string, string>));
+
+                DynamicMethod wrapper = new DynamicMethod("SsjjHudIcon", typeof(void),
+                    new[] { model, typeof(string), typeof(string) }, typeof(WeaponSwapper).Module, true);
+                ILGenerator il = wrapper.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldarg_2);
+                il.Emit(OpCodes.Call, typeof(WeaponSwapper).GetMethod(nameof(UpdateHudIcon)));
+                il.Emit(OpCodes.Ret);
+                Type delegateType = typeof(Action<,,>).MakeGenericType(model, typeof(string), typeof(string));
+                Delegate entry = wrapper.CreateDelegate(delegateType);
+                RuntimeHelpers.PrepareMethod(originalCall.Method.MethodHandle);
+                RuntimeHelpers.PrepareMethod(entry.Method.MethodHandle);
+                RuntimeHelpers.PrepareMethod(method.MethodHandle);
+                IntPtr src = method.MethodHandle.GetFunctionPointer();
+                IntPtr dst = entry.Method.MethodHandle.GetFunctionPointer();
+                byte[] orig = new byte[12];
+                Marshal.Copy(src, orig, 0, orig.Length);
+                byte[] jump = new byte[12];
+                jump[0] = 0x48; jump[1] = 0xB8;
+                long address = dst.ToInt64();
+                for (int i = 0; i < 8; i++) jump[2 + i] = (byte)(address >> (i * 8));
+                jump[10] = 0xFF; jump[11] = 0xE0;
+                _hudCameraOwnerId = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), camera);
+                _hudIconOriginalCall = originalCall;
+                _hudIconSource = src;
+                _hudIconOriginal = orig;
+                _hudIconJump = jump;
+                _pinnedDelegates.Add(originalCall);
+                _pinnedDelegates.Add(entry);
+                if (InstallJumpHookPtr(method, dst))
+                    Loader.Log("[skin] 已安装右下角武器图标专用映射");
+            }
+            catch (Exception ex)
+            {
+                Loader.Log("[skin] 右下角武器图标映射失败: " + ex.GetType().Name + " " + ex.Message);
+            }
+        }
+
+        private static bool WriteHudIconEntry(byte[] bytes)
+        {
+            uint protection;
+            if (_hudIconSource == IntPtr.Zero || bytes == null ||
+                !VirtualProtect(_hudIconSource, (UIntPtr)16, PAGE_EXECUTE_READWRITE, out protection))
+                return false;
+            try { Marshal.Copy(bytes, 0, _hudIconSource, bytes.Length); return true; }
+            finally
+            {
+                uint ignored;
+                VirtualProtect(_hudIconSource, (UIntPtr)16, protection, out ignored);
+            }
+        }
+
+        public static void UpdateHudIcon(object model, string weaponName, string skinName)
+        {
+            lock (_hudIconLock)
+            {
+                if (_hudIconOriginalCall == null || !WriteHudIconEntry(_hudIconOriginal))
+                    return;
+                try
+                {
+                    bool local = !_selfOnly;
+                    if (_selfOnly && _hudCameraOwnerId != null)
+                    {
+                        try
+                        {
+                            int self = GetLocalPlayerId();
+                            int camera = _hudCameraOwnerId();
+                            local = self > 0 && camera == self;
+                        }
+                        catch { local = false; }
+                    }
+                    if (local)
+                    {
+                        skinName = ResolveSkin(weaponName, skinName);
+                        weaponName = ResolveModelWeapon(weaponName);
+                    }
+                    _hudIconOriginalCall(model, weaponName, skinName);
+                }
+                finally
+                {
+                    if (!_stopped) WriteHudIconEntry(_hudIconJump);
+                }
+            }
+        }
+
+        private static object ReadInstanceMember(object obj, string name)
+        {
+            if (obj == null) return null;
+            Type t = obj.GetType();
+            PropertyInfo property = t.GetProperty(name, All);
+            if (property != null && property.GetIndexParameters().Length == 0)
+                return property.GetValue(obj, null);
+            FieldInfo field = FindFieldInHierarchy(t, name);
+            return field == null ? null : field.GetValue(obj);
+        }
+
+        private static bool CameraShowsLocalPlayer()
+        {
+            if (!_selfOnly) return true;
+            if (_hudCameraOwnerId == null) return false;
+            try
+            {
+                int self = GetLocalPlayerId();
+                return self > 0 && _hudCameraOwnerId() == self;
+            }
+            catch { return false; }
+        }
+
+        private sealed class UiInfoSwap
+        {
+            public object Component;
+            public FieldInfo Field;
+            public PropertyInfo Property;
+            public object Original;
+            public void Restore()
+            {
+                if (Field != null) Field.SetValue(Component, Original);
+                else if (Property != null) Property.SetValue(Component, Original, null);
+            }
+        }
+
+        private static UiInfoSwap BeginWeaponUiInfoSwap(object system)
+        {
+            if (!_globalEnabled || !_selfOnly || !CameraShowsLocalPlayer() ||
+                system == null || _weaponUiWeaponContext == null) return null;
+            object context = _weaponUiWeaponContext.GetValue(system);
+            object weapon = ReadInstanceMember(context, "currentWeaponEntity");
+            object basic = ReadInstanceMember(weapon, "basicInfo");
+            object data = ReadInstanceMember(basic, "Data");
+            string name = ReadInstanceMember(data, "WeaponName") as string;
+            if (basic == null || string.IsNullOrEmpty(name)) return null;
+            FieldInfo field = FindFieldInHierarchy(basic.GetType(), "Info");
+            PropertyInfo property = field == null ? basic.GetType().GetProperty("Info", All) : null;
+            if (field == null && (property == null || !property.CanRead || !property.CanWrite)) return null;
+            object original = field != null ? field.GetValue(basic) : property.GetValue(basic, null);
+            object clone = LookupLocalWeaponInfoClone(name, original);
+            if (clone == null || ReferenceEquals(clone, original)) return null;
+            UiInfoSwap swap = new UiInfoSwap { Component = basic, Field = field, Property = property, Original = original };
+            if (field != null) field.SetValue(basic, clone);
+            else property.SetValue(basic, clone, null);
+            return swap;
+        }
+
+        public static bool WeaponUiResourceMatches(object entity)
+        {
+            try
+            {
+                object ui = ReadInstanceMember(entity, "myWeaponEditorUi");
+                string name = ReadInstanceMember(ui, "WeaponName") as string;
+                object resource = ReadInstanceMember(entity, "weaponUiResource");
+                object identifier = ReadInstanceMember(resource, "Identifier");
+                if (string.IsNullOrEmpty(name)) return false;
+                object original = CallGetWeaponInfo(GetWeaponInfoFactoryInstance(), name);
+                object clone = _globalEnabled && _selfOnly
+                    ? LookupLocalWeaponInfoClone(name, original) : original;
+                if (ReferenceEquals(original, identifier))
+                    return !_weaponUiLoadInstalled || ReferenceEquals(clone, original) ||
+                        !CameraShowsLocalPlayer();
+                return !ReferenceEquals(clone, original) && ReferenceEquals(clone, identifier);
+            }
+            catch { return false; }
+        }
+
+        private static bool WriteWeaponUiLoadEntry(byte[] bytes)
+        {
+            uint protection;
+            if (_weaponUiLoadSource == IntPtr.Zero || bytes == null ||
+                !VirtualProtect(_weaponUiLoadSource, (UIntPtr)16, PAGE_EXECUTE_READWRITE, out protection))
+                return false;
+            try { Marshal.Copy(bytes, 0, _weaponUiLoadSource, bytes.Length); return true; }
+            finally
+            {
+                uint ignored;
+                VirtualProtect(_weaponUiLoadSource, (UIntPtr)16, protection, out ignored);
+            }
+        }
+
+        public static void LoadWeaponUi(object system, object entity)
+        {
+            lock (_weaponUiLoadLock)
+            {
+                if (_weaponUiLoadCall == null || !WriteWeaponUiLoadEntry(_weaponUiLoadOriginal)) return;
+                UiInfoSwap swap = null;
+                try
+                {
+                    try
+                    {
+                        swap = BeginWeaponUiInfoSwap(system);
+                        if (swap != null && !_weaponUiMappedLogged)
+                        {
+                            _weaponUiMappedLogged = true;
+                            Loader.Log("[skin] 本地武器专属 UI 使用目标建模资源");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Loader.Log("[skin] 武器专属 UI 临时映射失败: " + ex.Message);
+                    }
+                    _weaponUiLoadCall(system, entity);
+                }
+                finally
+                {
+                    if (swap != null)
+                    {
+                        try { swap.Restore(); }
+                        catch (Exception ex) { Loader.Log("[skin] 武器专属 UI 恢复失败: " + ex.Message); }
+                    }
+                    if (!_stopped) WriteWeaponUiLoadEntry(_weaponUiLoadJump);
+                }
+            }
+        }
+
+        private static void TryInstallWeaponUiHooks()
+        {
+            try
+            {
+                Type system = FindType("Assets.Sources.Modules.Ui.UiEditorRunTime.UiEditorLoadSystem");
+                if (system == null) return;
+                if (_hudCameraOwnerId == null)
+                {
+                    Type cond = FindType("Assets.Sources.Modules.Ui.UiEventCondition.UiIEventCondition");
+                    MethodInfo camera = cond == null ? null :
+                        cond.GetMethod("Get_cameraOwnerData_PlayerId", BindingFlags.Public | BindingFlags.Static);
+                    if (camera != null && camera.ReturnType == typeof(int) && camera.GetParameters().Length == 0)
+                        _hudCameraOwnerId = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), camera);
+                }
+                MethodInfo load = system.GetMethod("OnLoadEntityResource", BindingFlags.Instance | BindingFlags.NonPublic);
+                MethodInfo match = system.GetMethod("IsResourceMatch", BindingFlags.Instance | BindingFlags.NonPublic);
+                FieldInfo weaponContext = system.GetField("_weapon", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (load == null || match == null || weaponContext == null || load.ReturnType != typeof(void) ||
+                    match.ReturnType != typeof(bool) || load.GetParameters().Length != 1 ||
+                    match.GetParameters().Length != 1 ||
+                    load.GetParameters()[0].ParameterType != match.GetParameters()[0].ParameterType)
+                    return;
+                Type entity = load.GetParameters()[0].ParameterType;
+                DynamicMethod old = new DynamicMethod("SsjjWeaponUiOriginal", typeof(void),
+                    new[] { typeof(object), typeof(object) }, typeof(WeaponSwapper).Module, true);
+                ILGenerator oi = old.GetILGenerator();
+                oi.Emit(OpCodes.Ldarg_0); oi.Emit(OpCodes.Castclass, system);
+                oi.Emit(OpCodes.Ldarg_1); oi.Emit(OpCodes.Castclass, entity);
+                oi.Emit(OpCodes.Call, load); oi.Emit(OpCodes.Ret);
+                Action<object, object> original = (Action<object, object>)old.CreateDelegate(typeof(Action<object, object>));
+
+                DynamicMethod wrapper = new DynamicMethod("SsjjWeaponUiLoad", typeof(void),
+                    new[] { system, entity }, typeof(WeaponSwapper).Module, true);
+                ILGenerator wi = wrapper.GetILGenerator();
+                wi.Emit(OpCodes.Ldarg_0); wi.Emit(OpCodes.Ldarg_1);
+                wi.Emit(OpCodes.Call, typeof(WeaponSwapper).GetMethod(nameof(LoadWeaponUi))); wi.Emit(OpCodes.Ret);
+                Delegate entry = wrapper.CreateDelegate(typeof(Action<,>).MakeGenericType(system, entity));
+
+                DynamicMethod compare = new DynamicMethod("SsjjWeaponUiMatches", typeof(bool),
+                    new[] { system, entity }, typeof(WeaponSwapper).Module, true);
+                ILGenerator ci = compare.GetILGenerator();
+                ci.Emit(OpCodes.Ldarg_1);
+                ci.Emit(OpCodes.Call, typeof(WeaponSwapper).GetMethod(nameof(WeaponUiResourceMatches)));
+                ci.Emit(OpCodes.Ret);
+                Delegate matcher = compare.CreateDelegate(typeof(Func<,,>).MakeGenericType(system, entity, typeof(bool)));
+                RuntimeHelpers.PrepareMethod(original.Method.MethodHandle);
+                RuntimeHelpers.PrepareMethod(entry.Method.MethodHandle);
+                RuntimeHelpers.PrepareMethod(matcher.Method.MethodHandle);
+                RuntimeHelpers.PrepareMethod(load.MethodHandle);
+                IntPtr src = load.MethodHandle.GetFunctionPointer();
+                IntPtr dst = entry.Method.MethodHandle.GetFunctionPointer();
+                byte[] orig = new byte[12]; Marshal.Copy(src, orig, 0, orig.Length);
+                byte[] jump = new byte[12]; jump[0] = 0x48; jump[1] = 0xB8;
+                long addr = dst.ToInt64();
+                for (int i = 0; i < 8; i++) jump[2 + i] = (byte)(addr >> (i * 8));
+                jump[10] = 0xFF; jump[11] = 0xE0;
+                _weaponUiWeaponContext = weaponContext;
+                _weaponUiLoadSource = src; _weaponUiLoadOriginal = orig; _weaponUiLoadJump = jump;
+                _weaponUiLoadCall = original;
+                _pinnedDelegates.Add(original); _pinnedDelegates.Add(entry); _pinnedDelegates.Add(matcher);
+                if (InstallJumpHookPtr(match, matcher.Method.MethodHandle.GetFunctionPointer()) &&
+                    InstallJumpHookPtr(load, dst))
+                {
+                    _weaponUiLoadInstalled = true;
+                    Loader.Log("[skin] 已安装本地武器专属 UI 资源映射");
+                }
+            }
+            catch (Exception ex)
+            {
+                Loader.Log("[skin] 武器专属 UI 资源映射失败: " + ex.GetType().Name + " " + ex.Message);
             }
         }
 
@@ -1551,8 +1883,11 @@ namespace SsjjRisk
             int n = 0;
             ResetScopeFilter();
             InspectPlayback.Reset();
+            lock (_weaponUiLoadLock)
+            lock (_hudIconLock)
             lock (_hookLock)
             {
+                _stopped = true;
                 foreach (KeyValuePair<IntPtr, byte[]> kv in _hookOrig)
                 {
                     try
@@ -1573,7 +1908,6 @@ namespace SsjjRisk
                 _hookOrig.Clear();
             }
             _hooksInstalled = false;
-            _stopped = true;   // Loop() 下一轮直接返回，不再回写配置
             _localWeaponInfoClones = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
             _appliedLocalClones.Clear();
             Loader.Log("[skin] 已还原 " + n + " 个方法入口（detour 全部撤销）");
