@@ -7,9 +7,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QTableWidgetItem, QVBoxLayout)
 
 import backend
+from catalog_order import new_arrival_codes, ordered_catalog
 from ui.widgets import Badge, Card, ScrollPage, dim, page_header
 
-CATS = ["全部分类", "步枪", "狙击枪", "手枪", "近战", "冲锋枪", "机枪", "霰弹枪", "投掷", "特殊"]
+CATS = ["全部分类", "新上架", "步枪", "狙击枪", "手枪", "近战", "冲锋枪", "机枪", "霰弹枪", "投掷", "特殊"]
 
 
 class AppearancePage(ScrollPage):
@@ -25,7 +26,7 @@ class AppearancePage(ScrollPage):
         self.badge = Badge("就绪")
         self.root.addWidget(page_header(
             "武器皮肤与建模替换",
-            "基于 D:\\Ccode\\sjsf 官方全量武器与皮肤库：支持任意武器 3D 建模替换与皮肤涂装覆盖，"
+            "基于 D:\\code\\sjsf 官方全量武器与皮肤库：支持任意武器 3D 建模替换与皮肤涂装覆盖，"
             "纯客户端视觉生效，不修改伤害/射速等战斗数值。",
             extra=self.badge))
 
@@ -69,6 +70,7 @@ class AppearancePage(ScrollPage):
         for c in CATS:
             self.combo_cat.addItem(c)
         self.combo_cat.setFixedWidth(105)
+        self.combo_cat.setToolTip("新上架按官方物品编号取最近 80 把；列表按编号从新到旧排列。")
         self.combo_cat.currentIndexChanged.connect(self._refill_src)
         r1.addWidget(self.combo_cat)
 
@@ -91,9 +93,17 @@ class AppearancePage(ScrollPage):
         lb2.setObjectName("Dim")
         r2.addWidget(lb2)
 
+        self.combo_dst_cat = QComboBox()
+        for c in CATS:
+            self.combo_dst_cat.addItem(c)
+        self.combo_dst_cat.setFixedWidth(105)
+        self.combo_dst_cat.setToolTip("新上架按官方物品编号取最近 80 把；列表按编号从新到旧排列。")
+        self.combo_dst_cat.currentIndexChanged.connect(self._refill_dst)
+        r2.addWidget(self.combo_dst_cat)
+
         self.ed_dst_q = QLineEdit()
         self.ed_dst_q.setPlaceholderText("搜索目标武器建模（留空则可选不改建模，如 传说 / 英雄 / 命运）")
-        self.ed_dst_q.setFixedWidth(363)
+        self.ed_dst_q.setFixedWidth(250)
         self.ed_dst_q.textChanged.connect(self._refill_dst)
         r2.addWidget(self.ed_dst_q)
 
@@ -203,7 +213,8 @@ class AppearancePage(ScrollPage):
     def _apply_data(self, d):
         if not d:
             return
-        self._catalog = d.get("cat") or {"weapons": [], "skins": []}
+        self._catalog = ordered_catalog(d.get("cat"))
+        self._new_arrivals = new_arrival_codes(self._catalog)
         self._rules_data = d.get("rules") or {"enabled": True, "rules": []}
         self._mod_state = d.get("mod") or {}
 
@@ -229,10 +240,13 @@ class AppearancePage(ScrollPage):
             self.badge.setText("待配置" if not rules else "已暂停")
             self.badge.state("warn" if rules else "")
 
-        if self._mod_state.get("dir"):
-            self.lb_bg_info.setText("已检测到客户端：%s" % self._mod_state["dir"])
+        if self._mod_state.get("plugin"):
+            self.lb_bg_info.setText("已检测到插件：%s" % self._mod_state["dir"])
+        elif self._mod_state.get("dir"):
+            self.lb_bg_info.setText("已找到战斗端，但未安装 SingleSkinMod 插件")
         else:
-            self.lb_bg_info.setText("未检测到 SingleSkinMod 目录（不影响上方武器皮肤替换功能）")
+            self.lb_bg_info.setText("未找到战斗端目录")
+        self.btn_bg_pick.setEnabled(bool(self._mod_state.get("plugin")))
 
     # ------------------------------------------------------------ 下拉筛选
     def _refill_src(self):
@@ -242,7 +256,9 @@ class AppearancePage(ScrollPage):
         self.combo_src.blockSignals(True)
         self.combo_src.clear()
         for w in (self._catalog.get("weapons") or []):
-            if cat != "全部分类" and w.get("cat") != cat:
+            if cat == "新上架" and w.get("code") not in self._new_arrivals:
+                continue
+            if cat not in ("全部分类", "新上架") and w.get("cat") != cat:
                 continue
             hay = w.get("search") or (w["name"] + " " + w["code"]).lower()
             if q and q not in hay:
@@ -257,12 +273,17 @@ class AppearancePage(ScrollPage):
         self._refill_skins()
 
     def _refill_dst(self):
+        cat = self.combo_dst_cat.currentText()
         q = self.ed_dst_q.text().strip().lower()
         cur = self.combo_dst.currentData()
         self.combo_dst.blockSignals(True)
         self.combo_dst.clear()
         self.combo_dst.addItem("（不改建模 · 仅替换皮肤）", None)
         for w in (self._catalog.get("weapons") or []):
+            if cat == "新上架" and w.get("code") not in self._new_arrivals:
+                continue
+            if cat not in ("全部分类", "新上架") and w.get("cat") != cat:
+                continue
             hay = w.get("search") or (w["name"] + " " + w["code"]).lower()
             if q and q not in hay:
                 continue
@@ -442,7 +463,7 @@ class AppearancePage(ScrollPage):
             return
         self._busy = True
         self.btn_sync.setEnabled(False)
-        self.lb_op_msg.setText("正在从 D:\\Ccode\\sjsf 同步最新武器与皮肤库…")
+        self.lb_op_msg.setText("正在从 D:\\code\\sjsf 同步最新武器与皮肤库…")
 
         def job(_w):
             return backend.skin_rebuild_catalog()
@@ -458,7 +479,7 @@ class AppearancePage(ScrollPage):
 
     def _pick_bg(self):
         mod_dir = (self._mod_state or {}).get("mod_dir")
-        if not mod_dir:
+        if not mod_dir or not (self._mod_state or {}).get("plugin"):
             self.lb_bg_info.setText("未检测到已部署 SingleSkinMod 的战斗端目录")
             return
         src, _ = QFileDialog.getOpenFileName(

@@ -39,12 +39,14 @@ class DiagnosticExportTest(unittest.TestCase):
                  patch.object(diagnostics, "_game_dir", return_value=game), \
                  patch.object(diagnostics, "_ROOT", root), \
                  patch.object(diagnostics, "_windows_events", return_value="Faulting module: example.dll"), \
+                 patch.object(diagnostics, "_wer_reports", return_value="report signature"), \
                  patch.object(diagnostics, "_windows_integrity", return_value="VBS status=2"), \
                  patch.object(diagnostics, "_windows_security_evidence", return_value="Threat Name=Example threat\nPath=file: C:/ssjj-toolbox/hid.dll\nusername=private_user"), \
                  patch.object(diagnostics, "_probe_av_and_mitigations", return_value=["[本机杀软与安全事件]", "  AV: mock"]):
                 self.assertEqual(diagnostics.export(output), str(output.resolve()))
             text = output.read_text(encoding="utf-8")
             self.assertIn("Faulting module: example.dll", text)
+            self.assertIn("report signature", text)
             self.assertIn("=== DLL 加载策略与安全环境探针 ===", text)
             self.assertIn("Threat Name=Example threat", text)
             self.assertIn("Path=file: C:/ssjj-toolbox/hid.dll", text)
@@ -54,6 +56,40 @@ class DiagnosticExportTest(unittest.TestCase):
             self.assertNotIn("older session", text)
             for secret in ("hunter2", "alice", "secret", "veryprivate", "other=something"):
                 self.assertNotIn(secret, text)
+
+    def test_wer_signatures_include_matching_app_without_private_report_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = root / "Microsoft" / "Windows" / "WER" / "ReportArchive"
+            matching = archive / "AppCrash_SSJJ_BattleClient_Unity"
+            matching.mkdir(parents=True)
+            (matching / "Report.wer").write_text(
+                "EventType=APPCRASH\nSig[0].Value=SSJJ_BattleClient_Unity.exe\n"
+                "Sig[3].Value=ntdll.dll\nSig[6].Value=c0000005\n"
+                "AppPath=C:\\private\\secret.exe\n", encoding="utf-16")
+            (matching / "sample.dmp").write_bytes(b"private dump")
+            unrelated = archive / "AppCrash_other"
+            unrelated.mkdir()
+            (unrelated / "Report.wer").write_text(
+                "Sig[0].Value=other.exe\nSig[3].Value=other.dll\n", encoding="utf-8")
+            result = diagnostics._wer_reports(time.time() - 10, root)
+            self.assertIn("Sig[6].Value=c0000005", result)
+            self.assertIn("转储=sample.dmp 大小=12", result)
+            self.assertNotIn("private dump", result)
+            self.assertNotIn("private\\secret", result)
+            self.assertNotIn("other.dll", result)
+
+    def test_retained_windows_handle_captures_child_exit_code(self):
+        if diagnostics.os.name != "nt":
+            self.skipTest("Windows process handles")
+        import subprocess
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3); raise SystemExit(37)"])
+        handle = diagnostics._WindowsProcessHandle(process.pid)
+        try:
+            process.wait(timeout=5)
+            self.assertIn("0x00000025", handle.exit_status())
+        finally:
+            handle.close()
 
     def test_security_evidence_requests_recent_named_defender_events(self):
         if diagnostics.os.name != "nt":

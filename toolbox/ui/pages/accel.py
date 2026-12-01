@@ -83,6 +83,13 @@ class AccelPage(Page):
         info.add_layout(btns)
         root.addWidget(info)
 
+        resources = Card("资源预下载", "全量战斗资源可提前下载到指定目录，减少进图时等待。")
+        self.btn_resources = QPushButton("一键下载全部资源 / 选择下载路径")
+        self.btn_resources.setObjectName("Primary")
+        self.btn_resources.clicked.connect(lambda: self.app.goto("res"))
+        resources.add(self.btn_resources)
+        root.addWidget(resources)
+
         log_card = Card("运行日志")
         self.chk_auto = QCheckBox("自动刷新")
         self.chk_auto.setChecked(True)

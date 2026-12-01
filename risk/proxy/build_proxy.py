@@ -46,14 +46,23 @@ def _kernel32() -> str:
 
 def gen_header(payload: Path, out: Path) -> int:
     data = payload.read_bytes()
+    # 载荷不再以明文 PE 编进代理：静态扫描 hid.dll 抓 MZ/PE 头与 SsjjRisk 字符串
+    # 是最省事的一条特征。这里按 32 字节密钥整体异或，运行时在进程内解到
+    # .data 缓冲区、交给 mono（need_copy=1，mono 自己复制一份）后立刻抹零。
+    key = (b"ssjj-hid-proxy-oblique-key-2026")
+    key = (key * 4)[:32]
+    enc = bytes(b ^ key[i % 32] for i, b in enumerate(data))
     lines = [
-        "/* auto-generated, do not edit - src: %s (%d bytes) */" % (payload.name, len(data)),
+        "/* auto-generated, do not edit - src: %s (%d bytes, xor-32) */" % (payload.name, len(data)),
         '#define PAYLOAD_NAME "%s"' % payload.name,
+        "static const unsigned char payload_key[32] = {",
+        "    " + ",".join("0x%02x" % b for b in key) + ",",
+        "};",
         "static const unsigned char payload_dll[] = {",
     ]
     chunk = 16
-    for i in range(0, len(data), chunk):
-        lines.append("    " + ",".join("0x%02x" % b for b in data[i:i + chunk]) + ",")
+    for i in range(0, len(enc), chunk):
+        lines.append("    " + ",".join("0x%02x" % b for b in enc[i:i + chunk]) + ",")
     lines.append("};")
     lines.append("static const unsigned int payload_dll_len = %d;" % len(data))
     out.write_text("\n".join(lines) + "\n", encoding="ascii")
@@ -70,7 +79,7 @@ def build(payload: Path, out: Path) -> Path:
     obj = HERE / "version_proxy.obj"
     clang = _tool("clang.exe")
     cmd = [
-        clang, "-target", "x86_64-pc-windows-msvc", "-O2", "-c",
+        clang, "-target", "x86_64-pc-windows-msvc", "-U_MSC_VER", "-O2", "-c",
         str(HERE / "version_proxy.c"), "-o", str(obj),
         "-fno-builtin", "-fno-stack-protector", "-Wno-everything",
     ]

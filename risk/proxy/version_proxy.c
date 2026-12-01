@@ -23,7 +23,17 @@ typedef int ibool;
 typedef void *HANDLE;
 typedef void *HMODULE;
 
+#if defined(_MSC_VER)
 #include <intrin.h>   /* __readgsqword：读 PEB 用，编译器内建、不引 CRT */
+static u64 current_peb(void) { return __readgsqword(0x60); }
+#else
+static u64 current_peb(void)
+{
+    u64 result;
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(result));
+    return result;
+}
+#endif
 
 #define DLL_PROCESS_ATTACH 1
 #define GENERIC_WRITE 0x40000000u
@@ -54,6 +64,8 @@ __declspec(dllimport) HANDLE __stdcall CreateFileW(const u16 *path, u32 access, 
 __declspec(dllimport) int __stdcall MultiByteToWideChar(u32 cp, u32 flags, const char *src, int srclen, u16 *dst, int dstlen);
 __declspec(dllimport) ibool __stdcall DeleteFileW(const u16 *path);
 __declspec(dllimport) u32 __stdcall GetCurrentProcessId(void);
+__declspec(dllimport) u32 __stdcall GetCurrentThreadId(void);
+__declspec(dllimport) u32 __stdcall GetTickCount(void);
 
 #include "payload_dll.h"
 
@@ -129,7 +141,7 @@ static void *g_entry;
    返回摘掉的链表条数。 */
 static int cloak_module(HMODULE self, int full)
 {
-    u64 peb = __readgsqword(0x60);
+    u64 peb = current_peb();
     if (!peb) { plog("[proxy] 读不到 PEB"); return 0; }
     void *ldr = *(void **)(u64)(peb + 0x18);
     if (!ldr) { plog("[proxy] PEB->Ldr 为空"); return 0; }
@@ -185,7 +197,7 @@ static void a2w(const char *src, u16 *dst, int cap)
    所以 DllMain 里就能安全执行。真实路径在改写前已存进 g_real_path 给 hide_self 用。 */
 static int spoof_names(HMODULE self)
 {
-    u64 peb = __readgsqword(0x60);
+    u64 peb = current_peb();
     if (!peb) return 0;
     void *ldr = *(void **)(u64)(peb + 0x18);
     if (!ldr) return 0;
@@ -256,9 +268,14 @@ static void plog(const char *msg)
     HANDLE h = CreateFileW(g_logw, 0x00000004u /*FILE_APPEND_DATA*/, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (h == (HANDLE)-1 || !h) return;
+    char line[2048];
+    u32 len = slen(msg);
+    if (len > sizeof(line) - 2) len = sizeof(line) - 2;
+    for (u32 i = 0; i < len; i++) line[i] = msg[i];
+    line[len++] = '\r';
+    line[len++] = '\n';
     u32 wr = 0;
-    WriteFile(h, msg, slen(msg), &wr, 0);
-    WriteFile(h, "\r\n", 2, &wr, 0);
+    WriteFile(h, line, len, &wr, 0);
     CloseHandle(h);
 }
 
@@ -429,9 +446,36 @@ typedef void *(*fn_class)(void *, const char *, const char *);
 typedef void *(*fn_method)(void *, const char *, int);
 typedef void *(*fn_invoke)(void *, void *, void **, void **);
 
+static void diag_num(char *buf, int *pos, u32 value)
+{
+    char digits[16];
+    int count = 0;
+    if (!value) digits[count++] = '0';
+    while (value) { digits[count++] = (char)('0' + value % 10); value /= 10; }
+    while (count) buf[(*pos)++] = digits[--count];
+}
+
+static void diag_stage(const char *stage)
+{
+    char buf[512];
+    int n = 0;
+    const char *p = "[proxy-diag] pid=";
+    while (*p) buf[n++] = *p++;
+    diag_num(buf, &n, GetCurrentProcessId());
+    p = " tid="; while (*p) buf[n++] = *p++;
+    diag_num(buf, &n, GetCurrentThreadId());
+    p = " tick_ms="; while (*p) buf[n++] = *p++;
+    diag_num(buf, &n, GetTickCount());
+    buf[n++] = ' ';
+    while (*stage && n < (int)sizeof(buf) - 1) buf[n++] = *stage++;
+    buf[n] = 0;
+    plog(buf);
+}
+
 /* 真正干活的那一段：mono 就位后把载荷灌进 AppDomain 并调 Loader.Load()。 */
 static void run_payload(HMODULE mono)
 {
+    diag_stage("解析 Mono 导出 开始");
     fn_root p_root = (fn_root)GetProcAddress(mono, "mono_get_root_domain");
     fn_attach p_attach = (fn_attach)GetProcAddress(mono, "mono_thread_attach");
     fn_detach p_detach = (fn_detach)GetProcAddress(mono, "mono_thread_detach");
@@ -446,12 +490,26 @@ static void run_payload(HMODULE mono)
         return;
     }
 
+    diag_stage("解析 Mono 导出 完成；获取 root domain 开始");
     void *domain = p_root();
     if (!domain) { plog("[proxy] root domain 为空"); return; }
+    diag_stage("获取 root domain 完成；线程附加 开始");
     void *mthread = p_attach(domain);
+    diag_stage(mthread ? "线程附加 返回非空" : "线程附加 返回空");
 
     int status = 0;
-    void *image = p_open((char *)payload_dll, payload_dll_len, 1, &status, 0, PAYLOAD_NAME);
+    diag_stage("打开托管映像 开始");
+    /* 载荷是异或加密进代理的（见 build_proxy.py gen_header）：在进程内解到私有缓冲，
+       交给 mono（need_copy=1，mono 自己复制一份）后立刻抹零 —— 文件里没有明文 PE，
+       内存里也不留整块明文程序集。 */
+    static u8 payload_plain[512 * 1024];
+    u32 pi;
+    if (payload_dll_len > sizeof(payload_plain)) { plog("[proxy] 载荷过大，放弃"); return; }
+    for (pi = 0; pi < payload_dll_len; pi++) payload_plain[pi] = (u8)(payload_dll[pi] ^ payload_key[pi % 32]);
+    plog("[proxy] 载荷已解密到进程内缓冲");
+    void *image = p_open((char *)payload_plain, payload_dll_len, 1, &status, 0, PAYLOAD_NAME);
+    for (pi = 0; pi < payload_dll_len; pi++) payload_plain[pi] = 0;
+    plog_n("[proxy-diag] 打开托管映像 status=", (u32)status);
     if (!image) {
         plog("[proxy] mono_image_open 失败");
         if (p_detach && mthread) p_detach(mthread);
@@ -459,13 +517,16 @@ static void run_payload(HMODULE mono)
     }
 
     status = 0;
+    diag_stage("加载托管程序集 开始");
     void *asm_ = p_load(image, PAYLOAD_NAME, &status, 0);
+    plog_n("[proxy-diag] 加载托管程序集 status=", (u32)status);
     if (!asm_) {
         plog("[proxy] mono_assembly_load_from_full 失败");
         if (p_detach && mthread) p_detach(mthread);
         return;
     }
 
+    diag_stage("查找托管入口类 开始");
     void *klass = p_class(image, "SsjjRisk", "Loader");
     if (!klass) {
         plog("[proxy] 找不到 SsjjRisk.Loader");
@@ -473,6 +534,7 @@ static void run_payload(HMODULE mono)
         return;
     }
 
+    diag_stage("查找托管入口方法 开始");
     void *method = p_method(klass, "Load", 0);
     if (!method) {
         plog("[proxy] 找不到 Loader.Load()");
@@ -480,12 +542,17 @@ static void run_payload(HMODULE mono)
         return;
     }
 
+    diag_stage("调用托管入口 开始");
     plog("[proxy] 调用 SsjjRisk.Loader.Load()");
     void *exc = 0;
     p_invoke(method, 0, 0, &exc);
-    if (exc) plog("[proxy] Loader.Load 抛异常（详见 risk_inject.log）");
-    else plog("[proxy] Loader.Load 返回");
-    if (p_detach && mthread) p_detach(mthread);
+    if (exc) { diag_stage("调用托管入口 返回异常"); plog("[proxy] Loader.Load 抛异常（详见 risk_inject.log）"); }
+    else { diag_stage("调用托管入口 正常返回"); plog("[proxy] Loader.Load 返回"); }
+    if (p_detach && mthread) {
+        diag_stage("线程分离 开始");
+        p_detach(mthread);
+        diag_stage("线程分离 完成");
+    }
 }
 
 /* ---------------- 定时器驱动（不创建任何线程） ----------------

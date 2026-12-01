@@ -169,6 +169,31 @@ def _selfcheck():
     return 0
 
 
+def _ensure_hard_default():
+    """强杀版打包物：首次启动把 risk_hard.txt 置 on。
+
+    只有 build_exe.py --hard 打出来的 exe 里才带 risk\\data\\hard_default.marker，
+    普通版没有这个文件，走不到这里，行为一行不变。
+    用户在界面上把「强杀模式」的勾去掉（或手写 off）之后不再回写。
+    """
+    try:
+        base = getattr(sys, "_MEIPASS", None) or os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))
+        marker = os.path.join(base, "risk", "data", "hard_default.marker")
+        if not os.path.isfile(marker):
+            return
+        local = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                             "ssjj-toolbox")
+        os.makedirs(local, exist_ok=True)
+        flag = os.path.join(local, "risk_hard.txt")
+        if os.path.isfile(flag):
+            return
+        with open(flag, "w", encoding="utf-8") as f:
+            f.write("on")
+    except Exception:
+        pass
+
+
 _SINGLETON_MUTEX = None
 
 
@@ -265,6 +290,7 @@ def main():
 
     import diagnostics
     diagnostics.start()
+    _ensure_hard_default()
     old_hook = sys.excepthook
 
     def _log_exception(exc_type, exc, tb):

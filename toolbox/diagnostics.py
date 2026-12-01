@@ -172,6 +172,59 @@ def _watch_proxy_log(path, offset):
             record("代理日志观察时间（轮询，非原始写入时间） " + line)
         _STOP.wait(0.25)
 
+
+class _WindowsProcessHandle:
+    """Retain an observed process so its exit status survives process teardown."""
+
+    def __init__(self, pid):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        self._kernel = kernel
+        self._handle = kernel.OpenProcess(0x1000 | 0x00100000, False, pid)
+        if not self._handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def exit_status(self):
+        import ctypes
+        from ctypes import wintypes
+        code = wintypes.DWORD()
+        if not self._kernel.GetExitCodeProcess(self._handle, ctypes.byref(code)):
+            return "退出码=不可用(Windows错误=%d)" % ctypes.get_last_error()
+        if code.value == 259:
+            return "退出码=不可用(进程仍运行或返回259)"
+        return "退出码=%d (0x%08X) 来源=保留句柄" % (code.value, code.value)
+
+    def close(self):
+        if self._handle:
+            self._kernel.CloseHandle(self._handle)
+            self._handle = None
+
+
+def _battle_snapshot(proc):
+    """Read small, bounded process statistics without inspecting memory or arguments."""
+    values = []
+    for label, fn in (
+        ("状态", proc.status),
+        ("线程", proc.num_threads),
+        ("句柄", getattr(proc, "num_handles", lambda: "不支持") ),
+        ("工作集", lambda: proc.memory_info().rss),
+        ("私有字节", lambda: getattr(proc.memory_info(), "private", "不支持")),
+        ("CPU时间秒", lambda: round(sum(proc.cpu_times()[:2]), 3)),
+    ):
+        try:
+            values.append("%s=%s" % (label, fn()))
+        except Exception as exc:
+            values.append("%s=不可用(%s)" % (label, type(exc).__name__))
+    return " ".join(values)
+
+
 def _watch_processes():
     try:
         import psutil
@@ -179,30 +232,57 @@ def _watch_processes():
         record("进程监测不可用：缺少 psutil")
         return
     previous = {}
+    handles = {}
+    next_sample = {}
     first = True
-    while not _STOP.is_set():
-        current = {}
-        try:
-            for proc in psutil.process_iter(["pid", "name", "create_time", "exe"]):
-                info = proc.info
-                if info.get("name") in _PROCESSES:
-                    key = (info["pid"], info.get("create_time"))
-                    current[key] = (info.get("name"), info.get("exe"), proc)
-            for key, (name, exe, _proc) in current.items():
-                if key not in previous:
-                    record("%s %s pid=%s 创建=%s 路径=%s" %
-                           ("进程已存在" if first else "进程启动",
-                            name, key[0], _iso(key[1]) if key[1] else "?", exe or "?"))
-            for key, (name, _exe, proc) in previous.items():
-                if key not in current:
-                    record("进程退出 %s pid=%s 创建=%s %s" %
-                           (name, key[0], _iso(key[1]) if key[1] else "?",
-                            _process_exit_status(proc)))
-            previous = current
-            first = False
-        except Exception as exc:
-            record("进程监测异常 %r" % exc)
-        _STOP.wait(1)
+    try:
+        while not _STOP.is_set():
+            current = {}
+            try:
+                now = time.time()
+                for proc in psutil.process_iter(["pid", "name", "create_time", "exe"]):
+                    info = proc.info
+                    if info.get("name") in _PROCESSES:
+                        key = (info["pid"], info.get("create_time"))
+                        current[key] = (info.get("name"), info.get("exe"), proc)
+                for key, (name, exe, proc) in current.items():
+                    if key not in previous:
+                        record("%s %s pid=%s 创建=%s 路径=%s" %
+                               ("进程已存在" if first else "进程启动",
+                                name, key[0], _iso(key[1]) if key[1] else "?", exe or "?"))
+                        if name == "SSJJ_BattleClient_Unity.exe":
+                            if os.name == "nt":
+                                try:
+                                    handles[key] = _WindowsProcessHandle(key[0])
+                                    record("战斗进程诊断 pid=%s 退出句柄=已保留" % key[0])
+                                except OSError as exc:
+                                    record("战斗进程诊断 pid=%s 退出句柄=不可用(%s)" % (key[0], exc))
+                            next_sample[key] = now
+                    if (name == "SSJJ_BattleClient_Unity.exe"
+                            and now >= next_sample.get(key, now + 1)
+                            and (not key[1] or now - key[1] <= 15)):
+                        record("战斗进程启动快照 pid=%s 创建=%s %s" %
+                               (key[0], _iso(key[1]) if key[1] else "?", _battle_snapshot(proc)))
+                        next_sample[key] = now + 1
+                for key, (name, _exe, proc) in previous.items():
+                    if key not in current:
+                        handle = handles.pop(key, None)
+                        try:
+                            status = handle.exit_status() if handle else _process_exit_status(proc)
+                            record("进程退出 %s pid=%s 创建=%s %s" %
+                                   (name, key[0], _iso(key[1]) if key[1] else "?", status))
+                        finally:
+                            if handle:
+                                handle.close()
+                        next_sample.pop(key, None)
+                previous = current
+                first = False
+            except Exception as exc:
+                record("进程监测异常 %r" % exc)
+            _STOP.wait(0.25)
+    finally:
+        for handle in handles.values():
+            handle.close()
 
 
 def _process_exit_status(proc):
@@ -597,6 +677,69 @@ try {
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "事件日志读取失败: %r" % exc
 
+
+
+def _wer_reports(start_time, program_data=None):
+    """Collect bounded WER signatures and dump metadata, never dump contents."""
+    if os.name != "nt" and program_data is None:
+        return "仅 Windows 可读取错误报告"
+    program_data = Path(program_data or os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+    root = program_data / "Microsoft" / "Windows" / "WER"
+    names = {name.lower() for name in _PROCESSES}
+    candidates = []
+    errors = []
+    for folder in ("ReportArchive", "ReportQueue"):
+        base = root / folder
+        try:
+            for directory in base.iterdir():
+                if not directory.is_dir() or not directory.name.lower().startswith(("appcrash_", "apphang_")):
+                    continue
+                report = directory / "Report.wer"
+                try:
+                    modified = report.stat().st_mtime
+                    if modified >= start_time - 60:
+                        candidates.append((modified, report))
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    errors.append("报告不可读取 %s: %s" % (report, exc))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append("报告目录不可读取 %s: %s" % (base, exc))
+    lines = []
+    count = 0
+    for modified, report in sorted(candidates, key=lambda item: item[0], reverse=True):
+        try:
+            with report.open("rb") as stream:
+                raw = stream.read(256 * 1024 + 1)
+            truncated = len(raw) > 256 * 1024
+            raw = raw[:256 * 1024]
+            text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig", "replace")
+            fields = text.splitlines()
+            application = next((line.partition("=")[2].strip().lower()
+                                for line in fields if line.startswith("Sig[0].Value=")), "")
+            if application not in names:
+                continue
+            lines.append("报告=%s 修改=%s%s" % (report, _iso(modified), "（已截断）" if truncated else ""))
+            for line in fields:
+                if re.match(r"^(?:EventType|ReportIdentifier|ReportStatus|EventTime|Sig\[\d+\]\.(?:Name|Value))=", line):
+                    lines.append("  " + line[:1024])
+            try:
+                for item in report.parent.iterdir():
+                    if item.is_file() and item.suffix.lower() in (".dmp", ".mdmp", ".hdmp"):
+                        info = item.stat()
+                        lines.append("  转储=%s 大小=%d 修改=%s（仅元数据）" %
+                                     (item.name, info.st_size, _iso(info.st_mtime)))
+            except OSError as exc:
+                lines.append("  转储元数据读取失败: %s" % exc)
+            count += 1
+            if count >= 20:
+                lines.append("报告数量已限制为20条")
+                break
+        except OSError as exc:
+            errors.append("报告读取失败 %s: %s" % (report, exc))
+    return "\n".join(lines + errors) if lines or errors else "未找到本次会话相关的 Windows 错误报告"
 
 
 def _windows_security_evidence(start_time):
@@ -1022,6 +1165,8 @@ def export(destination=None):
         out.write("===== 游戏文件与代理残留状态 =====\n%s\n\n" % redact(_file_state()))
         out.write("===== Windows 应用程序崩溃事件 =====\n%s\n\n" %
                   redact(_windows_events(_START)))
+        out.write("===== Windows 错误报告签名与转储元数据 =====\n%s\n\n" %
+                  redact(_wer_reports(_START)))
         out.write("===== Windows VBS 与代码完整性 =====\n%s\n\n" %
                   redact(_windows_integrity(_START)))
         out.write("===== 相关安全事件（会话前 24 小时至今）=====\n%s\n\n" %

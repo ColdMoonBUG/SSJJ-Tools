@@ -1,5 +1,10 @@
 # ---- 构建产物 / 大文件：不进版本库 ----
 dist/
+dist*/
+versions/
+_local/
+_trash/
+_analysis/
 dist-streamer-experiment/
 build/
 _trash/
@@ -31,6 +36,14 @@ tests/**/obj/
 risk/proxy/*.obj
 risk/proxy/*.lib
 risk/proxy/_patch*
+risk/proxy/hid.dll
+risk/proxy/version.dll
+risk/proxy/payload_dll.h
+*.pid
+cover_failed.json
+_*.py
+_*.dll
+_manifest_cache.xml*
 **/__pycache__/
 __pycache__/
 

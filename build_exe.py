@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
 """打包 生死狙击工具箱.exe。
 
-    python build_exe.py            打包到 dist\\，不动现有 exe
-    python build_exe.py --deploy   打包后把新 exe 放到根目录（旧 exe 挪进 _trash\\）
+    python build_exe.py            打包到 versions\\v<版本>\\dist\\
+    python build_exe.py --deploy   另部署到 versions\\v<版本>\\app\\
+    python build_exe.py --release  另生成 versions\\v<版本>\\release\\ 便携包
 
 为什么要自己写：仓库里没有 .spec，之前那个 49MB 的 onefile 是手工敲
 PyInstaller 命令行出来的，参数没留下来。风险模式的 risk 包、预编译载荷、
 证书目录都要跟着进包，所以参数必须固定成脚本，不能每次靠记忆。
 """
 import os
+import json
 import shutil
 import subprocess
 import sys
 import time
+from importlib.util import find_spec
 from pathlib import Path
 from toolbox.updater import APP_VERSION
 
@@ -20,14 +23,20 @@ ROOT = Path(__file__).resolve().parent
 ENTRY = ROOT / "toolbox" / "ssjj_toolbox.py"
 NAME = "生死狙击工具箱"
 PAYLOAD = ROOT / "risk" / "payload"
-DIST = ROOT / "dist"
+VERSION_DIR = ROOT / "versions" / ("v" + APP_VERSION)
+DIST = VERSION_DIR / "dist"
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     argv = list(sys.argv[1:] if argv is None else argv)
     deploy = "--deploy" in argv
+    hard = "--hard" in argv
     dist_arg = next((a.split("=", 1)[1] for a in argv if a.startswith("--dist-dir=")), None)
     dist = Path(dist_arg).resolve() if dist_arg else DIST
+    VERSION_DIR.mkdir(parents=True, exist_ok=True)
+    name = NAME + "-强杀版" if hard else NAME
 
     if not ENTRY.is_file():
         raise SystemExit("找不到入口: %s" % ENTRY)
@@ -44,11 +53,21 @@ def main(argv=None):
         subprocess.run([sys.executable, str(ROOT / "risk" / "proxy" / "build_proxy.py"),
                         "--payload", payload], cwd=str(ROOT), check=True)
 
+    fmod_spec = find_spec("fmod_toolkit")
+    fmod = (Path(fmod_spec.origin).parent / "libfmod" / "Windows" / "x64" / "fmod.dll"
+            if fmod_spec and fmod_spec.origin else None)
+    if not fmod or not fmod.is_file():
+        raise SystemExit("构建环境缺少 fmod.dll，无法打包含 Unity 资源读取功能的 EXE")
+    build_env = os.environ.copy()
+    build_env["PYFMODEX_DLL_PATH"] = str(fmod)
+
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean", "--onefile", "--noconsole", "--uac-admin",
-        "--name", NAME,
+        "--name", name,
         "--distpath", str(dist),
+        "--workpath", str(VERSION_DIR / "work"),
+        "--specpath", str(VERSION_DIR / "spec"),
         "--paths", str(ROOT),            # ssjj_paths / local_cdn / risk
         "--paths", str(ENTRY.parent),    # backend / ui
         # 预编译载荷：打包版没有 dotnet，注入时只能读包内这一份
@@ -56,13 +75,14 @@ def main(argv=None):
         "--add-data", "%s;risk\\payload" % PAYLOAD,
         # hid.dll 代理（进程内加载通道）。不带这个，点「部署代理」会找不到 DLL。
         "--add-data", "%s;risk\\proxy" % (ROOT / "risk" / "proxy" / "hid.dll"),
-        "--add-data", "%s;risk\\data" % (ROOT / "risk" / "data" / "lobby_streamer_eccd118a.bsdiff"),
+        "--add-data", "%s;risk\\data" % (ROOT / "risk" / "data" / "lobby_streamer_eccd118a_report.bsdiff"),
         "--add-data", "%s;." % (ROOT / "weapon_catalog.json"),
         # 保留 bundle_index.json 供旧静态记录还原与皮肤目录兜底
         "--add-data", "%s;toolbox\\data" % (ENTRY.parent / "data"),
         # 大厅反编译脚本、缓存库、_analysis 及已停用的静态改包重依赖都不进包（UnityPy / PIL 保留供自定义 Mod 使用）
-        "--exclude-module", "fmod_toolkit",
-        "--exclude-module", "pyfmodex",
+        # UnityPy.export 会无条件 import fmod_toolkit（音频转换那个模块），
+        # 排掉它会让 Texture2D.image 这条换肤主路径在打包版里直接
+        # ModuleNotFoundError，所以这两个模块必须留在包里（合计 ~2.6MB）。
         "--exclude-module", "matplotlib",
         "--exclude-module", "numpy",
         "--exclude-module", "pandas",
@@ -71,27 +91,41 @@ def main(argv=None):
         "--exclude-module", "PySide6.QtQuick",
         "--exclude-module", "PySide6.QtMultimedia",
     ]
+    if hard:
+        # 强杀版：多带一个标记文件，启动时把 risk_hard.txt 置 on。
+        # 普通版不带，行为与现在完全一致。
+        cmd += ["--add-data", "%s;risk\\data" % (ROOT / "risk" / "data" / "hard_default.marker")]
     # backend 里风险模式是 importlib.import_module("risk." + name) 动态导入的，
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
     for mod in ("quick_login", "skin_swap", "skin_pack", "custom_mods", "oneclick",
                 "updater", "diagnostics", "ui.diagnostic_export",
-                "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer",
+                "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
                 "risk.lobby", "risk.injector", "risk.mitm", "risk.guard",
                 "risk.proxy", "risk.proxy.build_proxy", "risk.privilege",
                 "risk.selftest", "risk.livetest", "risk.__main__",
                 "cryptography", "cryptography.x509", "cryptography.hazmat.primitives.asymmetric.rsa"):
         cmd += ["--hidden-import", mod]
+    # UnityPy 是运行期按名导入子模块的（UnityPy.resources 等），单独点名否则
+    # 打出来的 exe 里只有一个空壳包，自检和「还原静态改包」都会 ModuleNotFoundError。
+    cmd += ["--collect-submodules", "UnityPy", "--collect-data", "UnityPy"]
+    # UnityPy.export -> AudioClipConverter -> fmod_toolkit -> pyfmodex，链条末端是
+    # ctypes 加载 libfmod/Windows/x64/fmod.dll；只要少了这个 DLL，Texture2D.image
+    # 整条换肤主路径在打包版里就会 ImportError。所以两个包连二进制一起收。
+    cmd += ["--collect-all", "fmod_toolkit", "--collect-all", "pyfmodex"]
+    # astc_encoder 是 UnityPy 解码 ASTC 贴图的依赖，它又依赖 archspec 的
+    # json/cpu/*.json 数据表；少一个 json 就是「FileNotFoundError: microarchitectures.json」。
+    cmd += ["--collect-all", "astc_encoder", "--collect-all", "archspec"]
     cmd += [
         str(ENTRY),
     ]
     print("[*] %s" % " ".join('"%s"' % c if " " in c else c for c in cmd))
     t0 = time.time()
-    rc = subprocess.call(cmd, cwd=str(ROOT))
+    rc = subprocess.call(cmd, cwd=str(ROOT), env=build_env)
     if rc != 0:
         print("[!] PyInstaller 失败，退出码 %d" % rc)
         return rc
-    exe = dist / (NAME + ".exe")
+    exe = dist / (name + ".exe")
     if not exe.is_file():
         print("[!] 没找到产物: %s" % exe)
         return 3
@@ -101,9 +135,17 @@ def main(argv=None):
     if deploy:
         trash = ROOT / "_trash"
         trash.mkdir(exist_ok=True)
-        cur = ROOT / (NAME + ".exe")
+        # 本地运行包按版本隔离，避免把构建文件散落在源码根目录。
+        app_dir = VERSION_DIR / "app"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        data_root = ROOT / "_local"
+        data_root.mkdir(parents=True, exist_ok=True)
+        (app_dir / "toolbox_data.json").write_text(
+            json.dumps({"data_root": str(data_root)}, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        cur = app_dir / (name + ".exe")
         if cur.is_file():
-            old = trash / ("%s.exe.%s" % (NAME, time.strftime("%Y%m%d-%H%M%S")))
+            old = trash / ("%s.exe.%s" % (name, time.strftime("%Y%m%d-%H%M%S")))
             try:
                 cur.replace(old)
                 print("[*] 旧 exe -> %s" % old)
@@ -115,12 +157,12 @@ def main(argv=None):
 
     if "--release" in argv:
         import zipfile
-        rel_root = ROOT / "release"
+        rel_root = VERSION_DIR / "release"
         stage_dir = rel_root / "_stage"
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
         stage_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(exe), str(stage_dir / (NAME + ".exe")))
+        shutil.copy2(str(exe), str(stage_dir / (name + ".exe")))
 
         readme = stage_dir / "使用说明.txt"
         readme.write_text(
@@ -137,9 +179,8 @@ def main(argv=None):
             "- 加载方式是「代理 DLL」：工具箱往游戏的 battle\\*_64\\ 目录写一个\r\n"
             "  hid.dll。战斗端启动时 Windows 加载器会先加载它，载荷在游戏进程\r\n"
             "  内部自己进 mono 运行时。\r\n"
-            "- 全程不 OpenProcess、不 VirtualAllocEx、不 CreateRemoteThread、不留匿名\r\n"
-            "  可执行页 —— 那套跨进程注入会被 GameGuard 当场杀掉（npggNT64.des 报\r\n"
-            "  0x80000004），代理 DLL 是唯一能活下来的通道。\r\n"
+            "- 加载通道为本地代理 DLL。部分机器在载荷加载阶段仍可能与游戏保护\r\n"
+            "  模块冲突；出现卡加载或异常退出时，请导出诊断日志反馈。\r\n"
             "- 代理一进进程就把自己从模块链表里摘掉并伪装系统路径，同时由自身定时器\r\n"
             "  与工具箱协同将文件快速改名成 .hid.dat，绕开 RuntimeCheatGuard 自检。\r\n"
             "- 换肤规则是「冷加载」：进场应用一次就结束，进程里不留常驻线程。\r\n\r\n"
@@ -174,19 +215,38 @@ def main(argv=None):
         bat.write_text(
             "@echo off\r\n"
             "chcp 65001 >nul\r\n"
-            "set \"TARGET=%~dp0生死狙击工具箱.exe\"\r\n"
+            "set \"TARGET=%~dp0" + name + ".exe\"\r\n"
             "powershell -NoProfile -Command \""
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\生死狙击工具箱.lnk');"
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\" + name + ".lnk');"
             "$s.TargetPath='%TARGET%';"
             "$s.WorkingDirectory='%~dp0';"
             "$s.Description='生死狙击工具箱 - 官方启动与武器换肤';"
             "$s.Save()\"\r\n"
-            "echo 已在桌面创建「生死狙击工具箱」快捷方式！\r\n"
+            "echo 已在桌面创建「" + name + "」快捷方式！\r\n"
             "pause\r\n",
             encoding="utf-8",
         )
+        if hard:
+            # 强杀版的说明与快捷方式都得指向自己的文件名，别把普通版覆盖了。
+            # newline='' 两个方向都要带上，否则 \r\n 会被当成换行再各补一个 \r，
+            # 生成出来的说明每行之间都会多一个空行。
+            with open(str(readme), "r", encoding="utf-8-sig", newline="") as f:
+                txt = f.read()
+            txt = txt.replace("生死狙击工具箱.exe", name + ".exe")
+            txt = txt.replace("【默认关闭的东西】",
+                              "【强杀模式（本版本默认开启）】\r\n"
+                              "- 战斗端进程里额外装一层硬拦截：VEH 吞 STATUS_SINGLE_STEP / 断点 / 对齐，\r\n"
+                              "  清掉线程 TF 单步标志；TerminateProcess / ExitProcess / RtlExitUserProcess /\r\n"
+                              "  NtTerminateProcess 的自杀调用直接忽略；EnumProcessModules(Ex) /\r\n"
+                              "  K32EnumProcessModules(Ex) / Module32FirstW/NextW 的返回里摘掉 hid.dll；\r\n"
+                              "  IsDebuggerPresent / CheckRemoteDebuggerPresent 恒报「无调试器」。\r\n"
+                              "- 想回到温和模式：首页「⑤ 高级开关」把「强杀模式」的勾去掉，再进一局。\r\n"
+                              "- 每局的拦截统计写在 risk_inject.log 的 [shield] 行里。\r\n\r\n"
+                              "【默认关闭的东西】")
+            with open(str(readme), "w", encoding="utf-8-sig", newline="") as f:
+                f.write(txt)
 
-        zip_name = "生死工具箱" + APP_VERSION
+        zip_name = "生死工具箱" + APP_VERSION + ("-强杀版" if hard else "")
         for a in argv:
             if a.startswith("--zip-name="):
                 zip_name = a.split("=", 1)[1].strip() or zip_name

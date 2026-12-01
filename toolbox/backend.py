@@ -26,6 +26,7 @@ import ssjj_paths as P
 import local_cdn as C
 import swf_fps
 import core
+import preload_location
 import ssjj_boost
 import exhaustive_fetch as EF
 
@@ -374,7 +375,15 @@ def battle_manifest_counts(ttl=600):
 
 
 def battle_preload_dir():
-    return core.default_preload_dir()
+    return preload_location.selected_dir()
+
+
+def battle_set_preload_dir(path):
+    return preload_location.set_dir(path)
+
+
+def battle_official_preload_dir():
+    return str(preload_location.official_dir())
 
 
 def battle_cache_stats():
@@ -510,7 +519,7 @@ def _enum_names(key):
 
 
 def _pref_subs():
-    """Wooduan 下含 Unity PlayerPrefs 帧率项的注册表子键。"""
+    """Find the battle client's PlayerPrefs key, including a fresh install."""
     out = []
     try:
         root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, WOODUAN_KEY)
@@ -529,9 +538,19 @@ def _pref_subs():
                     names = _enum_names(k)
             except OSError:
                 continue
-            if any(re.match(r"^FrameLimit_h\d+$", n) for n in names):
+            if (_pref_hash_name("FrameLimitVersion") in names or
+                    _pref_hash_name("FrameLimit") in names):
                 out.append(sub)
     return out
+
+
+def _pref_hash_name(name):
+    # Unity Windows PlayerPrefs uses djb2 with XOR (confirmed against the
+    # client's FrameLimitVersion_h648307543 and VSyncVersion_h2511563662).
+    value = 5381
+    for byte in name.encode("utf-8"):
+        value = ((value * 33) ^ byte) & 0xffffffff
+    return "%s_h%d" % (name, value)
 
 
 def _pref_name(sub, pattern):
@@ -567,7 +586,7 @@ def game_fps_state():
     sub = subs[0]
     fname, limit = _pref_name(sub, r"^FrameLimit_h\d+$")
     vname, vsync = _pref_name(sub, r"^VSync_h\d+$")
-    st.update(found=fname is not None, key="HKCU\\%s\\%s" % (WOODUAN_KEY, sub),
+    st.update(found=True, key="HKCU\\%s\\%s" % (WOODUAN_KEY, sub),
               limit=int(limit) if fname else None,
               vsync=(int(vsync) != 0) if vname else None)
     return st
@@ -579,26 +598,23 @@ def game_fps_set(limit=None, vsync_off=None):
         return False, "战斗客户端正在运行：先退出游戏再写，否则退出时会被游戏覆盖。"
     subs = _pref_subs()
     if not subs:
-        return False, "没有找到游戏设置项。先启动一次战斗客户端，让它生成 FrameLimit 后再回来。"
+        return False, "没有找到战斗端设置目录。请先进入一次战斗客户端。"
     sub = subs[0]
     path = WOODUAN_KEY + "\\" + sub
     done = []
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
                             winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
-            fname, _old = _pref_name(sub, r"^FrameLimit_h\d+$")
-            if limit is not None and fname:
-                winreg.SetValueEx(k, fname, 0, winreg.REG_DWORD, int(limit))
+            if limit is not None:
+                winreg.SetValueEx(k, _pref_hash_name("FrameLimit"), 0,
+                                  winreg.REG_DWORD, int(limit))
                 done.append("帧率上限 %d fps" % int(limit))
-            vname, _v = _pref_name(sub, r"^VSync_h\d+$")
-            if vsync_off is not None and vname:
-                winreg.SetValueEx(k, vname, 0, winreg.REG_DWORD,
+            if vsync_off is not None:
+                winreg.SetValueEx(k, _pref_hash_name("VSync"), 0, winreg.REG_DWORD,
                                   0 if vsync_off else 1)
                 done.append("垂直同步" + ("关闭" if vsync_off else "开启"))
     except OSError as e:
         return False, "写注册表失败：%r" % (e,)
-    if not done:
-        return False, "游戏还没生成对应设置项，先启动一次战斗客户端。"
     return True, "已写入游戏设置：" + "，".join(done) + "。启动战斗端后生效。"
 
 
@@ -624,7 +640,7 @@ def game_quality_state():
 
 
 def game_quality_set(preset):
-    """游戏退出后写入已有画质项；写入失败时尽量恢复原值并明确报错。"""
+    """Write quality PlayerPrefs, including values not yet saved by the game."""
     if preset not in GAME_QUALITY_PRESETS:
         return False, "未知画质档位：" + str(preset)
     if battle_running():
@@ -637,20 +653,21 @@ def game_quality_set(preset):
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
                             winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
             values = _quality_values(key)
-            missing = [field for field in _QUALITY_FIELDS if field not in values]
-            if missing:
-                return False, "缺少画质设置项：" + "、".join(missing) + "。请先在游戏里调整一次画质。"
             written = []
             try:
                 for field, value in GAME_QUALITY_PRESETS[preset].items():
-                    name, old = values[field]
+                    name = _pref_hash_name(field)
+                    old = values.get(field, (name, None))[1]
                     winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value)
                     written.append((name, old))
             except OSError as exc:
                 failed = []
                 for name, old in reversed(written):
                     try:
-                        winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, old)
+                        if old is None:
+                            winreg.DeleteValue(key, name)
+                        else:
+                            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, old)
                     except OSError:
                         failed.append(name)
                 msg = "写画质设置失败：%s" % exc
@@ -803,6 +820,12 @@ def set_background(mod_dir, src, fit=0, enable=True):
     if not mod_dir:
         return False, "没有找到已部署的 SingleSkinMod 目录"
     dst_dir = mod_dir if os.path.basename(mod_dir) == "SingleSkinMod" else _mod_root_of(mod_dir)
+    battle_dir = os.path.dirname(dst_dir)
+    plugin = os.path.join(battle_dir, "BepInEx", "plugins", "SingleSkinMod.dll")
+    if not os.path.isfile(plugin):
+        return False, "当前战斗端没有 SingleSkinMod.dll；请先部署插件，图片尚未替换。"
+    if not os.path.isfile(src):
+        return False, "图片不存在：" + str(src)
     os.makedirs(dst_dir, exist_ok=True)
     ext = os.path.splitext(src)[1].lower() or ".jpg"
     dst = os.path.join(dst_dir, "users_background" + ext)
@@ -1034,12 +1057,37 @@ def _payload_flag(name, text):
             pass
 
 
+def _local_flag_path(name):
+    """载荷读取的标志文件位置：%LOCALAPPDATA%\\ssjj-toolbox\\<name>。"""
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    return os.path.join(base, 'ssjj-toolbox', name)
+
+
+def hard_mode_enabled():
+    """强杀模式是否已开（risk_hard.txt 内容 on/1/true/yes）。"""
+    try:
+        path = _local_flag_path('risk_hard.txt')
+        if not os.path.isfile(path):
+            return False
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            return f.read().strip().lower() in ('on', '1', 'true', 'yes')
+    except Exception:
+        return False
+
+
 def risk_inject_option(key, value=None):
     """读/写 inject.* 下的冷加载、ACE 策略、自动提权开关。
 
     载荷在游戏进程里读不到这里的 json，所以两个「策略」类开关会同步成
     %LOCALAPPDATA%\\ssjj-toolbox 下的标志文件：文件存在 == 打开。
     """
+    if key == 'hard':
+        # 强杀模式不是 inject.* 里的配置，只是一个载荷侧标志文件；
+        # 读的时候直接看文件，写的时候两边都落一份（与其它策略开关一致）。
+        if value is None:
+            return hard_mode_enabled()
+        _payload_flag('risk_hard.txt', 'on' if value else 'off')
+        return bool(value)
     cfg = _risk_mod('config')
     if value is None:
         return cfg.get('inject.' + key)
@@ -1561,8 +1609,21 @@ def startup_housekeeping():
 _STREAMER_DEFAULTS = {
     "enabled": False,
     "fake_name": "神秘玩家",
+    "fake_server": "",
+    "fake_team": "",
+    "vip_level": -1,
     "lobby_overlay": True,
 }
+
+
+def streamer_full_server(name: str) -> str:
+    """Accept the game's two-character region shorthand as a full display name."""
+    server = str(name or "").strip().strip("[]")
+    if len(server) >= 2 and server[0] in "联电双" and server[1:] in tuple(str(i) for i in range(1, 11)):
+        server = server[0] + "一二三四五六七八九十"[int(server[1:]) - 1]
+    if len(server) == 2 and server[0] in "联电双" and server[1] in "一二三四五六七八九十":
+        return {"联": "联通", "电": "电信", "双": "双线"}[server[0]] + server[1] + "区"
+    return server
 
 
 def streamer_config_path() -> Path:
@@ -1582,21 +1643,42 @@ def streamer_load_config() -> dict:
                 cfg["enabled"] = bool(raw.get("enabled", False))
                 name = str(raw.get("fake_name") or "").strip()
                 cfg["fake_name"] = name or _STREAMER_DEFAULTS["fake_name"]
+                cfg["fake_server"] = streamer_full_server(raw.get("fake_server"))[:32]
+                cfg["fake_team"] = str(raw.get("fake_team") or "").strip()[:32]
+                level = int(raw.get("vip_level", -1))
+                cfg["vip_level"] = level if -1 <= level <= 18 else -1
                 cfg["lobby_overlay"] = bool(raw.get("lobby_overlay", True))
     except Exception:
         pass
     return cfg
 
 
-def streamer_save_config(enabled: bool, fake_name: str, lobby_overlay: bool = True):
+def streamer_save_config(enabled: bool, fake_name: str, lobby_overlay: bool = True,
+                         fake_server: str = "", vip_level: int = -1,
+                         fake_team: str = ""):
     """原子写入直播模式配置（.tmp + os.replace，UTF-8 无 BOM）。
 
     返回 (True, cfg) 或 (False, err_msg)。
     """
     name = str(fake_name or "").strip() or _STREAMER_DEFAULTS["fake_name"]
+    server = streamer_full_server(fake_server)
+    team = str(fake_team or "").strip()
+    if len(server) > 32:
+        return False, "显示区服最多 32 个字符。"
+    if len(team) > 32:
+        return False, "显示战队名最多 32 个字符。"
+    try:
+        level = int(vip_level)
+    except (TypeError, ValueError):
+        return False, "VIP 展示等级必须在 0 到 18 之间，或选择保持原等级。"
+    if level < -1 or level > 18:
+        return False, "VIP 展示等级必须在 0 到 18 之间，或选择保持原等级。"
     cfg = {
         "enabled": bool(enabled),
         "fake_name": name,
+        "fake_server": server,
+        "fake_team": team,
+        "vip_level": level,
         "lobby_overlay": bool(lobby_overlay),
     }
     path = streamer_config_path()
@@ -1618,11 +1700,21 @@ def streamer_save_config(enabled: bool, fake_name: str, lobby_overlay: bool = Tr
 
 
 def streamer_lobby_experiment(install=True):
-    """选择或恢复实验大厅；只影响下一次启动。"""
-    from risk import lobby_streamer
+    """准备或恢复大厅资源和微端窗口的本机显示。"""
+    from risk import lobby_streamer, microclient_streamer
     from risk.paths import DATA_ROOT
 
     record = Path(DATA_ROOT) / "streamer_lobby_experiment.json"
+    caption_record = streamer_config_path().with_name("microclient_streamer.json")
     if install:
-        return lobby_streamer.install(P.PARAS, P.CACHE_DIR, record, streamer_config_path())
-    return lobby_streamer.restore(P.PARAS, record)
+        result = lobby_streamer.install(P.PARAS, P.CACHE_DIR, record, streamer_config_path())
+        cfg = streamer_load_config()
+        if cfg["enabled"] and cfg["lobby_overlay"]:
+            microclient_streamer.install(P.GAME_DIR, caption_record,
+                                         cfg["fake_name"], cfg["fake_server"])
+        else:
+            microclient_streamer.restore(P.GAME_DIR, caption_record)
+        return result
+    caption_restored = microclient_streamer.restore(P.GAME_DIR, caption_record)
+    lobby_restored = lobby_streamer.restore(P.PARAS, record)
+    return caption_restored or lobby_restored

@@ -41,9 +41,34 @@ STATE_FILE = os.path.join(HERE, "state.json")
 
 
 def load_manifest(base, platform, refresh=False):
-    cache = None if refresh else MANIFEST_CACHE
-    txt, src = core.fetch_manifest(base, platform, "0.0.0", cache)
-    return core.parse_manifest(txt), src
+    version_file = MANIFEST_CACHE + ".version"
+    try:
+        version = core.fetch_version(base, platform)
+    except Exception:
+        # Offline use of a previously verified manifest is still useful.
+        if not refresh and os.path.isfile(MANIFEST_CACHE):
+            txt = open(MANIFEST_CACHE, encoding="utf-8").read()
+            items = core.parse_manifest(txt)
+            if items:
+                return items, "cache (offline)"
+        raise
+    cached_version = ""
+    if os.path.isfile(version_file):
+        cached_version = open(version_file, encoding="utf-8").read().strip()
+    cache = MANIFEST_CACHE if cached_version == version and not refresh else None
+    txt, src = core.fetch_manifest(base, platform, version, cache)
+    items = core.parse_manifest(txt)
+    if not items:
+        raise RuntimeError("战斗资源清单为空或格式不正确")
+    if src != "cache":
+        os.makedirs(os.path.dirname(MANIFEST_CACHE), exist_ok=True)
+        tmp = MANIFEST_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as stream:
+            stream.write(txt)
+        os.replace(tmp, MANIFEST_CACHE)
+        with open(version_file, "w", encoding="utf-8") as stream:
+            stream.write(version)
+    return items, src
 
 
 def human(n):

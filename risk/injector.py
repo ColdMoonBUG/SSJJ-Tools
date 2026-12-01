@@ -33,6 +33,7 @@ import datetime
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -943,16 +944,26 @@ def inject(pid, dll_path=None, target_name=DEFAULT_TARGET, timeout=30,
 
 def _csc():
     r"""在已安装的 dotnet SDK 里找最新的 Roslyn csc.dll。"""
-    root = r"C:\Program Files\dotnet\sdk"
+    roots = [os.environ.get("DOTNET_ROOT"), os.environ.get("DOTNET_ROOT_X64")]
+    dotnet = shutil.which("dotnet")
+    if dotnet:
+        roots.append(os.path.dirname(os.path.realpath(dotnet)))
+    roots.extend((
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "dotnet"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "dotnet"),
+    ))
     best = None
-    try:
-        names = sorted(os.listdir(root))
-    except OSError:
-        return None
-    for name in names:
-        p = os.path.join(root, name, "Roslyn", "bincore", "csc.dll")
-        if os.path.isfile(p):
-            best = (name, p)
+    for root in roots:
+        if not root:
+            continue
+        try:
+            names = os.listdir(os.path.join(root, "sdk"))
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(root, "sdk", name, "Roslyn", "bincore", "csc.dll")
+            if os.path.isfile(p) and (best is None or name > best[0]):
+                best = (name, p)
     return best[1] if best else None
 
 

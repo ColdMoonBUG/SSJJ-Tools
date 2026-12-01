@@ -24,8 +24,10 @@ from ui.widgets import glyph_icon, icon_badge
 
 NAV = [("一键启动", "one", "\uE768"),
        ("换肤注入", "risk", "\uE7BA"),
+       ("武器皮肤与加载图", "look", "\uE91B"),
        ("大厅帧率", "fps", "\uE7FC"),
        ("本地加速", "accel", "\uE896"),
+       ("资源下载", "res", "\uE8A7"),
        ("设置", "tools", "\uE713")]
 
 

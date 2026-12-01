@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import backend
+from catalog_order import new_arrival_codes, ordered_catalog
 import oneclick
 import quick_login
 import skin_pack
@@ -39,6 +40,7 @@ class OneclickPage(ScrollPage):
         super().__init__(app)
         self._busy = False
         self._catalog = {"weapons": [], "skins": []}
+        self._new_arrivals = set()
         self._skin_names = {}      # 皮肤包 code -> 中文名
         self._skins = []           # 当前武器的 [(短名, 显示名)]
         self._rules = []           # 与「武器皮肤」页共用的规则表
@@ -237,7 +239,7 @@ class OneclickPage(ScrollPage):
         # ------------------------------------------------ 直播模式（防窥 / 自定义显示 ID）
         streamer_card = Card(
             "直播模式（防窥 / 自定义显示 ID）",
-            "替换本机对局、大厅和房间的显示昵称。",
+            "替换本机对局、大厅和房间的显示昵称、区服、战队名与 VIP 图标。",
             glyph="\uE714",
         )
         self.badge_streamer = Badge("未开启")
@@ -248,10 +250,10 @@ class OneclickPage(ScrollPage):
         self.chk_streamer_mode = QCheckBox("开启直播模式（对局中实时生效）")
         self.chk_streamer_mode.setToolTip(
             "开启后战斗端会实时把本机玩家昵称替换为下方自定义昵称，可随时开启或关闭。")
-        self.chk_streamer_lobby = QCheckBox("启用大厅昵称显示")
+        self.chk_streamer_lobby = QCheckBox("启用大厅显示替换")
         self.chk_streamer_lobby.setChecked(True)
         self.chk_streamer_lobby.setToolTip(
-            "开启后替换本机大厅和房间内显示的昵称，需要开启本地加速并重新登录微端。")
+            "开启后替换本机大厅和房间内的昵称、区服、战队名及 VIP 图标，需要开启本地加速并重新登录微端。")
         sr1.addWidget(self.chk_streamer_mode)
         sr1.addWidget(self.chk_streamer_lobby)
         sr1.addStretch(1)
@@ -271,8 +273,35 @@ class OneclickPage(ScrollPage):
         sr2.addWidget(self.btn_streamer_apply)
         streamer_card.add_layout(sr2)
 
+        sr_display = QHBoxLayout()
+        sr_display.setSpacing(8)
+        sr_display.addWidget(QLabel("显示区服"))
+        self.cmb_streamer_server = QComboBox()
+        self.cmb_streamer_server.addItem("保持真实区服", "")
+        for server_name, _sid in quick_login.SERVERS:
+            self.cmb_streamer_server.addItem(server_name, server_name)
+        self.cmb_streamer_server.setToolTip("与登录选服列表一致；对局内显示两字符缩写，微端左上角显示完整区服名。")
+        sr_display.addWidget(self.cmb_streamer_server, 1)
+        sr_display.addWidget(QLabel("VIP 图标"))
+        self.cmb_streamer_vip = QComboBox()
+        self.cmb_streamer_vip.addItem("保持原等级", -1)
+        self.cmb_streamer_vip.addItem("隐藏", 0)
+        for level in range(1, 19):
+            self.cmb_streamer_vip.addItem("VIP %d" % level, level)
+        self.cmb_streamer_vip.setToolTip("只改变本机展示的图标，不改变账号权益。")
+        sr_display.addWidget(self.cmb_streamer_vip)
+        streamer_card.add_layout(sr_display)
+
+        sr_team = QHBoxLayout()
+        sr_team.setSpacing(8)
+        sr_team.addWidget(QLabel("显示战队名"))
+        self.ed_streamer_team = QLineEdit()
+        self.ed_streamer_team.setPlaceholderText("留空则显示真实战队名；只替换本机显示")
+        sr_team.addWidget(self.ed_streamer_team, 1)
+        streamer_card.add_layout(sr_team)
+
         sr3 = QHBoxLayout()
-        self.btn_streamer_lobby_test = QPushButton("准备大厅昵称")
+        self.btn_streamer_lobby_test = QPushButton("准备大厅显示")
         self.btn_streamer_lobby_restore = QPushButton("恢复原大厅")
         sr3.addWidget(self.btn_streamer_lobby_test)
         sr3.addWidget(self.btn_streamer_lobby_restore)
@@ -280,7 +309,7 @@ class OneclickPage(ScrollPage):
         streamer_card.add_layout(sr3)
 
         self.lb_streamer_hint = dim(
-            "大厅昵称需要本地加速，并重新登录微端后生效。"
+            "大厅显示替换需要本地加速，并重新登录微端后生效。"
             "房间聊天和系统消息可能仍显示真实昵称。",
             small=True,
         )
@@ -384,6 +413,20 @@ class OneclickPage(ScrollPage):
         ar1b.addWidget(self.spin_exit)
         ar1b.addStretch(1)
         adv.add_layout(ar1b)
+        ar1c = QHBoxLayout()
+        ar1c.setSpacing(10)
+        self.chk_hard = QCheckBox("强杀模式（拦下所有检测：VEH 吞单步/断点 + 14 个 API detour + 隐藏自身模块）")
+        self.chk_hard.setToolTip(
+            "勾上后战斗端里会额外装一层硬拦截：\n"
+            "· VEH 吞 STATUS_SINGLE_STEP / ALIGNMENT / BREAKPOINT，清掉线程 TF 单步标志\n"
+            "· TerminateProcess / ExitProcess / RtlExitUserProcess / NtTerminateProcess 的自杀调用直接忽略\n"
+            "· EnumProcessModules(Ex) / K32EnumProcessModules(Ex) / Module32FirstW/NextW 的返回里摘掉 hid.dll\n"
+            "· IsDebuggerPresent / CheckRemoteDebuggerPresent 恒为「没调试器」\n"
+            "默认关闭；关掉后就是原来的温和行为，代码一行没删。")
+        ar1c.addWidget(self.chk_hard)
+        ar1c.addStretch(1)
+        adv.add_layout(ar1c)
+
         ar2 = QHBoxLayout()
         ar2.setSpacing(8)
         self.btn_inj_on = QPushButton("启动注入守护")
@@ -412,6 +455,7 @@ class OneclickPage(ScrollPage):
         self.chk_streamer_lobby.toggled.connect(lambda _on: self._save_streamer_config(source="lobby"))
         self.btn_streamer_apply.clicked.connect(lambda: self._save_streamer_config(source="apply"))
         self.ed_streamer_name.returnPressed.connect(lambda: self._save_streamer_config(source="apply"))
+        self.ed_streamer_team.returnPressed.connect(lambda: self._save_streamer_config(source="apply"))
         self.btn_streamer_lobby_test.clicked.connect(lambda: self._streamer_lobby_experiment(True))
         self.btn_streamer_lobby_restore.clicked.connect(lambda: self._streamer_lobby_experiment(False))
         self.btn_add_rule.clicked.connect(self._add_rule)
@@ -427,6 +471,7 @@ class OneclickPage(ScrollPage):
         self.cmb_ace.currentIndexChanged.connect(self._ace_changed)
         self.chk_auto.toggled.connect(self._auto_toggled)
         self.chk_exit.toggled.connect(self._exit_toggled)
+        self.chk_hard.toggled.connect(self._hard_toggled)
         self.spin_exit.valueChanged.connect(self._exit_delay_changed)
         self.btn_inj_on.clicked.connect(self._inj_on)
         self.btn_inj_off.clicked.connect(self._inj_off)
@@ -525,7 +570,8 @@ class OneclickPage(ScrollPage):
         self.badge_admin.state("ok" if d.get("admin") else "warn")
 
         cat = d.get("cat") or {}
-        self._catalog = cat
+        self._catalog = ordered_catalog(cat)
+        self._new_arrivals = new_arrival_codes(self._catalog)
         self._skin_names = {}
         for s in cat.get("skins") or []:
             code = (s.get("code") or "")
@@ -533,16 +579,17 @@ class OneclickPage(ScrollPage):
                 self._skin_names[code] = s.get("name") or code
 
         # 分类下拉（原武器 + 目标建模共用同一套分类列表）
-        cats = []
-        for w in cat.get("weapons") or []:
-            c = w.get("cat") or ""
-            if c and c not in cats:
-                cats.append(c)
+        present = {w.get("cat") for w in self._catalog["weapons"] if w.get("cat")}
+        preferred = ("步枪", "狙击枪", "手枪", "近战", "冲锋枪", "机枪", "霰弹枪", "投掷", "特殊")
+        cats = [name for name in preferred if name in present]
+        cats.extend(sorted(present.difference(preferred)))
         for cmb in (self.cmb_cat, self.cmb_model_cat):
             cur_cat = cmb.currentText()
             cmb.blockSignals(True)
             cmb.clear()
             cmb.addItem("全部分类")
+            cmb.addItem("新上架")
+            cmb.setToolTip("新上架按官方物品编号取最近 80 把；列表按编号从新到旧排列。")
             for c in cats:
                 cmb.addItem(c)
             if cur_cat:
@@ -588,6 +635,7 @@ class OneclickPage(ScrollPage):
         # 高级开关同步
         for _w, _v in ((self.chk_cold, st.get("cold_swap", True)),
                        (self.chk_auto, st.get("auto_elevate", False)),
+                       (self.chk_hard, st.get("hard_mode", False)),
         (self.chk_exit, st.get("exit_hold", True))):
             _w.blockSignals(True)
             _w.setChecked(bool(_v))
@@ -636,7 +684,9 @@ class OneclickPage(ScrollPage):
             code = (w.get("code") or "")
             if not code:
                 continue
-            if cat and cat != "全部分类" and (w.get("cat") or "") != cat:
+            if cat == "新上架" and code not in self._new_arrivals:
+                continue
+            if cat and cat not in ("全部分类", "新上架") and (w.get("cat") or "") != cat:
                 continue
             name = w.get("name") or code
             hay = ("%s %s %s" % (name, code, w.get("search") or "")).lower()
@@ -669,7 +719,9 @@ class OneclickPage(ScrollPage):
             code = (w.get("code") or "")
             if not code:
                 continue
-            if cat and cat != "全部分类" and (w.get("cat") or "") != cat:
+            if cat == "新上架" and code not in self._new_arrivals:
+                continue
+            if cat and cat not in ("全部分类", "新上架") and (w.get("cat") or "") != cat:
                 continue
             name = w.get("name") or code
             hay = ("%s %s %s" % (name, code, w.get("search") or "")).lower()
@@ -810,6 +862,14 @@ class OneclickPage(ScrollPage):
             backend.risk_inject_option("auto_elevate", bool(on))
         except Exception:
             pass
+
+    def _hard_toggled(self, on):
+        try:
+            oneclick.set_hard_mode(bool(on))
+            self.log.line("[OK] 强杀模式 %s（下一局生效；逆操作就是把勾去掉）" % (
+                "已开：VEH + API detour 全装" if on else "已关：回到原温和模式"))
+        except Exception as exc:
+            self.log.line("[!] 切换失败：%r" % (exc,))
 
     def _exit_toggled(self, on):
         try:
@@ -1036,6 +1096,9 @@ class OneclickPage(ScrollPage):
         enabled = bool(cfg.get("enabled", False))
         fake_name = str(cfg.get("fake_name") or cfg.get("custom_name") or "").strip()
         lobby_overlay = bool(cfg.get("lobby_overlay", cfg.get("lobby_mask", True)))
+        fake_server = str(cfg.get("fake_server") or "")
+        fake_team = str(cfg.get("fake_team") or "")
+        vip_level = int(cfg.get("vip_level", -1))
 
         self.chk_streamer_mode.blockSignals(True)
         self.chk_streamer_mode.setChecked(enabled)
@@ -1049,6 +1112,13 @@ class OneclickPage(ScrollPage):
             self.ed_streamer_name.blockSignals(True)
             self.ed_streamer_name.setText(fake_name)
             self.ed_streamer_name.blockSignals(False)
+        if not self.cmb_streamer_server.hasFocus():
+            index = self.cmb_streamer_server.findData(fake_server)
+            self.cmb_streamer_server.setCurrentIndex(max(0, index))
+        if not self.ed_streamer_team.hasFocus():
+            self.ed_streamer_team.setText(fake_team)
+        vip_index = self.cmb_streamer_vip.findData(vip_level)
+        self.cmb_streamer_vip.setCurrentIndex(max(0, vip_index))
 
         self.badge_streamer.setText("已开启" if enabled else "未开启")
         self.badge_streamer.state("ok" if enabled else "")
@@ -1056,19 +1126,27 @@ class OneclickPage(ScrollPage):
     def _save_streamer_config(self, source="apply"):
         enabled = bool(self.chk_streamer_mode.isChecked())
         fake_name = (self.ed_streamer_name.text() or "").strip()
+        fake_server = str(self.cmb_streamer_server.currentData() or "").strip()
+        fake_team = (self.ed_streamer_team.text() or "").strip()
+        vip_level = int(self.cmb_streamer_vip.currentData())
         lobby_overlay = bool(self.chk_streamer_lobby.isChecked())
         try:
             fn = getattr(backend, "streamer_save_config", None)
             if not callable(fn):
                 self.log.line("[!] 后端未提供直播模式保存接口")
                 return
-            ok, res = fn(enabled=enabled, fake_name=fake_name, lobby_overlay=lobby_overlay)
+            ok, res = fn(enabled=enabled, fake_name=fake_name,
+                         lobby_overlay=lobby_overlay, fake_server=fake_server,
+                         vip_level=vip_level, fake_team=fake_team)
             if not ok:
                 self.log.line("[!] 保存直播模式失败：%s" % res)
                 return
             cfg = res if isinstance(res, dict) else {
                 "enabled": enabled,
                 "fake_name": fake_name or "神秘玩家",
+                "fake_server": fake_server,
+                "fake_team": fake_team,
+                "vip_level": vip_level,
                 "lobby_overlay": lobby_overlay,
             }
             cur_enabled = bool(cfg.get("enabled", enabled))
@@ -1085,20 +1163,26 @@ class OneclickPage(ScrollPage):
 
             if cur_enabled:
                 self.log.line(
-                    "[OK] 直播模式：已开启（显示昵称：%s · 大厅昵称：%s · 对局中实时生效）"
-                    % (cur_name, "开" if cur_lobby else "关")
+                    "[OK] 直播模式：已开启（显示昵称：%s · 显示区服：%s · 战队：%s · VIP：%s · 大厅：%s）"
+                    % (cur_name, cfg.get("fake_server") or "保持原样", cfg.get("fake_team") or "保持原样",
+                       "保持原样" if int(cfg.get("vip_level", -1)) < 0 else
+                       ("隐藏" if int(cfg.get("vip_level", -1)) == 0 else
+                        "VIP %d" % int(cfg.get("vip_level", -1))),
+                       "开" if cur_lobby else "关")
                 )
                 if cur_lobby and self.btn_streamer_lobby_test.isEnabled():
                     self._streamer_lobby_experiment(True)
             else:
                 self.log.line("[OK] 直播模式：已关闭（已恢复本机原始显示）")
+            if (not cur_enabled or not cur_lobby) and self.btn_streamer_lobby_restore.isEnabled():
+                self._streamer_lobby_experiment(False)
         except Exception as exc:
             self.log.line("[!] 保存直播模式失败：%r" % (exc,))
 
     def _streamer_lobby_experiment(self, install):
         self.btn_streamer_lobby_test.setEnabled(False)
         self.btn_streamer_lobby_restore.setEnabled(False)
-        self.log.line("[*] %s大厅昵称实验…" % ("准备" if install else "恢复"))
+        self.log.line("[*] %s大厅显示实验…" % ("准备" if install else "恢复"))
 
         def job(_worker):
             try:
@@ -1111,9 +1195,9 @@ class OneclickPage(ScrollPage):
             self.btn_streamer_lobby_restore.setEnabled(True)
             ok, detail = result or (False, "后台任务未完成")
             if not ok:
-                self.log.line("[!] 大厅昵称实验失败：%s" % detail)
+                self.log.line("[!] 大厅显示实验失败：%s" % detail)
             elif install:
-                self.log.line("[*] 已准备大厅昵称，启动本地加速后重新登录微端生效。")
+                self.log.line("[*] 已准备大厅与微端标题栏显示替换，启动本地加速后重新登录微端生效。")
             elif detail:
                 self.log.line("[OK] 已恢复原大厅设置，重开大厅后生效。")
             else:

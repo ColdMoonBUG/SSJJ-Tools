@@ -23,7 +23,7 @@ class GameQualityTest(unittest.TestCase):
     def setUp(self):
         self.key = FakeKey()
         self.values = {
-            name + "_h123": (value, backend.winreg.REG_DWORD)
+            backend._pref_hash_name(name): (value, backend.winreg.REG_DWORD)
             for name, value in backend.GAME_QUALITY_PRESETS["极高"].items()
         }
         self.values["FrameLimit_h123"] = (144, backend.winreg.REG_DWORD)
@@ -43,6 +43,10 @@ class GameQualityTest(unittest.TestCase):
             self.addCleanup(p.stop)
         self.writes = []
 
+    @staticmethod
+    def _name(field):
+        return backend._pref_hash_name(field)
+
     def _write(self, _key, name, _reserved, typ, value):
         self.writes.append((name, value))
         self.values[name] = (value, typ)
@@ -54,22 +58,22 @@ class GameQualityTest(unittest.TestCase):
             state = backend.game_quality_state()
             self.assertEqual(state["preset"], label)
             self.assertEqual(
-                {field: self.values[field + "_h123"][0] for field in expected},
+                {field: self.values[self._name(field)][0] for field in expected},
                 expected,
             )
         self.assertEqual(self.values["FrameLimit_h123"][0], 144)
         self.assertEqual(self.values["VSync_h123"][0], 0)
         self.assertEqual(self.values["QualityLevelVersion_h123"][0], 999)
 
-    def test_missing_and_wrong_type_rejected_before_write(self):
-        del self.values["TextureQuality_h123"]
+    def test_missing_is_created_but_wrong_type_is_rejected(self):
+        del self.values[self._name("TextureQuality")]
         self.assertIn("TextureQuality", backend.game_quality_state()["missing"])
         ok, msg = backend.game_quality_set("最低")
-        self.assertFalse(ok)
-        self.assertIn("TextureQuality", msg)
-        self.assertEqual(self.writes, [])
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.values[self._name("TextureQuality")][0], 2)
 
-        self.values["TextureQuality_h123"] = (0, backend.winreg.REG_SZ)
+        self.writes.clear()
+        self.values[self._name("TextureQuality")] = (0, backend.winreg.REG_SZ)
         self.assertIn("类型不符", backend.game_quality_state()["error"])
         ok, msg = backend.game_quality_set("最低")
         self.assertFalse(ok)
@@ -118,8 +122,10 @@ class GameQualityUiTest(unittest.TestCase):
         self.assertFalse(page.btn_quality.isEnabled())
         page._apply_quality_state({**state, "running": False,
                                    "missing": ["TextureQuality"]})
-        self.assertFalse(page.btn_quality.isEnabled())
-        self.assertIn("TextureQuality", page.lb_gquality.text())
+        self.assertTrue(page.btn_quality.isEnabled())
+        self.assertIn("游戏默认值", page.lb_gquality.text())
+        page.deleteLater()
+        self.app.processEvents()
 
 
 if __name__ == "__main__":

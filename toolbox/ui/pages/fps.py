@@ -158,7 +158,7 @@ class FpsPage(ScrollPage):
         self.cmb_quality = QComboBox()
         for label in backend.GAME_QUALITY_PRESETS:
             self.cmb_quality.addItem(label, label)
-        self.cmb_quality.setCurrentIndex(self.cmb_quality.findData("中等"))
+        self.cmb_quality.setCurrentIndex(self.cmb_quality.findData("极高"))
         self.cmb_quality.setMinimumWidth(110)
         quality_row.addWidget(self.cmb_quality)
         quality_row.addStretch(1)
@@ -320,11 +320,11 @@ class FpsPage(ScrollPage):
         running = st.get("running")
         self.lb_gkey.setText(_short(st.get("key") or "未找到", 26, 10))
         self.lb_gkey.setToolTip(st.get("key") or "")
-        self.lb_glimit.setText(("%d fps" % limit) if limit else "未生成")
+        self.lb_glimit.setText(("%d fps" % limit) if limit else "使用游戏默认值（尚未保存）")
         self.lb_gvsync.setText("--" if vsync is None else ("关闭" if vsync is False else "开启"))
         self.lb_grun.setText("运行中（退出后再改）" if running else "已关闭")
         if found:
-            self.badge_game.setText("已接入")
+            self.badge_game.setText("已接入" if limit is not None else "已找到游戏")
             self.badge_game.state("ok")
             if limit and 30 <= limit <= 500:
                 self.spin_limit.setValue(limit)
@@ -336,13 +336,13 @@ class FpsPage(ScrollPage):
         self.spin_limit.setEnabled(bool(found))
 
     def _apply_quality_state(self, st):
-        ready = st.get("found") and not st.get("missing") and not st.get("error")
+        ready = st.get("found") and not st.get("error")
         if st.get("error"):
             text = "读取失败：" + st["error"]
         elif not st.get("found"):
             text = "未生成设置"
         elif st.get("missing"):
-            text = "缺少设置项：" + "、".join(st["missing"])
+            text = "游戏默认值（尚未保存）"
         else:
             text = st.get("preset") or "自定义"
         self.lb_gquality.setText(text)

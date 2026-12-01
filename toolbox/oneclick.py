@@ -14,6 +14,24 @@ import quick_login
 import skin_pack
 import skin_swap
 
+
+def hard_mode():
+    """强杀模式是否开着（载荷侧 risk_hard.txt）。"""
+    try:
+        import backend
+        return bool(backend.hard_mode_enabled())
+    except Exception:
+        return False
+
+
+def set_hard_mode(on):
+    """开关强杀模式。只影响下一局，注入链路本身不变。"""
+    try:
+        import backend
+        return bool(backend.risk_inject_option("hard", bool(on)))
+    except Exception:
+        return False
+
 MODE_INJECT = "inject"
 MODE_STATIC = "static"          # 仅为兼容旧调用保留，实际不再产生静态规则
 MODE_NAMES = {MODE_INJECT: "注入", MODE_STATIC: "静态"}
@@ -148,6 +166,7 @@ def status():
         "proxy_installed": px.get("installed", 0),
         "proxy_dirs": px.get("dirs") or [],
         "mode": "inject",
+        "hard_mode": hard_mode(),
     }
 
 

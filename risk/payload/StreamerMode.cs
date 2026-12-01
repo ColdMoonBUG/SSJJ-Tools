@@ -54,7 +54,14 @@ namespace SsjjRisk
         private static bool _fileExisted;
         private static volatile bool _enabled;
         private static volatile string _fakeName = "";
+        private static volatile string _fakeServer = "";
+        private static volatile string _fakeTeam = "";
+        private static volatile int _fakeVipLevel = -1;
         private static volatile string _realLocalName = "";
+        private static string _realLocalServer = "";
+        private static bool _realLocalServerCaptured;
+        private static string _realLocalTeam = "";
+        private static bool _realLocalTeamCaptured;
         private static volatile string _lastSyncedVipFakeName = "";
 
         // Hook 管理与原始 12 字节备份
@@ -97,6 +104,8 @@ namespace SsjjRisk
         private static PropertyInfo _pBasicCurrent;
         private static PropertyInfo _pEntityPlayerName;
         private static PropertyInfo _pEntityPlayerNameSpec;
+        private static PropertyInfo _pEntityDName;
+        private static Type _cachedEntityDataType;
 
         // AllKillInfoData / OneKillInfoData 反射缓存
         private static bool _allKillMembersResolved;
@@ -104,6 +113,9 @@ namespace SsjjRisk
         private static PropertyInfo _pOneKillId;
         private static PropertyInfo _pOneKillName;
         private static PropertyInfo _pOneKillNameSpec;
+        private static PropertyInfo _pOneKillTeamName;
+        private static PropertyInfo _pOneKillTeamNameSpec;
+        private static Type _cachedOneKillType;
 
         // KillPlayerInfoData 反射缓存（供 ApplyToKillData 使用）
         private static Type _cachedKillDataType;
@@ -114,7 +126,13 @@ namespace SsjjRisk
         private static PropertyInfo _pConnectPlayerName;
 
         // Contexts 反射缓存（实时切换开关 & 退出还原内存昵称 + VipLevels 同步）
-        private static bool _contextsResolved;
+        private static readonly object _contextsLock = new object();
+        private static volatile bool _contextsResolved;
+        private static int _lastScoreSyncTick;
+        private static bool _scoreSyncAttempted;
+        private static bool _scoreIdWaitLogged;
+        private static bool _scoreSyncedLogged;
+        private static int _lastScoreLogTick;
         private static PropertyInfo _pContextsShared;
         private static PropertyInfo _pPlayerCtx;
         private static PropertyInfo _pMyPlayerEntity;
@@ -318,9 +336,21 @@ namespace SsjjRisk
 
             if (active)
             {
+                UpdateLocalServer(current, true);
                 if (!string.Equals(curName, fake, StringComparison.Ordinal))
                 {
                     SetString(current, _pEntityPlayerName, fake);
+                }
+                // 计分信息可能早于本机玩家 ID 到达；在本机实体更新时补一次已有条目。
+                // 在游戏线程执行并节流，避免后台线程并发访问游戏集合。
+                int now = Environment.TickCount;
+                if (!_scoreSyncAttempted || unchecked(now - _lastScoreSyncTick) < 0 ||
+                    unchecked(now - _lastScoreSyncTick) >= 500)
+                {
+                    _scoreSyncAttempted = true;
+                    _lastScoreSyncTick = now;
+                    EnsureContextsReflection();
+                    UpdateBattleRoomScoreName(fake);
                 }
                 EnsureVipLevelSynced(fake);
             }
@@ -329,6 +359,7 @@ namespace SsjjRisk
             {
                 SetString(current, _pEntityPlayerName, _realLocalName);
             }
+            if (!active) UpdateLocalServer(current, false);
         }
 
         // ------------------------------------------------------------------ Hook 2: AllKillInfoDataHandler.Handle
@@ -449,6 +480,11 @@ namespace SsjjRisk
             int localId = WeaponSwapper.GetLocalPlayerId();
             if (localId <= 0) return;
 
+            // 增量包未携带名字时原处理器会从旧条目继承；先同步旧条目，
+            // 防止首次计分包早于本机 ID 时遗留的原名继续传播。
+            EnsureContextsReflection();
+            UpdateBattleRoomScoreName(_fakeName);
+
             IList list = _pAllKillList.GetValue(data, null) as IList;
             if (list == null || list.Count == 0) return;
 
@@ -473,7 +509,20 @@ namespace SsjjRisk
                     {
                         _realLocalName = origName;
                     }
-                    SetString(item, _pOneKillName, fake);
+                    SetString(item, _pOneKillName, ScoreDisplayName(fake));
+                }
+                if (_pOneKillTeamName != null &&
+                    (_pOneKillTeamNameSpec == null || GetBool(item, _pOneKillTeamNameSpec)))
+                {
+                    string originalTeam = GetString(item, _pOneKillTeamName);
+                    if (!_realLocalTeamCaptured &&
+                        !string.Equals(originalTeam, _fakeTeam, StringComparison.Ordinal))
+                    {
+                        _realLocalTeam = originalTeam;
+                        _realLocalTeamCaptured = true;
+                    }
+                    if (!string.IsNullOrEmpty(_fakeTeam))
+                        SetString(item, _pOneKillTeamName, _fakeTeam);
                 }
                 EnsureVipLevelSynced(fake);
                 break;
@@ -626,6 +675,7 @@ namespace SsjjRisk
 
                 string fake = _fakeName;
                 if (string.IsNullOrEmpty(fake)) return;
+                string display = ScoreDisplayName(fake);
 
                 EnsureKillDataMembers(killData.GetType());
 
@@ -637,11 +687,12 @@ namespace SsjjRisk
                         string orig = GetString(killData, _pKillPlayerName);
                         if (string.IsNullOrEmpty(_realLocalName) &&
                             !string.IsNullOrEmpty(orig) &&
-                            !string.Equals(orig, fake, StringComparison.Ordinal))
+                            !string.Equals(orig, fake, StringComparison.Ordinal) &&
+                            !string.Equals(orig, display, StringComparison.Ordinal))
                         {
                             _realLocalName = orig;
                         }
-                        SetString(killData, _pKillPlayerName, fake);
+                        SetString(killData, _pKillPlayerName, display);
                     }
 
                     int beKillerId = GetInt(killData, _pBeKillPlayerId);
@@ -650,11 +701,12 @@ namespace SsjjRisk
                         string orig = GetString(killData, _pBeKillPlayerName);
                         if (string.IsNullOrEmpty(_realLocalName) &&
                             !string.IsNullOrEmpty(orig) &&
-                            !string.Equals(orig, fake, StringComparison.Ordinal))
+                            !string.Equals(orig, fake, StringComparison.Ordinal) &&
+                            !string.Equals(orig, display, StringComparison.Ordinal))
                         {
                             _realLocalName = orig;
                         }
-                        SetString(killData, _pBeKillPlayerName, fake);
+                        SetString(killData, _pBeKillPlayerName, display);
                     }
                 }
 
@@ -663,7 +715,7 @@ namespace SsjjRisk
                 {
                     string conn = GetString(killData, _pConnectPlayerName);
                     if (!string.IsNullOrEmpty(conn) && string.Equals(conn, real, StringComparison.Ordinal))
-                        SetString(killData, _pConnectPlayerName, fake);
+                        SetString(killData, _pConnectPlayerName, display);
                 }
             }
             catch { }
@@ -680,8 +732,9 @@ namespace SsjjRisk
                 string fake = _fakeName;
                 if (string.IsNullOrEmpty(fake)) return origName;
                 string real = _realLocalName;
-                if (!string.IsNullOrEmpty(real) && string.Equals(origName, real, StringComparison.Ordinal))
-                    return fake;
+                if (string.Equals(origName, fake, StringComparison.Ordinal) ||
+                    (!string.IsNullOrEmpty(real) && string.Equals(origName, real, StringComparison.Ordinal)))
+                    return ScoreDisplayName(fake);
             }
             catch { }
             return origName;
@@ -722,6 +775,8 @@ namespace SsjjRisk
                             _lastMtime = DateTime.MinValue;
                             _enabled = false;
                             _fakeName = "";
+                            _fakeServer = "";
+                            _fakeTeam = "";
                             if (wasActive) needRestore = true;
                         }
                     }
@@ -737,19 +792,34 @@ namespace SsjjRisk
                         string raw = File.ReadAllText(ConfigPath, Encoding.UTF8);
                         bool newEnabled = ExtractJsonBool(raw, "enabled", false);
                         string newFake = (ExtractJsonString(raw, "fake_name") ?? "").Trim();
+                        string newServer = (ExtractJsonString(raw, "fake_server") ?? "").Trim();
+                        string newTeam = (ExtractJsonString(raw, "fake_team") ?? "").Trim();
+                        int newVip = ExtractJsonInt(raw, "vip_level", -1);
+                        if (newVip < -1 || newVip > 18) newVip = -1;
 
                         bool prevActive = _enabled && !string.IsNullOrEmpty(_fakeName);
                         string prevFake = _fakeName;
+                        int prevVip = _fakeVipLevel;
+                        string prevServer = _fakeServer;
+                        string prevTeam = _fakeTeam;
                         bool nextActive = newEnabled && !string.IsNullOrEmpty(newFake);
 
                         _enabled = newEnabled;
                         _fakeName = newFake;
+                        _fakeServer = newServer;
+                        _fakeTeam = newTeam;
+                        _fakeVipLevel = newVip;
 
-                        if (nextActive && (!prevActive || !string.Equals(prevFake, newFake, StringComparison.Ordinal)))
+                        if (nextActive && (!prevActive || !string.Equals(prevFake, newFake, StringComparison.Ordinal)
+                                           || prevVip != newVip ||
+                                           !string.Equals(prevServer, newServer, StringComparison.Ordinal) ||
+                                           !string.Equals(prevTeam, newTeam, StringComparison.Ordinal)))
                         {
                             needApply = true;
                             applyTarget = newFake;
-                            Loader.Log("[streamer] 配置生效: enabled=true fake_name=" + newFake);
+                            Loader.Log("[streamer] 配置生效: enabled=true fake_name=" + newFake +
+                                       " vip_level=" + newVip + " fake_server=" + newServer +
+                                       " fake_team=" + newTeam);
                         }
                         else if (!nextActive && prevActive)
                         {
@@ -786,6 +856,7 @@ namespace SsjjRisk
                         if (cur != null)
                         {
                             EnsureEntityDataMembers(cur.GetType());
+                            UpdateLocalServer(cur, true);
                             if (_pEntityPlayerName != null)
                             {
                                 string orig = GetString(cur, _pEntityPlayerName);
@@ -811,7 +882,6 @@ namespace SsjjRisk
         private static void RestoreInMemoryNames()
         {
             string real = _realLocalName;
-            if (string.IsNullOrEmpty(real)) return;
             try
             {
                 EnsureContextsReflection();
@@ -827,13 +897,15 @@ namespace SsjjRisk
                         if (cur != null)
                         {
                             EnsureEntityDataMembers(cur.GetType());
-                            if (_pEntityPlayerName != null)
+                            UpdateLocalServer(cur, false);
+                            if (_pEntityPlayerName != null && !string.IsNullOrEmpty(real))
                                 SetString(cur, _pEntityPlayerName, real);
                         }
                     }
                 }
 
-                UpdateBattleRoomScoreName(real);
+                if (!string.IsNullOrEmpty(real)) UpdateBattleRoomScoreName(real);
+                else UpdateBattleRoomTeamName();
                 CleanupSyncedVipLevel();
             }
             catch { }
@@ -842,6 +914,7 @@ namespace SsjjRisk
         private static void UpdateBattleRoomScoreName(string targetName)
         {
             if (string.IsNullOrEmpty(targetName)) return;
+            targetName = ScoreDisplayName(targetName);
             object playerInfo = GetBattleRoomPlayerInfo();
             if (playerInfo == null || _fPlayerInfoAll == null) return;
 
@@ -849,7 +922,16 @@ namespace SsjjRisk
             if (all == null || all.Count == 0) return;
 
             int localId = WeaponSwapper.GetLocalPlayerId();
-            if (localId <= 0) return;
+            if (localId <= 0)
+            {
+                if (!_scoreIdWaitLogged)
+                {
+                    _scoreIdWaitLogged = true;
+                    Loader.Log("[streamer] Tab 本机 ID 尚未就绪，等待后续同步");
+                }
+                return;
+            }
+            _scoreIdWaitLogged = false;
 
             for (int i = 0; i < all.Count; i++)
             {
@@ -859,18 +941,121 @@ namespace SsjjRisk
                 if (_pOneKillId == null || _pOneKillName == null) return;
                 if (GetInt(item, _pOneKillId) == localId)
                 {
-                    SetString(item, _pOneKillName, targetName);
+                    bool changed = !string.Equals(GetString(item, _pOneKillName), targetName,
+                                                  StringComparison.Ordinal);
+                    if (changed) SetString(item, _pOneKillName, targetName);
+                    UpdateScoreTeamName(item);
+                    int now = Environment.TickCount;
+                    int sinceLog = unchecked(now - _lastScoreLogTick);
+                    if ((!_scoreSyncedLogged || (changed && (sinceLog < 0 || sinceLog >= 10000))) &&
+                        string.Equals(GetString(item, _pOneKillName), targetName, StringComparison.Ordinal))
+                    {
+                        _scoreSyncedLogged = true;
+                        _lastScoreLogTick = now;
+                        Loader.Log("[streamer] Tab 本机计分条目已同步（无昵称内容）");
+                    }
                     break;
                 }
             }
         }
 
+        private static string ScoreDisplayName(string name)
+        {
+            if (!_enabled || !string.Equals(name, _fakeName, StringComparison.Ordinal))
+                return name;
+            string server = !string.IsNullOrEmpty(_fakeServer) ? _fakeServer : _realLocalServer;
+            if (string.IsNullOrEmpty(server)) return name;
+            server = ShortServerName(server);
+            return server.Length == 0 ? name : "[" + server + "]" + name;
+        }
+
+        private static string ShortServerName(string value)
+        {
+            string server = (value ?? "").Trim().Trim('[', ']');
+            char prefix = '\0';
+            if (server.StartsWith("联通", StringComparison.Ordinal)) { prefix = '联'; server = server.Substring(2); }
+            else if (server.StartsWith("电信", StringComparison.Ordinal)) { prefix = '电'; server = server.Substring(2); }
+            else if (server.StartsWith("双线", StringComparison.Ordinal)) { prefix = '双'; server = server.Substring(2); }
+            else if (server.Length >= 2 && "联电双".IndexOf(server[0]) >= 0)
+            { prefix = server[0]; server = server.Substring(1); }
+            else return "";
+            if (server.EndsWith("区", StringComparison.Ordinal))
+                server = server.Substring(0, server.Length - 1);
+            int number;
+            if (server.Length == 1)
+            {
+                int chinese = "一二三四五六七八九".IndexOf(server[0]);
+                if (chinese >= 0) return prefix.ToString() + (chinese + 1).ToString(CultureInfo.InvariantCulture);
+            }
+            return int.TryParse(server, out number) && number >= 1 && number <= 9
+                ? prefix.ToString() + number.ToString(CultureInfo.InvariantCulture) : "";
+        }
+
+        private static void UpdateBattleRoomTeamName()
+        {
+            object playerInfo = GetBattleRoomPlayerInfo();
+            if (playerInfo == null || _fPlayerInfoAll == null) return;
+            IList all = _fPlayerInfoAll.GetValue(playerInfo) as IList;
+            int localId = WeaponSwapper.GetLocalPlayerId();
+            if (all == null || localId <= 0) return;
+            foreach (object item in all)
+            {
+                if (item == null) continue;
+                EnsureOneKillMembers(item.GetType());
+                if (_pOneKillId != null && GetInt(item, _pOneKillId) == localId)
+                {
+                    UpdateScoreTeamName(item);
+                    break;
+                }
+            }
+        }
+
+        private static void UpdateScoreTeamName(object item)
+        {
+            if (_pOneKillTeamName == null) return;
+            string current = GetString(item, _pOneKillTeamName);
+            if (!_realLocalTeamCaptured &&
+                !string.Equals(current, _fakeTeam, StringComparison.Ordinal))
+            {
+                _realLocalTeam = current;
+                _realLocalTeamCaptured = true;
+            }
+            string target = _enabled && !string.IsNullOrEmpty(_fakeTeam)
+                ? _fakeTeam : (_realLocalTeamCaptured ? _realLocalTeam : current);
+            if (!string.Equals(current, target, StringComparison.Ordinal))
+                SetString(item, _pOneKillTeamName, target);
+        }
+
+        private static void UpdateLocalServer(object current, bool active)
+        {
+            if (_pEntityDName == null) return;
+            string shown = GetString(current, _pEntityDName);
+            if (active && !string.IsNullOrEmpty(_fakeServer))
+            {
+                string shortServer = ShortServerName(_fakeServer);
+                if (shortServer.Length == 0) return;
+                string fake = "[" + shortServer + "]";
+                if (!_realLocalServerCaptured && !string.Equals(shown, fake, StringComparison.Ordinal))
+                {
+                    _realLocalServer = shown;
+                    _realLocalServerCaptured = true;
+                }
+                if (!string.Equals(shown, fake, StringComparison.Ordinal))
+                    SetString(current, _pEntityDName, fake);
+            }
+            else if (_realLocalServerCaptured &&
+                     !string.Equals(shown, _realLocalServer, StringComparison.Ordinal))
+            {
+                SetString(current, _pEntityDName, _realLocalServer);
+            }
+        }
+
         private static void EnsureVipLevelSynced(string fakeName)
         {
+            fakeName = ScoreDisplayName(fakeName);
             if (string.IsNullOrEmpty(fakeName)) return;
             string real = _realLocalName;
             if (string.IsNullOrEmpty(real) || string.Equals(real, fakeName, StringComparison.Ordinal)) return;
-            if (string.Equals(_lastSyncedVipFakeName, fakeName, StringComparison.Ordinal)) return;
 
             try
             {
@@ -880,12 +1065,18 @@ namespace SsjjRisk
                 IDictionary<string, int> vips = _fPlayerInfoVipLevels.GetValue(playerInfo) as IDictionary<string, int>;
                 if (vips == null) return;
 
+                if (!string.IsNullOrEmpty(_lastSyncedVipFakeName) &&
+                    !string.Equals(_lastSyncedVipFakeName, fakeName, StringComparison.Ordinal))
+                    vips.Remove(_lastSyncedVipFakeName);
+
                 int lv;
-                if (vips.TryGetValue(real, out lv))
+                int wanted = _fakeVipLevel;
+                if (wanted < 0 && !vips.TryGetValue(real, out wanted)) return;
+                if (!vips.TryGetValue(fakeName, out lv) || lv != wanted)
                 {
-                    vips[fakeName] = lv;
-                    _lastSyncedVipFakeName = fakeName;
+                    vips[fakeName] = wanted;
                 }
+                _lastSyncedVipFakeName = fakeName;
             }
             catch { }
         }
@@ -1044,9 +1235,11 @@ namespace SsjjRisk
 
         private static void EnsureEntityDataMembers(Type t)
         {
-            if (_pEntityPlayerName != null || t == null) return;
+            if (t == null || _cachedEntityDataType == t) return;
+            _cachedEntityDataType = t;
             _pEntityPlayerName = t.GetProperty("PlayerName", All);
             _pEntityPlayerNameSpec = t.GetProperty("PlayerNameSpecified", All);
+            _pEntityDName = t.GetProperty("DName", All);
         }
 
         private static void ResolveAllKillMembers(Type allKillType)
@@ -1058,10 +1251,13 @@ namespace SsjjRisk
 
         private static void EnsureOneKillMembers(Type oneKillType)
         {
-            if (_pOneKillId != null || oneKillType == null) return;
+            if (oneKillType == null || _cachedOneKillType == oneKillType) return;
+            _cachedOneKillType = oneKillType;
             _pOneKillId = oneKillType.GetProperty("Id", All);
             _pOneKillName = oneKillType.GetProperty("PlayerName", All);
             _pOneKillNameSpec = oneKillType.GetProperty("PlayerNameSpecified", All);
+            _pOneKillTeamName = oneKillType.GetProperty("TeamName", All);
+            _pOneKillTeamNameSpec = oneKillType.GetProperty("TeamNameSpecified", All);
         }
 
         private static void EnsureKillDataMembers(Type t)
@@ -1078,28 +1274,40 @@ namespace SsjjRisk
         private static void EnsureContextsReflection()
         {
             if (_contextsResolved) return;
-            _contextsResolved = true;
-            try
+            lock (_contextsLock)
             {
-                Type tCtx = FindType("Contexts", "Contexts");
-                if (tCtx == null) return;
-                _pContextsShared = tCtx.GetProperty("sharedInstance", All);
-                _pPlayerCtx = tCtx.GetProperty("player", All);
-                if (_pPlayerCtx != null)
-                    _pMyPlayerEntity = _pPlayerCtx.PropertyType.GetProperty("myPlayerEntity", All);
-
-                _pBattleRoomCtx = tCtx.GetProperty("battleRoom", All);
-                if (_pBattleRoomCtx != null)
+                if (_contextsResolved) return;
+                try
                 {
-                    _pPlayerInfo = _pBattleRoomCtx.PropertyType.GetProperty("playerInfo", All);
-                    if (_pPlayerInfo != null)
-                    {
-                        _fPlayerInfoAll = _pPlayerInfo.PropertyType.GetField("All", All);
-                        _fPlayerInfoVipLevels = _pPlayerInfo.PropertyType.GetField("VipLevels", All);
-                    }
+                    Type tCtx = FindType("Contexts", "Contexts");
+                    if (tCtx == null) return;
+                    PropertyInfo shared = tCtx.GetProperty("sharedInstance", All);
+                    PropertyInfo player = tCtx.GetProperty("player", All);
+                    PropertyInfo myPlayer = player == null ? null :
+                        player.PropertyType.GetProperty("myPlayerEntity", All);
+                    PropertyInfo battleRoom = tCtx.GetProperty("battleRoom", All);
+                    PropertyInfo playerInfo = battleRoom == null ? null :
+                        battleRoom.PropertyType.GetProperty("playerInfo", All);
+                    FieldInfo all = playerInfo == null ? null :
+                        playerInfo.PropertyType.GetField("All", All);
+                    FieldInfo vipLevels = playerInfo == null ? null :
+                        playerInfo.PropertyType.GetField("VipLevels", All);
+                    if (shared == null || player == null || myPlayer == null ||
+                        battleRoom == null || playerInfo == null || all == null)
+                        return;
+
+                    _pContextsShared = shared;
+                    _pPlayerCtx = player;
+                    _pMyPlayerEntity = myPlayer;
+                    _pBattleRoomCtx = battleRoom;
+                    _pPlayerInfo = playerInfo;
+                    _fPlayerInfoAll = all;
+                    _fPlayerInfoVipLevels = vipLevels;
+                    _contextsResolved = true;
+                    Loader.Log("[streamer] 本地玩家和计分数据入口已就绪");
                 }
+                catch { }
             }
-            catch { }
         }
 
         private static object GetMyPlayerEntity()
@@ -1160,6 +1368,16 @@ namespace SsjjRisk
             Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
             if (!m.Success) return defaultValue;
             return m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static int ExtractJsonInt(string json, string key, int defaultValue)
+        {
+            if (string.IsNullOrEmpty(json)) return defaultValue;
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(-?\\d+)");
+            if (!m.Success) return defaultValue;
+            int value;
+            return int.TryParse(m.Groups[1].Value, NumberStyles.Integer,
+                                CultureInfo.InvariantCulture, out value) ? value : defaultValue;
         }
 
         private static string ExtractJsonString(string json, string key)

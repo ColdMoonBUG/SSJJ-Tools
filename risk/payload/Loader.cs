@@ -113,6 +113,34 @@ namespace SsjjRisk
             return _verboseFlag == 1;
         }
 
+        static int _hardFlag = -1;
+
+        /// <summary>
+        /// 强杀模式（Hard Mode）：拦截 GG 的原生检测与结束进程通道。
+        /// 由 %LOCALAPPDATA%\ssjj-toolbox\risk_hard.txt 控制，内容 on/1/true/yes 才开；
+        /// 文件不存在 = 关 —— 普通版本的原有行为一行都不变。
+        /// 另可用环境变量 SSJJ_HARD_MODE=1 强制开（方便裸起调试）。
+        /// </summary>
+        public static bool HardMode()
+        {
+            if (_hardFlag >= 0) return _hardFlag == 1;
+            try
+            {
+                if (string.Equals(Environment.GetEnvironmentVariable("SSJJ_HARD_MODE"), "1",
+                                  StringComparison.Ordinal))
+                { _hardFlag = 1; return true; }
+                string p = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ssjj-toolbox", "risk_hard.txt");
+                if (!File.Exists(p)) { _hardFlag = 0; return false; }
+                string v = "";
+                try { v = File.ReadAllText(p).Trim().ToLowerInvariant(); } catch { }
+                _hardFlag = (v == "on" || v == "1" || v == "true" || v == "yes") ? 1 : 0;
+            }
+            catch { _hardFlag = 0; }
+            return _hardFlag == 1;
+        }
+
         public static void Log(string msg)
         {
             if (!IsVerbose()) return;
@@ -195,6 +223,21 @@ namespace SsjjRisk
         /// <summary>注入入口：无参静态方法，由 mono_runtime_invoke 调用。</summary>
         public static void Load()
         {
+            Log("[load-diag] 已进入 Loader.Load，线程=" + Thread.CurrentThread.ManagedThreadId);
+            if (HardMode())
+            {
+                // 强杀模式第一件事：先把异常/退出/模块枚举三条通道堵上，
+                // 之后无论 GG 什么时候醒过来，都拿不到结论、也杀不掉进程。
+                try
+                {
+                    Shield.Install();
+                    Log("[*] 强杀模式：HardMode() = true");
+                }
+                catch (Exception ex)
+                {
+                    Log("[!] 强杀模式安装失败: " + ex.GetType().Name + " " + ex.Message);
+                }
+            }
             if (_done) return;
             _done = true;
             try
@@ -217,18 +260,27 @@ namespace SsjjRisk
                     st.Start();
                     return;
                 }
+                Log("[load-diag] 初始化步骤 1 开始");
                 _guardPatched = KillGuard();
                 Log("[*] KillGuard 返回 " + _guardPatched);
+                Log("[load-diag] 初始化步骤 2 开始");
                 _acePatched = DowngradeAce();
                 Log("[*] DowngradeAce 返回 " + _acePatched);
                 // 退出保护要在补丁之后立刻挂上：抢在 GameGuard 收尾扫描之前把字节还原。
+                Log("[load-diag] 退出处理安装 开始");
                 try { _exitGuarded = ExitGuard.Install(false); }
                 catch (Exception ex) { Log("[exit] 安装失败: " + ex.GetType().Name + " " + ex.Message); }
+                Log("[load-diag] 退出处理安装 完成；皮肤组件启动 开始");
                 WeaponSwapper.Start();
+                Log("[load-diag] 皮肤组件启动 完成；播报组件安装 开始");
                 KillFeedSimulator.Install();
+                Log("[load-diag] 播报组件安装 完成；直播组件安装 开始");
                 StreamerMode.Install();
+                Log("[load-diag] 直播组件安装 完成；后台初始化 开始");
                 StartPatchRetry();
+                Log("[load-diag] 后台初始化 完成");
                 Log("=== 载荷收工（guard=" + _guardPatched + " ace=" + _acePatched + " exit=" + _exitGuarded + "） ===");
+                if (HardMode()) Log("[shield] 拦截统计: " + Shield.Stats());
             }
             catch (Exception ex)
             {

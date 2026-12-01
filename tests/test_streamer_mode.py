@@ -19,6 +19,18 @@ import backend
 
 
 class StreamerConfigTest(unittest.TestCase):
+    def test_native_caption_follows_streamer_switch(self):
+        from risk import lobby_streamer, microclient_streamer
+        with patch.object(lobby_streamer, "install", return_value={"variant": "prepared"}), \
+             patch.object(microclient_streamer, "install") as native_install, \
+             patch.object(microclient_streamer, "restore") as native_restore, \
+             patch.object(backend, "streamer_load_config", return_value={
+                 "enabled": False, "lobby_overlay": True,
+                 "fake_name": "别名", "fake_server": "电信六区"}):
+            backend.streamer_lobby_experiment(True)
+            native_install.assert_not_called()
+            native_restore.assert_called_once()
+
     def test_load_defaults_and_atomic_save(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch.dict(os.environ, {"LOCALAPPDATA": tmpdir}):
@@ -31,13 +43,22 @@ class StreamerConfigTest(unittest.TestCase):
                 self.assertFalse(defaults["enabled"])
                 self.assertEqual(defaults["fake_name"], "神秘玩家")
                 self.assertTrue(defaults["lobby_overlay"])
+                self.assertEqual(defaults["fake_server"], "")
+                self.assertEqual(defaults["fake_team"], "")
+                self.assertEqual(defaults["vip_level"], -1)
+                self.assertEqual(backend.streamer_full_server("[联四]"), "联通四区")
+                self.assertEqual(backend.streamer_full_server("电6"), "电信六区")
 
                 # 原子写入 + 再次读取
-                ok, saved = backend.streamer_save_config(True, "主播小号", False)
+                ok, saved = backend.streamer_save_config(True, "主播小号", False,
+                                                         "电信一区", 17, "测试战队")
                 self.assertTrue(ok)
                 self.assertEqual(saved, {
                     "enabled": True,
                     "fake_name": "主播小号",
+                    "fake_server": "电信一区",
+                    "fake_team": "测试战队",
+                    "vip_level": 17,
                     "lobby_overlay": False,
                 })
                 self.assertTrue(cfg_path.is_file())
@@ -48,6 +69,9 @@ class StreamerConfigTest(unittest.TestCase):
                 self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"))
                 raw_json = json.loads(raw_bytes.decode("utf-8"))
                 self.assertEqual(raw_json["fake_name"], "主播小号")
+                self.assertEqual(raw_json["fake_server"], "电信一区")
+                self.assertEqual(raw_json["fake_team"], "测试战队")
+                self.assertEqual(raw_json["vip_level"], 17)
 
                 reloaded = backend.streamer_load_config()
                 self.assertEqual(reloaded, saved)
@@ -58,6 +82,7 @@ class StreamerConfigTest(unittest.TestCase):
                 self.assertEqual(saved2["fake_name"], "神秘玩家")
                 self.assertFalse(saved2["enabled"])
                 self.assertTrue(saved2["lobby_overlay"])
+                self.assertEqual(saved2["vip_level"], -1)
 
                 # 损坏 JSON 安全回落默认值
                 cfg_path.write_text("{broken json", encoding="utf-8")
@@ -89,6 +114,10 @@ class OneclickStreamerUiTest(unittest.TestCase):
                 self.assertTrue(hasattr(page, "ed_streamer_name"))
                 self.assertTrue(hasattr(page, "chk_streamer_lobby"))
                 self.assertTrue(hasattr(page, "btn_streamer_apply"))
+                self.assertTrue(hasattr(page, "cmb_streamer_server"))
+                self.assertEqual(page.cmb_streamer_server.count(), len(__import__("quick_login").SERVERS) + 1)
+                self.assertTrue(hasattr(page, "ed_streamer_team"))
+                self.assertTrue(hasattr(page, "cmb_streamer_vip"))
 
                 # 回填配置并触发保存联动
                 page._sync_streamer_ui({
@@ -99,7 +128,10 @@ class OneclickStreamerUiTest(unittest.TestCase):
                 self.assertEqual(page.ed_streamer_name.text(), "测试昵称")
                 self.assertEqual(page.badge_streamer.text(), "未开启")
 
+                page.cmb_streamer_server.setCurrentIndex(page.cmb_streamer_server.findData("电信六区"))
+
                 page.ed_streamer_name.setText("实时主播ID")
+                page.ed_streamer_team.setText("直播战队")
                 with patch.object(page, "_streamer_lobby_experiment") as prepare_lobby:
                     page.chk_streamer_mode.setChecked(True)
                     prepare_lobby.assert_called_once_with(True)
@@ -108,6 +140,8 @@ class OneclickStreamerUiTest(unittest.TestCase):
                 saved = backend.streamer_load_config()
                 self.assertTrue(saved["enabled"])
                 self.assertEqual(saved["fake_name"], "实时主播ID")
+                self.assertEqual(saved["fake_team"], "直播战队")
+                self.assertEqual(saved["fake_server"], "电信六区")
                 page.deleteLater()
                 app.processEvents()
 
