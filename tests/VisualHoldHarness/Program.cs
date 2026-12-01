@@ -36,6 +36,12 @@ public sealed class FakeWeaponFactory
     public object Original;
     public object GetWeaponInfo(string name) => Original;
 }
+public sealed class FakeVisualInfo
+{
+    public string _assetBundleName;
+    public string _weaponLayoutAssetName;
+    public string _weaponLogicAssetName;
+}
 public sealed class FakeGameObject { public string name => "ImageLeft"; }
 public struct FakeActionValueData { public string StringValue; }
 public interface IFakeBindingManager
@@ -176,6 +182,31 @@ public static class Program
         Check(WeaponSwapper.WeaponUiResourceMatches(scene), "reloaded local UI must stay valid");
         scene.weaponUiResource.Identifier = new object();
         Check(!WeaponSwapper.WeaponUiResourceMatches(scene), "unrelated UI resources must be reloaded");
+        scene.weaponUiResource.Identifier = null;
+        factory.Original = null;
+        Check(!WeaponSwapper.WeaponUiResourceMatches(scene),
+              "missing weapon info and missing resource must not count as a loaded UI");
+        factory.Original = sourceInfo;
+        Check(!WeaponSwapper.WeaponUiResourceMatches(scene),
+              "missing resource must be reloaded even when weapon info exists");
+        scene.weaponUiResource.Identifier = visualInfo;
+        var cloneMethod = type.GetMethod("CloneWeaponInfoWithVisuals", BindingFlags.NonPublic | BindingFlags.Static);
+        var sourceVisual = new FakeVisualInfo
+        {
+            _assetBundleName = "source-bundle", _weaponLayoutAssetName = "source-layout",
+            _weaponLogicAssetName = "source-logic"
+        };
+        var targetVisual = new FakeVisualInfo
+        {
+            _assetBundleName = "target-bundle", _weaponLayoutAssetName = null,
+            _weaponLogicAssetName = ""
+        };
+        object[] cloneArgs = { sourceVisual, targetVisual, 0 };
+        var visualClone = (FakeVisualInfo)cloneMethod.Invoke(null, cloneArgs);
+        Check(visualClone._assetBundleName == "target-bundle", "target model bundle must be copied");
+        Check(visualClone._weaponLayoutAssetName == "source-layout" &&
+              visualClone._weaponLogicAssetName == "source-logic",
+              "missing target UI assets must keep the source layout and logic");
         var bundle = type.GetMethod("SoundBundle", BindingFlags.NonPublic | BindingFlags.Static);
         var asset = type.GetMethod("SoundAsset", BindingFlags.NonPublic | BindingFlags.Static);
         Check((string)bundle.Invoke(null, new object[] { "butterfly_knife", "_fire" }) ==

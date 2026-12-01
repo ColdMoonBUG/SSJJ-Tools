@@ -2,7 +2,7 @@
 
 面向《生死狙击》（4399 / Wooduan 微端）的绿色免安装桌面工具箱，**核心主打武器皮肤与建模本地替换**，并附带可选的大厅资源本地加速、帧率设置与常用维护工具。
 
-> **当前版本**：`1.2.7`。更新请前往[蓝奏云目录](https://lyhc.lanzouc.com/b0umplw4f)（提取码 `75ne`）；工具箱内可检查更新并打开最新文件链接。双击 EXE 即可运行，无需安装 Python 或 .NET 环境。
+> **当前测试版**：`1.2.8`，从 GitHub Releases 下载。稳定版更新请前往[蓝奏云目录](https://lyhc.lanzouc.com/b0umplw4f)（提取码 `75ne`）；工具箱内可检查更新并打开最新文件链接。双击 EXE 即可运行，无需安装 Python 或 .NET 环境。
 
 ---
 
@@ -60,7 +60,7 @@ local_cdn.py           大厅资源本地缓存与回源服务
 ssjj_paths.py          游戏安装路径自动探测与公共路径
 weapon_catalog.json    内置武器与皮肤目录
 build_exe.py           PyInstaller 单文件与绿色便携包打包脚本
-versions/v1.2.7/       本地构建、运行与发布文件（已被 Git 忽略）
+versions/v1.2.8/       本地构建、运行与发布文件（已被 Git 忽略）
 _local/                本机账号配置、缓存与日志（已被 Git 忽略）
 docs/legacy/           历史设计记录
 ```
@@ -72,10 +72,10 @@ docs/legacy/           历史设计记录
 环境要求：Windows 10/11 x64、Python 3.12、.NET SDK 8、Clang/LLD，以及 `PySide6`、`psutil`、`cryptography`、`pyinstaller`、`UnityPy`、`Pillow` 等 Python 依赖。默认构建会先编译 C# 载荷和代理 DLL。
 
 ```bash
-# 仅打包到 versions\v1.2.7\dist\
+# 仅打包到 versions\v1.2.8\dist\
 python build_exe.py
 
-# 同时生成 versions\v1.2.7\app\ 本地运行包，以及 release\ 发布包
+# 同时生成 versions\v1.2.8\app\ 本地运行包，以及 release\ 发布包
 python build_exe.py --deploy --release
 ```
 

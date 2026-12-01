@@ -46,6 +46,7 @@ namespace SsjjRisk
 
         // KillPlayerInfoData 成员缓存
         private static PropertyInfo _pKillPlayerId;
+        private static PropertyInfo _pBeKillPlayerId;
         private static PropertyInfo _pWeaponName;
         private static PropertyInfo _pWeaponSkinName;
         private static PropertyInfo _pIsLegend;
@@ -70,6 +71,7 @@ namespace SsjjRisk
         // 防止同一次连杀重复入队通报
         private static int _lastNotifiedKillerId = -1;
         private static int _lastNotifiedCurKillNum = -1;
+        private static int _localDeathDiagCount;
 
         public static void Install()
         {
@@ -235,6 +237,7 @@ namespace SsjjRisk
         {
             try
             {
+                LogLocalDeathData(killData);
                 // 直播模式独立于换肤规则：无论是否开启换肤均先替换本机击杀/被击杀/助攻昵称
                 StreamerMode.ApplyToKillData(killData, WeaponSwapper.GetLocalPlayerId());
                 ProcessKillData(killData);
@@ -261,6 +264,17 @@ namespace SsjjRisk
                         WriteBytes(_srcPtr, _jmpBytes);
                 }
             }
+        }
+
+        private static void LogLocalDeathData(object data)
+        {
+            if (data == null || _pBeKillPlayerId == null) return;
+            int localId = WeaponSwapper.GetLocalPlayerId();
+            if (localId <= 0 || GetInt(data, _pBeKillPlayerId) != localId) return;
+            if (Interlocked.Increment(ref _localDeathDiagCount) > 3) return;
+            Loader.Log("[killfeed] 本机被击杀原始数据: killer=" + GetInt(data, _pKillPlayerId) +
+                       " weapon=" + GetString(data, _pWeaponName) +
+                       " skin=" + GetString(data, _pWeaponSkinName));
         }
 
         private static void ProcessKillData(object data)
@@ -530,6 +544,7 @@ namespace SsjjRisk
         private static void CacheKillDataMembers(Type t)
         {
             _pKillPlayerId = t.GetProperty("KillPlayerId", All);
+            _pBeKillPlayerId = t.GetProperty("BeKillPlayerId", All);
             _pWeaponName = t.GetProperty("WeaponName", All);
             _pWeaponSkinName = t.GetProperty("WeaponSkinName", All);
             _pIsLegend = t.GetProperty("IsLegend", All);

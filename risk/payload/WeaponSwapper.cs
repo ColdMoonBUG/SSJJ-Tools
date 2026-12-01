@@ -1057,6 +1057,8 @@ namespace SsjjRisk
                 object identifier = ReadInstanceMember(resource, "Identifier");
                 if (string.IsNullOrEmpty(name)) return false;
                 object original = CallGetWeaponInfo(GetWeaponInfoFactoryInstance(), name);
+                // Null and null are the same reference, but they do not mean a UI resource was loaded.
+                if (original == null || identifier == null) return false;
                 object clone = _globalEnabled && _selfOnly
                     ? LookupLocalWeaponInfoClone(name, original) : original;
                 if (ReferenceEquals(original, identifier))
@@ -2271,7 +2273,9 @@ namespace SsjjRisk
                     if (dfi == null) continue;
                     try
                     {
-                        sfi.SetValue(clone, dfi.GetValue(dstInfo));
+                        object targetValue = dfi.GetValue(dstInfo);
+                        if (MissingRequiredUiAsset(fn, targetValue)) continue;
+                        sfi.SetValue(clone, targetValue);
                         copied++;
                     }
                     catch { }
@@ -2282,6 +2286,13 @@ namespace SsjjRisk
             {
                 return null;
             }
+        }
+
+        private static bool MissingRequiredUiAsset(string fieldName, object value)
+        {
+            if (fieldName != "_weaponLayoutAssetName" && fieldName != "_weaponLogicAssetName")
+                return false;
+            return value == null || (value is string && string.IsNullOrWhiteSpace((string)value));
         }
 
         private static FieldInfo FindFieldInHierarchy(Type t, string name)
@@ -2420,6 +2431,7 @@ namespace SsjjRisk
                         if (dfi == null) continue;
                         val = dfi.GetValue(dstInfo);
                     }
+                    if (MissingRequiredUiAsset(fn, val)) continue;
                     try
                     {
                         sfi.SetValue(srcInfo, val);

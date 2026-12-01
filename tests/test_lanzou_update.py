@@ -43,7 +43,8 @@ class LanzouUpdateTest(unittest.TestCase):
             {"name": "SSJJ-Toolbox-1.2.8.exe", "url": "https://lyhc.lanzouc.com/new", "size": "64 M"},
             {"name": "notes.zip", "url": "https://lyhc.lanzouc.com/zip", "size": "1 K"},
         ]
-        with patch.object(lanzou_update, "list_folder", return_value=entries):
+        with patch.object(lanzou_update, "list_folder", return_value=entries), \
+             patch.object(updater, "APP_VERSION", "1.2.7"):
             info = updater.check_update()
         self.assertTrue(info["ok"])
         self.assertTrue(info["has_update"])
