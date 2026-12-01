@@ -1406,6 +1406,11 @@ def check_update():
     return U.check_update()
 
 
+def update_open_url(info=None):
+    import updater as U
+    return U.update_open_url(info)
+
+
 def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
                     cancel_event=None, status_cb=None, expected_sha256=""):
     import updater as U

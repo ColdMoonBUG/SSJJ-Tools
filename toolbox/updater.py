@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""GitHub Releases 自动检测与多源加速拉取更新（仅 .exe 便携包）。"""
+"""Check Lanzou releases; retain legacy GitHub download helpers for compatibility."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
@@ -14,7 +14,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-APP_VERSION = "1.2.6"
+try:
+    import lanzou_update
+except ModuleNotFoundError:
+    from toolbox import lanzou_update
+
+APP_VERSION = "1.2.7"
 GITHUB_OWNER = "ColdMoonBUG"
 GITHUB_REPO = "SSJJ-Tools"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases/latest" % (GITHUB_OWNER, GITHUB_REPO)
@@ -62,7 +67,9 @@ def parse_version(text):
         return (0,)
 
 
-def is_newer(remote_ver, current_ver=APP_VERSION):
+def is_newer(remote_ver, current_ver=None):
+    if current_ver is None:
+        current_ver = APP_VERSION
     rv = parse_version(remote_ver)
     cv = parse_version(current_ver)
     n = max(len(rv), len(cv))
@@ -168,12 +175,14 @@ def _pick_exe_asset(assets):
 
 
 def _parse_human_size(text):
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(KB|MB|GB|B)\b", str(text or ""), re.IGNORECASE)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(KB|MB|GB|K|M|G|B)\b", str(text or ""), re.IGNORECASE)
     if not m:
         return 0
     val = float(m.group(1))
     unit = m.group(2).upper()
-    mult = {"B": 1, "KB": 1024, "MB": 1024 * 1024, "GB": 1024 * 1024 * 1024}.get(unit, 1)
+    mult = {"B": 1, "K": 1024, "KB": 1024,
+            "M": 1024 * 1024, "MB": 1024 * 1024,
+            "G": 1024 * 1024 * 1024, "GB": 1024 * 1024 * 1024}.get(unit, 1)
     return int(val * mult)
 
 
@@ -258,7 +267,7 @@ def _check_update_web_fallback(timeout=12):
     }
 
 
-def check_update(timeout=12):
+def check_update_github(timeout=12):
     """查询 GitHub 最新 Release（API + 免限流 Web 双通道），返回结构化字典。"""
     base = {
         "ok": False,
@@ -328,6 +337,52 @@ def check_update(timeout=12):
         "source": str(rel.get("_source") or "api"),
     })
     return base
+
+
+def check_update(timeout=15):
+    """Read the newest version from the owner's Lanzou folder."""
+    base = {
+        "ok": False, "has_update": False, "current": APP_VERSION,
+        "latest": APP_VERSION, "tag": "", "title": "", "notes": "",
+        "asset_name": "", "asset_size": 0, "asset_sha256": "",
+        "download_url": "", "asset_url": "", "file_share_url": "",
+        "html_url": lanzou_update.FOLDER_URL,
+        "release_url": lanzou_update.FOLDER_URL,
+        "source": "lanzou", "error": "",
+    }
+    try:
+        entries = [entry for entry in lanzou_update.list_folder(timeout=timeout)
+                   if entry["name"].lower().endswith(".exe") and
+                   parse_version(entry["name"]) != (0,)]
+    except Exception as exc:
+        base["error"] = "检查蓝奏云更新失败：%s" % exc
+        return base
+    if not entries:
+        base["error"] = "蓝奏云目录中没有带版本号的 EXE"
+        return base
+    latest = max(entries, key=lambda entry: parse_version(entry["name"]))
+    version = ".".join(str(x) for x in parse_version(latest["name"]))
+    base.update({
+        "ok": True, "has_update": is_newer(version, APP_VERSION),
+        "latest": version, "tag": "v" + version,
+        "title": latest["name"], "asset_name": latest["name"],
+        "asset_size": _parse_human_size(latest.get("size")),
+        "file_share_url": latest["url"], "asset_url": latest["url"],
+    })
+    return base
+
+
+def update_open_url(info=None):
+    """Resolve a fresh file link when clicked; fall back to the share page."""
+    fresh = check_update()
+    info = fresh if fresh.get("file_share_url") else (info or {})
+    share = str(info.get("file_share_url") or "")
+    if not share:
+        return lanzou_update.FOLDER_URL, "已打开蓝奏云目录；如需密码请输入 %s" % lanzou_update.FOLDER_PASSWORD
+    try:
+        return lanzou_update.resolve_file_url(share), "已打开蓝奏云更新链接；如需验证请按网页提示操作"
+    except Exception:
+        return share, "直链暂不可用，已打开文件页"
 
 
 def _resolve_target_dir():

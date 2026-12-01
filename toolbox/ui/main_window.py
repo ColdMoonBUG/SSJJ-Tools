@@ -290,17 +290,10 @@ class MainWindow(QWidget):
         self._poll()
         # 启动后自动恢复上次开启的加速服务、风险注入守护与武器皮肤配置
         QTimer.singleShot(300, self._auto_restore)
-        # 启动后延迟 1.5s 静默检测 GitHub 新版本（不阻塞启动）
+        # 启动后延迟 1.5s 检查蓝奏云目录（不阻塞启动）
         QTimer.singleShot(1500, self._auto_check_update)
 
     def _auto_check_update(self):
-        try:
-            st = backend.load_app_settings()
-            if not st.get("auto_check_update", True):
-                return
-        except Exception:
-            return
-
         def job(_w):
             return backend.check_update()
 
@@ -312,16 +305,18 @@ class MainWindow(QWidget):
                 tools_page.apply_update_info(info)
             from PySide6.QtWidgets import QMessageBox
             latest = info.get("latest") or info.get("tag") or "新版本"
-            ans = QMessageBox.question(
-                self,
-                "发现新版本 v%s" % latest,
-                "检测到新版本 v%s（当前 v%s）。\n是否前往「设置」页拉取更新？"
-                % (latest, backend.app_version()),
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
-            )
-            if ans == QMessageBox.Yes:
+            box = QMessageBox(self)
+            box.setWindowTitle("发现新版本 v%s" % latest)
+            box.setText("蓝奏云已有 v%s（当前 v%s）。是否打开更新？"
+                        % (latest, backend.app_version()))
+            open_button = box.addButton("打开更新", QMessageBox.AcceptRole)
+            box.addButton("稍后", QMessageBox.RejectRole)
+            box.setDefaultButton(open_button)
+            box.exec()
+            if box.clickedButton() is open_button:
                 self.goto("tools")
+                if tools_page and hasattr(tools_page, "_open_update"):
+                    tools_page._open_update()
 
         self.run(job, on_done=done)
 

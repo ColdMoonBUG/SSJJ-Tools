@@ -68,30 +68,19 @@ class SettingsPageTest(unittest.TestCase):
         self.assertTrue(hasattr(page, "tbl_mods"))
         self.assertIn("hid.dll", page.cmb_method.itemText(0))
 
-    def test_tools_page_has_progress_bar_cancel_and_no_invalid_on_log(self):
+    def test_tools_page_has_only_two_update_actions(self):
         from PySide6.QtCore import Qt
-        tools_src = (ROOT / "toolbox" / "ui" / "pages" / "tools.py").read_text(encoding="utf-8")
-        self.assertNotIn("on_log=", tools_src)
-        self.assertIn("isinstance(payload, dict)", tools_src)
-        self.assertIn("btn_open_upd_dir", tools_src)
         page = ToolsPage(None)
-        self.assertTrue(hasattr(page, "prog_upd"))
-        self.assertTrue(hasattr(page, "btn_cancel_upd"))
-        self.assertTrue(hasattr(page, "btn_open_upd_dir"))
-        self.assertFalse(page.prog_upd.isVisible())
-        self.assertFalse(page.btn_cancel_upd.isVisible())
-        self.assertFalse(page.btn_open_upd_dir.isVisible())
+        self.assertEqual(page.btn_check_upd.text(), "检查更新")
+        self.assertEqual(page.btn_open_upd.text(), "打开更新")
+        self.assertFalse(hasattr(page, "btn_pull_upd"))
+        self.assertFalse(hasattr(page, "btn_cancel_upd"))
+        self.assertFalse(hasattr(page, "prog_upd"))
         self.assertTrue(bool(page.lb_upd_msg.textInteractionFlags() & Qt.TextSelectableByMouse))
+        self.assertIn("蓝奏云", page.lb_upd_msg.text())
         page.apply_update_info(None)
         self.assertEqual(page.badge_upd.text(), "检查失败")
-        self.assertFalse(page.btn_pull_upd.isEnabled())
-        # 验证 _on_upd_progress 对确定百分比不会回切 0..0 跑马灯
-        page._on_upd_progress(-1, "正在测速选择最快加速线路…")
-        self.assertEqual(page.prog_upd.maximum(), 0)
-        page._on_upd_progress(45, "45% · 22.5 / 50.0 MB · 3.20 MB/s · ghfast.top")
-        self.assertEqual(page.prog_upd.maximum(), 100)
-        self.assertEqual(page.prog_upd.value(), 45)
-        self.assertIn("ghfast.top", page.lb_upd_msg.text())
+        self.assertTrue(page.btn_open_upd.isEnabled())
 
     def test_autostart_permanently_disabled(self):
         ok, _msg = backend.autostart(True)

@@ -43,7 +43,7 @@ class UpdaterOfflineTest(unittest.TestCase):
         if callable(fn):
             self.assertEqual(fn(body).lower(), digest)
         with patch.object(updater, "_http_get_json", return_value=fake_rel):
-            info = updater.check_update()
+            info = updater.check_update_github()
         self.assertTrue(info.get("ok"))
         self.assertEqual(str(info.get("asset_sha256") or "").lower(), digest)
 
