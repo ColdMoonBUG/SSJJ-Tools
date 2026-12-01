@@ -1373,6 +1373,16 @@ def custom_mods_delete(mod_id):
 
 
 # ---------------------------------------------------------------- 全局设置持久化与启动自动恢复
+def visual_cleanse_state():
+    import visual_cleanse
+    return visual_cleanse.load()
+
+
+def visual_cleanse_set(key, enabled):
+    import visual_cleanse
+    return visual_cleanse.save_option(key, enabled)
+
+
 SETTINGS_PATH = Path(DATA) / "toolbox_settings.json"
 
 

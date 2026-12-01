@@ -276,6 +276,7 @@ namespace SsjjRisk
                 KillFeedSimulator.Install();
                 Log("[load-diag] 播报组件安装 完成；直播组件安装 开始");
                 StreamerMode.Install();
+                VisualCleanse.Start();
                 Log("[load-diag] 直播组件安装 完成；后台初始化 开始");
                 StartPatchRetry();
                 Log("[load-diag] 后台初始化 完成");
@@ -318,6 +319,7 @@ namespace SsjjRisk
                 WeaponSwapper.Start();
                 KillFeedSimulator.Install();
                 StreamerMode.Install();
+                VisualCleanse.Start();
                 Log("[stage] 4/4 完成");
                 StartPatchRetry();
                 Log("[stage] 分阶段全部完成（本局没被杀，说明这些改动都能过检测）");
@@ -803,9 +805,12 @@ namespace SsjjRisk
             int sm = 0;
             try { sm = StreamerMode.Restore(); }
             catch (Exception e) { Log("[restore] 撤销直播模式 Hook 失败: " + e.GetType().Name + " " + e.Message); }
+            int cleanse = 0;
+            try { cleanse = VisualCleanse.Restore(); }
+            catch (Exception e) { Log("[restore] 撤销画面净化 Hook 失败: " + e.GetType().Name + " " + e.Message); }
             int bytes = RestoreAll();
-            Log("[restore] 全部还原完成：detour " + (hooks + kf + sm) + " 个 / 首字节 " + bytes + " 处");
-            return hooks + kf + sm + bytes;
+            Log("[restore] 全部还原完成：detour " + (hooks + kf + sm + cleanse) + " 个 / 首字节 " + bytes + " 处");
+            return hooks + kf + sm + cleanse + bytes;
         }
 
         static string name(MethodInfo m) { return m == null ? "?" : m.DeclaringType.Name + "." + m.Name; }

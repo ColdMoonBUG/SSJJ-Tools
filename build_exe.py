@@ -98,7 +98,7 @@ def main(argv=None):
     # backend 里风险模式是 importlib.import_module("risk." + name) 动态导入的，
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
-    for mod in ("quick_login", "skin_swap", "skin_pack", "custom_mods", "oneclick",
+    for mod in ("quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
                 "updater", "diagnostics", "ui.diagnostic_export",
                 "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
                 "risk.lobby", "risk.injector", "risk.mitm", "risk.guard",

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame,
 import backend
 from ui.pages.accel import AccelPage
 from ui.pages.appearance import AppearancePage
+from ui.pages.cleanse import CleansePage
 from ui.pages.fps import FpsPage
 from ui.pages.home import HomePage
 from ui.pages.oneclick import OneclickPage
@@ -25,6 +26,7 @@ from ui.widgets import glyph_icon, icon_badge
 NAV = [("一键启动", "one", "\uE768"),
        ("换肤注入", "risk", "\uE7BA"),
        ("武器皮肤与加载图", "look", "\uE91B"),
+       ("画面净化", "cleanse", "\uE790"),
        ("大厅帧率", "fps", "\uE7FC"),
        ("本地加速", "accel", "\uE896"),
        ("资源下载", "res", "\uE8A7"),
@@ -267,6 +269,7 @@ class MainWindow(QWidget):
             "res": ResourcesPage(self),
             "fps": FpsPage(self),
             "look": AppearancePage(self),
+            "cleanse": CleansePage(self),
             "risk": RiskPage(self),
             "tools": ToolsPage(self),
         }
