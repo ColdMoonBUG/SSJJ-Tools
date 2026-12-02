@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>4399生死狙击 · 本地独立客户端（官服直连）</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div id="viewport" class="ssjj-viewport">
+    <!-- 顶部 1:1 原版金属导航栏（保留核心模块，去除充值/军火库/精彩活动冗余） -->
+    <header class="ssjj-topbar" id="ssjj-topbar">
+      <button class="top-tab active" data-tab="hall">游戏大厅</button>
+      <button class="top-tab" data-tab="rooms">房间对战</button>
+      <button class="top-tab warehouse-tab" data-tab="warehouse">个人仓库</button>
+      <button class="top-tab" data-tab="cosmetics">角色选择</button>
+      <button class="top-tab" data-tab="profile">个人档案</button>
+      <button class="top-tab gold" data-tab="login">官服账号</button>
+    </header>
+
+    <!-- 主体三栏：左侧常驻角色+5背包 (276px) | 中间主舞台 (684px) | 右侧快捷竖栏 (64px) -->
+    <div class="ssjj-body">
+      <aside class="left-dock" id="left-dock"></aside>
+
+      <main class="center-stage" id="center-stage">
+        <div class="currency-bar" id="currency-bar"></div>
+        <div class="stage-content" id="stage-content"></div>
+      </main>
+
+      <aside class="right-rail">
+        <button class="rail-btn gold" id="rail-quick-battle" title="进入房间列表快速开战">
+          <span class="rail-ico">⚔</span>
+          <span>房间列表</span>
+        </button>
+        <button class="rail-btn" id="rail-create-room" title="在当前频道创建 8v8 房间">
+          <span class="rail-ico">➕</span>
+          <span>创建房间</span>
+        </button>
+        <button class="rail-btn" id="rail-warehouse" title="打开个人仓库配置 5 背包">
+          <span class="rail-ico">🎒</span>
+          <span>个人仓库</span>
+        </button>
+        <button class="rail-btn" id="rail-chars" title="查看已拥有角色并切换阵营形象">
+          <span class="rail-ico">👤</span>
+          <span>切换角色</span>
+        </button>
+        <button class="rail-btn" id="rail-account" title="查看官服连接状态与切换账号">
+          <span class="rail-ico">⚡</span>
+          <span>连接状态</span>
+        </button>
+      </aside>
+    </div>
+
+    <div class="perf-hud mono" id="perf-hud">正在连接官服…</div>
+  </div>
+
+  <div id="modal-root" class="modal-backdrop hidden"></div>
+  <div id="toast-root" class="toast-stack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

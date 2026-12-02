@@ -194,8 +194,8 @@ class OneclickPage(ScrollPage):
         self.root.addWidget(rules_card)
 
         # ------------------------------------------------ 账号
-        acc = Card("① 账号配置（可选）",
-                   "官方启动后请在游戏窗口登录并选区；这里的账号不会传给启动器。",
+        acc = Card("① 账号配置",
+                   "填好 4399 账号、密码和区服：点「启动本地客户端」直接登录官服大厅；点「启动官方客户端」则打开官方启动器。",
                    glyph="\uE77B")
         g2 = QGridLayout()
         g2.setHorizontalSpacing(14)
@@ -219,15 +219,25 @@ class OneclickPage(ScrollPage):
         acc.add_layout(g2)
         self.root.addWidget(acc)
 
-        # ------------------------------------------------ 启动
-        run = Card("② 一键启动", "写外观 → 开注入 → 官方启动器；在游戏窗口登录。", glyph="\uE768")
+        # ------------------------------------------------ 启动（官方客户端 vs 本地客户端）
+        run = Card("② 选择启动方式", "官方客户端：写外观 → 开注入 → 官方启动器；本地客户端：直连官服仓库/房间并拉起官方 Unity 战斗端。", glyph="\uE768")
         row2 = QHBoxLayout()
         row2.setSpacing(10)
-        self.btn_go = QPushButton("一键启动")
+        self.btn_go = QPushButton("启动官方客户端（含换肤）")
         self.btn_go.setObjectName("Primary")
         self.btn_go.setMinimumHeight(46)
+        self.btn_local = QPushButton("启动本地客户端（官服直连）")
+        self.btn_local.setMinimumHeight(46)
+        self.btn_local.setCursor(Qt.PointingHandCursor)
+        self.btn_local.setStyleSheet(
+            "QPushButton { background-color: #d97706; border: 1px solid #fbbf24; color: #ffffff; font-weight: 600; border-radius: 8px; padding: 0 14px; }"
+            "QPushButton:hover { background-color: #f59e0b; }"
+            "QPushButton:disabled { background-color: #475569; border-color: #64748b; }"
+        )
         self.btn_plain = QPushButton("只打开官方启动器")
+        self.btn_plain.setMinimumHeight(46)
         row2.addWidget(self.btn_go, 2)
+        row2.addWidget(self.btn_local, 2)
         row2.addWidget(self.btn_plain, 1)
         run.add_layout(row2)
 
@@ -450,6 +460,7 @@ class OneclickPage(ScrollPage):
 
         # ------------------------------------------------ 连接
         self.btn_go.clicked.connect(lambda: self._go(swap=True))
+        self.btn_local.clicked.connect(self._go_local_client)
         self.btn_plain.clicked.connect(lambda: self._go(swap=False))
         self.chk_streamer_mode.toggled.connect(lambda _on: self._save_streamer_config(source="toggle"))
         self.chk_streamer_lobby.toggled.connect(lambda _on: self._save_streamer_config(source="lobby"))
@@ -1426,7 +1437,7 @@ class OneclickPage(ScrollPage):
     # ------------------------------------------------------------ 动作
     def _set_busy(self, busy):
         self._busy = busy
-        for b in (self.btn_go, self.btn_plain, self.btn_add_rule,
+        for b in (self.btn_go, self.btn_local, self.btn_plain, self.btn_add_rule,
                   self.btn_del_rule, self.btn_reset_files, self.btn_clear_rules,
                   self.btn_export_uv, self.btn_import_mod, self.btn_refresh_mods,
                   self.btn_inj_on, self.btn_inj_off,
@@ -1455,6 +1466,31 @@ class OneclickPage(ScrollPage):
             self.log.line(("诊断文件已保存：" if ok else "导出失败：") + str(msg))
 
         self.run(job, on_done=done)
+
+    def _go_local_client(self):
+        if self._busy:
+            return
+        self._set_busy(True)
+        user = self.ed_user.text().strip()
+        pwd = self.ed_pwd.text()
+        server = self.cmb_server.currentText()
+        remember = self.chk_remember.isChecked()
+        self.log.clear()
+        self._emit(f"正在启动本地客户端并直连 {server} 官服…")
+
+        def job(w):
+            return backend.launch_local_client(
+                user, pwd, server, remember=remember, with_skin_inject=True, emit=w.log.emit)
+
+        def done(res):
+            self._set_busy(False)
+            if res:
+                self._emit(res[1])
+            else:
+                self._emit("启动本地客户端失败，请重试")
+            self.refresh()
+
+        self.run(job, on_done=done, log=self._emit)
 
     def _go(self, swap=True):
         if self._busy:

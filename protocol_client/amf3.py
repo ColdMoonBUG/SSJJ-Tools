@@ -66,13 +66,24 @@ class Encoder:
             for item in value:
                 self.value(item)
         elif isinstance(value, dict):
-            self.out.append(10)
-            self.u29(0x0B)  # anonymous, dynamic, no sealed members
-            self.string_body("")
-            for key, item in value.items():
-                self.string_body(str(key))
-                self.value(item)
-            self.string_body("")
+            cls_name = value.get("$class")
+            if isinstance(cls_name, str) and cls_name:
+                keys = [str(k) for k in value.keys() if k != "$class"]
+                self.out.append(10)
+                self.u29((len(keys) << 4) | 0x03)  # sealed typed object, inline trait/object
+                self.string_body(cls_name)
+                for k in keys:
+                    self.string_body(k)
+                for k in keys:
+                    self.value(value[k])
+            else:
+                self.out.append(10)
+                self.u29(0x0B)  # anonymous, dynamic, no sealed members
+                self.string_body("")
+                for key, item in value.items():
+                    self.string_body(str(key))
+                    self.value(item)
+                self.string_body("")
         else:
             raise AmfError(f"unsupported AMF value: {type(value).__name__}")
 

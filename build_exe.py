@@ -79,6 +79,11 @@ def main(argv=None):
         "--add-data", "%s;." % (ROOT / "weapon_catalog.json"),
         # 保留 bundle_index.json 供旧静态记录还原与皮肤目录兜底
         "--add-data", "%s;toolbox\\data" % (ENTRY.parent / "data"),
+        # The frozen toolbox runs the local lobby through --local-client-ui.
+        "--add-data", "%s;protocol_client\\web" % (ROOT / "protocol_client" / "web"),
+        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "official_names.json"),
+        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "weapon_slots.json"),
+        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "weapon_speciality.json"),
         # 大厅反编译脚本、缓存库、_analysis 及已停用的静态改包重依赖都不进包（UnityPy / PIL 保留供自定义 Mod 使用）
         # UnityPy.export 会无条件 import fmod_toolkit（音频转换那个模块），
         # 排掉它会让 Texture2D.image 这条换肤主路径在打包版里直接
@@ -91,6 +96,22 @@ def main(argv=None):
         "--exclude-module", "PySide6.QtQuick",
         "--exclude-module", "PySide6.QtMultimedia",
     ]
+    # Copy source assets into the one-file EXE when the private-server source is
+    # present. They are mounted by OfficialCatalog from protocol_client/assets.
+    lobby_source = Path(os.environ.get("SSJJ_LOBBY_SOURCE") or ROOT.parent.parent / "sjsf")
+    lobby_rebuild = lobby_source / "lobby-launcher" / "swf-rebuild"
+    preview_source = lobby_rebuild / "dist" / "SSJJ-Flash-Lobby" / "data" / "previews" / "official_lobby"
+    if not preview_source.is_dir():
+        preview_source = lobby_source / "lobby-launcher" / "data" / "previews" / "official_lobby"
+    for source, target in (
+        (preview_source, "protocol_client\\assets\\official_lobby"),
+        (lobby_rebuild / "assets", "protocol_client\\assets\\ui"),
+        (lobby_rebuild / "assets" / "official_lobby_dataset.json", "protocol_client"),
+    ):
+        if source.exists():
+            cmd += ["--add-data", f"{source};{target}"]
+        else:
+            print(f"[!] 本地大厅资源未找到，打包后对应图片将不可用: {source}")
     if hard:
         # 强杀版：多带一个标记文件，启动时把 risk_hard.txt 置 on。
         # 普通版不带，行为与现在完全一致。
@@ -99,6 +120,7 @@ def main(argv=None):
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
     for mod in ("quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
+                "protocol_client.ui_server", "protocol_client.catalog", "protocol_client.battle_bridge",
                 "updater", "diagnostics", "ui.diagnostic_export",
                 "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
                 "risk.lobby", "risk.injector", "risk.mitm", "risk.guard",

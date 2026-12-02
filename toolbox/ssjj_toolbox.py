@@ -20,9 +20,11 @@ class _Null:
 
 
 def _fix_stdio():
-    if sys.stdout is None:
+    # A PyInstaller --noconsole child may expose a non-None stream backed by
+    # an invalid Windows handle. print(..., flush=True) then raises Errno 22.
+    if getattr(sys, "frozen", False) or sys.stdout is None:
         sys.stdout = _Null()
-    if sys.stderr is None:
+    if getattr(sys, "frozen", False) or sys.stderr is None:
         sys.stderr = _Null()
     if getattr(sys, "frozen", False):
         def hook(exc_type, exc, tb):
@@ -274,6 +276,12 @@ def _ensure_single_instance():
 def main():
     _fix_stdio()
     argv = sys.argv[1:]
+
+    if "--local-client-ui" in argv:
+        import boot
+        boot.bootstrap()
+        from protocol_client.ui_server import main as local_client_main
+        return local_client_main([arg for arg in argv if arg != "--local-client-ui"])
 
     if "--selfcheck" in argv:
         sys.exit(_selfcheck())

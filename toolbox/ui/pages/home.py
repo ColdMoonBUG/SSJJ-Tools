@@ -212,18 +212,33 @@ class HomePage(ScrollPage):
         form.addWidget(self.btn_save)
         hl.addLayout(form)
 
-        # ---------------- 主操作按钮组
+        # ---------------- 主操作按钮组（官方客户端 vs 本地客户端）
         actions = QHBoxLayout()
         actions.setSpacing(10)
-        self.btn_quick = QPushButton("  官方启动并开启换肤")
+        self.btn_quick = QPushButton("  启动官方客户端（含换肤）")
         self.btn_quick.setObjectName("Primary")
         self.btn_quick.setIcon(glyph_icon("\uE768", "#ffffff", 14))
         self.btn_quick.setIconSize(QSize(14, 14))
         self.btn_quick.setCursor(Qt.PointingHandCursor)
         self.btn_quick.setMinimumHeight(42)
-        self.btn_quick.setMinimumWidth(190)
+        self.btn_quick.setMinimumWidth(205)
         self.btn_quick.clicked.connect(self._quick_login_play)
         actions.addWidget(self.btn_quick)
+
+        self.btn_local = QPushButton("  启动本地客户端（官服直连）")
+        self.btn_local.setObjectName("Primary")
+        self.btn_local.setIcon(glyph_icon("\uE774", "#ffffff", 14))
+        self.btn_local.setIconSize(QSize(14, 14))
+        self.btn_local.setCursor(Qt.PointingHandCursor)
+        self.btn_local.setMinimumHeight(42)
+        self.btn_local.setMinimumWidth(215)
+        self.btn_local.setStyleSheet(
+            "QPushButton { background-color: #d97706; border: 1px solid #fbbf24; color: #ffffff; font-weight: 600; border-radius: 8px; padding: 0 14px; }"
+            "QPushButton:hover { background-color: #f59e0b; }"
+            "QPushButton:disabled { background-color: #475569; border-color: #64748b; }"
+        )
+        self.btn_local.clicked.connect(self._launch_local_client)
+        actions.addWidget(self.btn_local)
 
         self.btn_look = QPushButton("去配武器皮肤")
         self.btn_look.clicked.connect(lambda: self.app.goto("look"))
@@ -436,8 +451,32 @@ class HomePage(ScrollPage):
 
     def _set_busy(self, busy):
         self._busy = busy
-        for b in (self.btn_quick, self.btn_play, self.btn_svc, self.btn_stop, self.btn_save):
+        for b in (self.btn_quick, self.btn_local, self.btn_play, self.btn_svc, self.btn_stop, self.btn_save):
             b.setEnabled(not busy)
+
+    def _launch_local_client(self):
+        if self._busy:
+            return
+        self._set_busy(True)
+        user = self.ed_user.text().strip()
+        pwd = self.ed_pwd.text()
+        srv = self.combo_srv.currentText()
+        remember = self.chk_remember.isChecked()
+        self._set_status(f"正在启动本地客户端并连接 {srv} 官服…")
+
+        def job(w):
+            return backend.launch_local_client(
+                user, pwd, srv, remember=remember, with_skin_inject=True, emit=w.log.emit)
+
+        def done(res):
+            self._set_busy(False)
+            if res:
+                self._set_status(res[1], is_err=not res[0])
+            else:
+                self._set_status("启动本地客户端失败，请重试", is_err=True)
+            self.refresh()
+
+        self.run(job, on_done=done, log=self._log_line)
 
     def _quick_login_play(self):
         if self._busy:

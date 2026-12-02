@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 import winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -1257,6 +1258,125 @@ def quick_login_launch(username, password, server_name, with_accel=True, emit=No
     if not ok:
         return False, msg
     return QL.launch_official(emit=emit)
+
+
+def launch_local_client(username="", password="", server_name="", remember=True,
+                        with_skin_inject=True, emit=None):
+    """首页双启动入口：启动本地独立大厅客户端（官服协议直连，零 Flash）。"""
+    import quick_login as QL
+
+    username = (username or "").strip()
+    server_name = (server_name or "").strip() or "联通二区"
+    sid = next((s for n, s in QL.SERVERS if n == server_name), 5)
+
+    prof = QL.load_profile() or {}
+    if not username and prof.get("username"):
+        username = str(prof["username"]).strip()
+    if not password and username == str(prof.get("username") or "").strip():
+        password = str(prof.get("password") or "")
+    if not username or not password:
+        return False, "请在工具箱填写账号和密码，然后选择区服再启动本地客户端"
+
+    if username and password:
+        ok_save, msg_save = QL.save_profile(username, password, server_name, remember=remember)
+        if emit:
+            emit(msg_save)
+        if not ok_save:
+            return False, msg_save
+
+    if with_skin_inject:
+        try:
+            ok_inj, msg_inj = risk_inject_start()
+            if emit:
+                emit(msg_inj)
+        except Exception as exc:
+            if emit:
+                emit(f"换肤注入未启动（可继续使用本地客户端）：{exc}")
+
+    repo_root = HERE.parent
+    if not IS_FROZEN:
+        pkg_dir = repo_root / "protocol_client"
+        if not pkg_dir.is_dir():
+            return False, f"未找到本地客户端模块：{pkg_dir}"
+
+    cmd = ([sys.executable, "--local-client-ui"] if IS_FROZEN
+           else [sys.executable, "-m", "protocol_client.ui_server"])
+    DATA.mkdir(parents=True, exist_ok=True)
+    status_file = DATA / f"local-client-start-{uuid.uuid4().hex}.json"
+    cmd += ["--sid", str(sid), "--login-stdin", "--status-file", str(status_file)]
+
+    # Only stop this toolbox's previous local client, not other Python servers.
+    try:
+        import psutil
+        previous = []
+        for candidate in psutil.process_iter(["pid", "exe", "cmdline", "cwd"]):
+            try:
+                if candidate.pid == os.getpid():
+                    continue
+                args = candidate.info.get("cmdline") or []
+                if IS_FROZEN:
+                    same_app = Path(candidate.info.get("exe") or "").resolve() == Path(sys.executable).resolve()
+                    match = same_app and "--local-client-ui" in args
+                else:
+                    same_repo = Path(candidate.info.get("cwd") or "").resolve() == repo_root.resolve()
+                    match = same_repo and "protocol_client.ui_server" in args
+                if match:
+                    candidate.terminate()
+                    previous.append(candidate)
+            except (psutil.Error, OSError):
+                continue
+        if previous:
+            psutil.wait_procs(previous, timeout=2)
+    except (ImportError, OSError):
+        pass
+
+    try:
+        child_env = os.environ.copy()
+        if IS_FROZEN:
+            for key in PYI_ENV:
+                child_env.pop(key, None)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(repo_root if not IS_FROZEN else Path(sys.executable).resolve().parent),
+            creationflags=CREATE_FLAGS,
+            env=child_env,
+            stdin=subprocess.PIPE,
+        )
+        if proc.stdin:
+            proc.stdin.write((json.dumps({
+                "username": username, "password": password,
+                "sid": sid, "serverName": server_name,
+            }, ensure_ascii=False) + "\n").encode("utf-8"))
+            proc.stdin.close()
+    except OSError as exc:
+        status_file.unlink(missing_ok=True)
+        return False, f"启动本地客户端失败：{exc}"
+
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if status_file.is_file():
+            try:
+                result = json.loads(status_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = {}
+            finally:
+                status_file.unlink(missing_ok=True)
+            if result.get("ok"):
+                msg = f"本地客户端已登录 {server_name}（PID={proc.pid}）"
+                if emit:
+                    emit(msg)
+                return True, msg
+            return False, f"本地客户端登录失败：{result.get('error') or '未知错误'}"
+        if proc.poll() is not None:
+            status_file.unlink(missing_ok=True)
+            return False, f"本地客户端启动失败（退出码 {proc.returncode}），请查看诊断日志"
+        time.sleep(0.2)
+    status_file.unlink(missing_ok=True)
+    proc.terminate()
+    msg = "本地客户端登录超时，请检查官服连接后重试"
+    if emit:
+        emit(msg)
+    return False, msg
 
 
 # ---------------------------------------------------------------- 武器皮肤与建模替换

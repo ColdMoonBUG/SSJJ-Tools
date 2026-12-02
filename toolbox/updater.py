@@ -19,7 +19,7 @@ try:
 except ModuleNotFoundError:
     from toolbox import lanzou_update
 
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.2.10"
 GITHUB_OWNER = "ColdMoonBUG"
 GITHUB_REPO = "SSJJ-Tools"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases/latest" % (GITHUB_OWNER, GITHUB_REPO)

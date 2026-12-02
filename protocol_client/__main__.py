@@ -26,7 +26,12 @@ def main() -> int:
     parser.add_argument("--hold-seconds", type=int, default=2)
     parser.add_argument("--reuse-capture", action="store_true",
                         help="reuse local ignored lobby_response.bin for protocol testing")
+    parser.add_argument("--ui", action="store_true",
+                        help="launch the 1:1 local lobby UI window instead of CLI mode")
     args = parser.parse_args()
+    if args.ui:
+        from .ui_server import run_ui_server
+        return run_ui_server(sid_override=args.sid, replay_capture=args.reuse_capture)
     if args.reuse_capture:
         page = (Path(__file__).parent / "captures" / "lobby_response.bin").read_bytes()
     else:

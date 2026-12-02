@@ -2,7 +2,7 @@
 
 面向《生死狙击》（4399 / Wooduan 微端）的绿色免安装桌面工具箱，**核心主打武器皮肤与建模本地替换**，并附带可选的大厅资源本地加速、帧率设置与常用维护工具。
 
-> **当前测试版**：`1.2.9`，从 GitHub Releases 下载。稳定版更新请前往[蓝奏云目录](https://lyhc.lanzouc.com/b0umplw4f)（提取码 `75ne`）；工具箱内可检查更新并打开最新文件链接。双击 EXE 即可运行，无需安装 Python 或 .NET 环境。
+> **当前测试版**：`1.2.10`，从 GitHub Releases 下载。稳定版更新请前往[蓝奏云目录](https://lyhc.lanzouc.com/b0umplw4f)（提取码 `75ne`）；工具箱内可检查更新并打开最新文件链接。双击 EXE 即可运行，无需安装 Python 或 .NET 环境。
 
 ---
 
@@ -22,6 +22,8 @@
 1. 解压便携包，双击 `生死狙击工具箱.exe`（弹出管理员确认点「是」）。
 2. 在首页**「一键启动」**页：选原武器 → 选目标建模/皮肤 → 添加或直接点启动（工具箱会自动拉起官方启动器，在游戏窗口内登录选区即可；已有大厅时自动沿用当前会话）。
 3. 停用换肤：在侧栏**「换肤注入」**页点击关闭/移除，下次进局恢复原样。
+
+选择「本地客户端」时，直接使用工具箱首页填写的账号、密码和所选区服登录官服。登录成功后才打开本地大厅；仓库武器品质与筛选按官服仓库数值显示。
 
 ---
 
@@ -60,11 +62,12 @@ risk/
   proxy/               本地加载通道源码与构建脚本
   guard.py             后台状态守护与日志管理
   mitm.py              可选本地加速 HTTPS/HTTP 代理模块
+protocol_client/        本地大厅、官服协议与打包所需的网页/目录文件
 local_cdn.py           大厅资源本地缓存与回源服务
 ssjj_paths.py          游戏安装路径自动探测与公共路径
 weapon_catalog.json    内置武器与皮肤目录
 build_exe.py           PyInstaller 单文件与绿色便携包打包脚本
-versions/v1.2.9/       本地构建、运行与发布文件（已被 Git 忽略）
+versions/v1.2.10/      本地构建、运行与发布文件（已被 Git 忽略）
 _local/                本机账号配置、缓存与日志（已被 Git 忽略）
 docs/legacy/           历史设计记录
 ```
@@ -75,11 +78,13 @@ docs/legacy/           历史设计记录
 
 环境要求：Windows 10/11 x64、Python 3.12、.NET SDK 8、Clang/LLD，以及 `PySide6`、`psutil`、`cryptography`、`pyinstaller`、`UnityPy`、`Pillow` 等 Python 依赖。默认构建会先编译 C# 载荷和代理 DLL。
 
+本地大厅图片在构建时从 `D:/code/sjsf` 收集；如果私服源码放在其他位置，设置 `SSJJ_LOBBY_SOURCE` 指向包含 `lobby-launcher/` 的目录。
+
 ```bash
-# 仅打包到 versions\v1.2.9\dist\
+# 仅打包到 versions\v1.2.10\dist\
 python build_exe.py
 
-# 同时生成 versions\v1.2.9\app\ 本地运行包，以及 release\ 发布包
+# 同时生成 versions\v1.2.10\app\ 本地运行包，以及 release\ 发布包
 python build_exe.py --deploy --release
 ```
 

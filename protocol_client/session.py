@@ -1,17 +1,31 @@
-"""Small live lobby client: authenticate, search rooms, optionally enter one."""
+"""Live official 4399 lobby session: auth, warehouse/bags, channels, rooms, and battle launch."""
 
 from __future__ import annotations
 
 import http.cookiejar
 import json
+import select
 import socket
 import struct
-from urllib.parse import unquote, urlsplit, urlunsplit
-from urllib.request import HTTPCookieProcessor, Request, build_opener
+import threading
+import time
+from typing import Any
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
+import xml.etree.ElementTree as ET
 
 from .amf3 import decode_apc, encode_apc
-from .lobby_probe import endpoints, flashvars_from_page, read_packet
+from .battle_bridge import (
+    DEFAULT_GAME_START_JSON,
+    BattleLaunchConfig,
+    launch_unity_battle,
+    pre_handshake_battle_server,
+)
+from .lobby_probe import CAPTURES, endpoints, flashvars_from_page, read_packet
 from .login_probe import quick_login
+
+
+BIO_Z_MODES = {134, 145, 146, 147, 170}
 
 
 class LobbyError(RuntimeError):
@@ -19,7 +33,7 @@ class LobbyError(RuntimeError):
 
 
 def fetch_lobby_page(username: str, password: str, sid: int) -> bytes:
-    """Get the official one time launcher page; keep tokens in memory only."""
+    """Get the official one-time launcher page; keep tokens in memory only."""
     ok, entry, captcha = quick_login.get_login_url(username, password, sid)
     if not ok:
         raise LobbyError(f"4399 login failed (captcha={captcha}): {entry}")
@@ -38,34 +52,79 @@ def fetch_lobby_page(username: str, password: str, sid: int) -> bytes:
     return page
 
 
+def fetch_hall_config(resurl: str) -> dict[str, Any]:
+    """Read official hall_config.xml metadata."""
+    config_url = urljoin(resurl, "config/hall_config.xml")
+    with urlopen(config_url, timeout=15) as response:
+        content = response.read(256 * 1024)
+    CAPTURES.mkdir(exist_ok=True)
+    (CAPTURES / "hall_config.xml").write_bytes(content)
+    return parse_hall_config_xml(content)
+
+
+def parse_hall_config_xml(content: bytes) -> dict[str, Any]:
+    root = ET.fromstring(content)
+    servers_raw = root.findtext("servers") or ""
+    ep_list: list[tuple[str, int]] = []
+    for server in servers_raw.split("|"):
+        host, sep, port = server.rpartition(":")
+        if sep and port.isdigit() and 0 < int(port) < 65536:
+            ep_list.append((host, int(port)))
+    return {
+        "endpoints": ep_list,
+        "externalURL": root.findtext("externalURL") or "",
+        "statURL": root.findtext("statURL") or "",
+        "sceneTcpProxy": root.findtext("sceneTcpProxy") or "",
+        "signConfigFileName": root.findtext("signConfigFileName") or "",
+        "platform": root.findtext("platform") or "4399",
+    }
+
+
 def _send(conn: socket.socket, function: str, params: list) -> None:
     packet = encode_apc(function, params)
     conn.sendall(struct.pack(">I", len(packet) + 1) + b"\x00" + packet)
 
 
-def _await(conn: socket.socket, names: set[str], limit: int = 24) -> dict:
+def _await(conn: socket.socket, names: set[str], limit: int = 40,
+           on_other: Any = None) -> dict:
     seen = []
     for _ in range(limit):
         try:
             reply = decode_apc(read_packet(conn))
         except TimeoutError as exc:
             raise LobbyError(f"timeout waiting for {sorted(names)}; saw {seen[-8:]}") from exc
-        seen.append(reply["functionName"])
-        if reply["functionName"] in names:
+        fn = reply.get("functionName", "")
+        seen.append(fn)
+        if fn in names:
             return reply
+        if on_other is not None:
+            on_other(reply)
     raise LobbyError(f"expected {sorted(names)} was not received; saw {seen[-8:]}")
 
 
 class LobbySession:
-    def __init__(self, page: bytes) -> None:
+    def __init__(self, page: bytes, server_name: str = "") -> None:
         self.vars = flashvars_from_page(page)
         self.extra = json.loads(unquote(self.vars["extParams"]))
+        self.server_name = server_name
+        self.lock = threading.RLock()
         self.main: socket.socket | None = None
         self.channel: socket.socket | None = None
+        self.battle_pre_sock: socket.socket | None = None
         self.token = ""
         self.channels: dict[int, dict] = {}
         self.user_id: int | None = None
+        self.user_info: dict[str, Any] = {}
+        self.hall_config: dict[str, Any] = {}
         self.joined_room = False
+        self.current_channel_id: int | None = None
+        self.channel_rooms: dict[int, dict[str, Any]] = {}
+        self.current_room: dict[str, Any] | None = None
+        self.room_users: list[dict[str, Any]] = []
+        self.pending_battle_ticket: dict[str, Any] | None = None
+        self.last_room_error: str = ""
+        self.game_start_count: int = 0
+        self._last_heartbeat: float = 0.0
 
     def __enter__(self) -> "LobbySession":
         self.connect()
@@ -74,107 +133,731 @@ class LobbySession:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _my_char_ids(self) -> set[int]:
+        ids: set[int] = set()
+        if self.user_id:
+            ids.add(int(self.user_id))
+        for k in ("characterId", "globalCharId"):
+            v = self.user_info.get(k)
+            if isinstance(v, (int, float)) and int(v) > 0:
+                ids.add(int(v))
+        return ids
+
     def close(self) -> None:
-        if self.joined_room and self.channel:
-            try:
-                _send(self.channel, "leaveRoom", [])
-            except OSError:
-                pass
-            self.joined_room = False
-        for conn in (self.channel, self.main):
-            if conn:
-                conn.close()
-        self.channel = self.main = None
-        self.token = ""
+        with self.lock:
+            if self.joined_room and self.channel:
+                try:
+                    _send(self.channel, "leaveRoom", [])
+                except OSError:
+                    pass
+                self.joined_room = False
+            for conn in (self.battle_pre_sock, self.channel, self.main):
+                if conn:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+            self.battle_pre_sock = self.channel = self.main = None
+            self.token = ""
+            self.current_room = None
+            self.room_users = []
+            self.current_channel_id = None
+            self.channel_rooms.clear()
 
     def connect(self) -> None:
-        vars = self.vars
-        errors = []
-        for host, port in endpoints(vars["resurl"])[:4]:
-            conn = None
+        with self.lock:
+            vars = self.vars
             try:
-                conn = socket.create_connection((host, port), timeout=6)
-                conn.settimeout(8)
-                _send(conn, "getUserCharacterState", [vars["username"], vars["timestamp"],
-                                                       int(vars["isadult"]), vars["sign"], self.extra])
-                state = _await(conn, {"callbackGetUserCharacterState"})
-                if state.get("parameters") != [True]:
-                    raise LobbyError("character check rejected")
-                _send(conn, "loginV3", [vars["username"], int(vars["isadult"]),
-                                        vars["timestamp"], vars["sign"], 1, self.extra, ""])
-                login = _await(conn, {"callBackLoginV3", "callBackLoginFail"})
-                if login.get("functionName") != "callBackLoginV3" or login.get("parameters") != [1]:
-                    raise LobbyError("lobby login rejected")
-                _send(conn, "getUserDataByLogin", [])
-                user_reply = _await(conn, {"callBackGetUserDataByLogin"})
-                params = user_reply.get("parameters") or []
-                user = params[0] if params and isinstance(params[0], dict) else {}
-                self.token = str(user.get("token") or "")
-                if not self.token:
-                    raise LobbyError("channel token missing from login reply")
-                raw_id = user.get("characterId")
-                if isinstance(raw_id, (int, float)):
-                    self.user_id = int(raw_id)
-                self.main = conn
-                return
-            except (OSError, ValueError, KeyError, LobbyError) as exc:
-                errors.append(f"{host}:{port} {type(exc).__name__}")
-                if conn:
-                    conn.close()
-        raise LobbyError("lobby connection failed: " + ", ".join(errors))
+                self.hall_config = fetch_hall_config(vars["resurl"])
+                ep_list = self.hall_config.get("endpoints") or endpoints(vars["resurl"])
+            except Exception:
+                ep_list = endpoints(vars["resurl"])
+            errors = []
+            for host, port in ep_list[:4]:
+                conn = None
+                try:
+                    conn = socket.create_connection((host, port), timeout=6)
+                    conn.settimeout(8)
+                    _send(conn, "getUserCharacterState", [vars["username"], vars["timestamp"],
+                                                           int(vars["isadult"]), vars["sign"], self.extra])
+                    state = _await(conn, {"callbackGetUserCharacterState"})
+                    if state.get("parameters") != [True]:
+                        raise LobbyError("character check rejected")
+                    _send(conn, "loginV3", [vars["username"], int(vars["isadult"]),
+                                            vars["timestamp"], vars["sign"], 1, self.extra, ""])
+                    login = _await(conn, {"callBackLoginV3", "callBackLoginFail"})
+                    if login.get("functionName") != "callBackLoginV3" or login.get("parameters") != [1]:
+                        raise LobbyError("lobby login rejected")
+                    _send(conn, "getUserDataByLogin", [])
+                    user_reply = _await(conn, {"callBackGetUserDataByLogin"})
+                    params = user_reply.get("parameters") or []
+                    user = params[0] if params and isinstance(params[0], dict) else {}
+                    self.user_info = user
+                    self.token = str(user.get("token") or "")
+                    if not self.token:
+                        raise LobbyError("channel token missing from login reply")
+                    raw_id = user.get("characterId")
+                    if isinstance(raw_id, (int, float)):
+                        self.user_id = int(raw_id)
+                    self.main = conn
+                    self._last_heartbeat = time.monotonic()
+                    return
+                except (OSError, ValueError, KeyError, LobbyError) as exc:
+                    errors.append(f"{host}:{port} {type(exc).__name__}")
+                    if conn:
+                        conn.close()
+            raise LobbyError("lobby connection failed: " + ", ".join(errors))
 
+    def send_heartbeat(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            if now - self._last_heartbeat < 18.0:
+                return
+            self._last_heartbeat = now
+            for conn in (self.main, self.channel):
+                if conn:
+                    try:
+                        _send(conn, "heartBeat", [])
+                    except OSError:
+                        pass
+
+    def refresh_user_data(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            _send(self.main, "getUserDataByLogin", [])
+            reply = _await(self.main, {"callBackGetUserDataByLogin"})
+            params = reply.get("parameters") or []
+            if params and isinstance(params[0], dict):
+                self.user_info = params[0]
+            return self.user_info
+
+    # -------------------------------------------------------- Warehouse & Bags
+    def select_bag(self, bag_index: int) -> dict[str, Any]:
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            _send(self.main, "selectBag", [int(bag_index)])
+            reply = _await(self.main, {"onSelectBag"})
+            params = reply.get("parameters") or []
+            chosen = int(params[0]) if params and isinstance(params[0], (int, float)) else int(bag_index)
+            self.user_info["selectedBagIndex"] = chosen
+            return {"ok": True, "selectedBagIndex": chosen}
+
+    def equip_item(self, bag_index: int, storage_id: str) -> dict[str, Any]:
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            _send(self.main, "equip", [int(bag_index), str(storage_id)])
+            reply = _await(self.main, {"onEquip"})
+            params = reply.get("parameters") or []
+            ok = (len(params) < 3) or (params[2] == 1)
+            if ok:
+                try:
+                    self.refresh_user_data()
+                except Exception:
+                    pass
+            return {"ok": ok, "bagIndex": int(bag_index), "storageId": str(storage_id), "raw": params}
+
+    def unequip_item(self, bag_index: int, storage_id: str) -> dict[str, Any]:
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            _send(self.main, "unequip", [int(bag_index), str(storage_id)])
+            reply = _await(self.main, {"onUnequip"})
+            params = reply.get("parameters") or []
+            try:
+                self.refresh_user_data()
+            except Exception:
+                pass
+            return {"ok": True, "bagIndex": int(bag_index), "storageId": str(storage_id), "raw": params}
+
+    def change_role_team(self, team: int) -> dict[str, Any]:
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            _send(self.main, "avatarChanged", [int(team)])
+            reply = _await(self.main, {"callbackAvatarChanged"})
+            params = reply.get("parameters") or []
+            new_team = int(params[0]) if params and isinstance(params[0], (int, float)) else int(team)
+            self.user_info["clientTeam"] = new_team
+            return {"ok": True, "clientTeam": new_team}
+
+    def select_avatar_bag(self, bag_index: int) -> dict[str, Any]:
+        """Switch the official role bag, separate from the five weapon bags."""
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            bags = self.user_info.get("avatarBagData") or []
+            if not isinstance(bags, list) or not 0 <= bag_index < len(bags):
+                raise LobbyError("角色背包序号无效")
+            _send(self.main, "selectAvatarBag", [int(bag_index)])
+            reply = _await(self.main, {"callBackSelectAvatarBag"})
+            params = reply.get("parameters") or []
+            code = int(params[0]) if params else 0
+            if code == 1:
+                self.user_info["selectAvatarBagIndex"] = int(params[1]) if len(params) > 1 else bag_index
+                if len(params) > 2:
+                    self.user_info["defaultAvatar"] = int(params[2])
+            return {"ok": code == 1, "code": code,
+                    "selectedAvatarBagIndex": self.user_info.get("selectAvatarBagIndex")}
+
+    def equip_avatar(self, bag_index: int, avatar_id: int) -> dict[str, Any]:
+        """Equip an owned root avatar via the lobby's equipRootAvatar RPC."""
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            bags = self.user_info.get("avatarBagData") or []
+            owned = self.user_info.get("rootAvatarDataHashMap") or {}
+            if not isinstance(bags, list) or not 0 <= bag_index < len(bags):
+                raise LobbyError("角色背包序号无效")
+            if not isinstance(owned, dict) or str(avatar_id) not in owned:
+                raise LobbyError("该角色未在官服个人仓库中")
+            _send(self.main, "equipRootAvatar", [int(bag_index), int(avatar_id)])
+            reply = _await(self.main, {"callBackEquipRootAvatar"})
+            params = reply.get("parameters") or []
+            code = int(params[0]) if params else 0
+            if code == 1 and len(params) > 1 and isinstance(params[1], list):
+                self.user_info["avatarBagData"] = params[1]
+                if len(params) > 2:
+                    self.user_info["defaultAvatar"] = int(params[2])
+            return {"ok": code == 1, "code": code, "avatarId": avatar_id}
+
+    def request_battle_token(self, battle_flag: int = 1) -> str:
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            username = str(self.user_info.get("username") or self.vars.get("username") or "")
+            _send(self.main, "loginBattle", [username, int(battle_flag)])
+            reply = _await(self.main, {"callbackLoginBattle"})
+            params = reply.get("parameters") or []
+            return str(params[0]) if params and params[0] is not None else ""
+
+    # -------------------------------------------------------- Channels & Rooms
     def get_channels(self) -> dict[int, dict]:
-        if not self.main:
-            raise LobbyError("not connected")
-        _send(self.main, "getRoomChannel", [])
-        reply = _await(self.main, {"callChannelList"})
-        params = reply.get("parameters") or []
-        rows = params[0] if params and isinstance(params[0], list) else []
-        self.channels = {int(row["id"]): row for row in rows
-                         if isinstance(row, dict) and isinstance(row.get("id"), (int, float))}
-        return self.channels
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            _send(self.main, "getRoomChannel", [])
+            reply = _await(self.main, {"callChannelList"})
+            params = reply.get("parameters") or []
+            rows = params[0] if params and isinstance(params[0], list) else []
+            self.channels = {int(row["id"]): row for row in rows
+                             if isinstance(row, dict) and isinstance(row.get("id"), (int, float))}
+            return self.channels
+
+    def ensure_channel(self, channel_id: int) -> None:
+        """Connect to the target channel server if not already connected to it."""
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            if self.channel and self.current_channel_id == channel_id:
+                return
+            if self.joined_room:
+                self.leave_room()
+            if self.channel:
+                try:
+                    self.channel.close()
+                except OSError:
+                    pass
+                self.channel = None
+                self.current_channel_id = None
+                self.channel_rooms.clear()
+
+            if not self.channels:
+                self.get_channels()
+            channel = self.channels.get(channel_id)
+            if not channel:
+                raise LobbyError(f"频道 {channel_id} 不存在")
+            _send(self.main, "channelAvaliable", [channel_id])
+            available = _await(self.main, {"onChannelAvaliable"})
+            result = available.get("parameters") or []
+            if len(result) < 2 or result[0] != channel_id or result[1] != 1:
+                raise LobbyError(f"频道 {channel.get('name', channel_id)} 当前不可用")
+            host = channel.get("serverDomain") or channel.get("ip")
+            port = int(channel["port"])
+            conn = socket.create_connection((host, port), timeout=6)
+            try:
+                conn.settimeout(8)
+                _send(conn, "enterChannel", [self.token, channel_id])
+                entered = _await(
+                    conn,
+                    {"callEnterChannelSuccess", "callbackEnterChannelSuccess"},
+                    on_other=self._handle_channel_push,
+                )
+                if (entered.get("parameters") or [None])[0] != 1:
+                    raise LobbyError("进入频道被服务器拒绝")
+                self.channel = conn
+                self.current_channel_id = channel_id
+                self.channel_rooms.clear()
+            except Exception:
+                conn.close()
+                raise
+
+    def pick_default_channel_id(self) -> int:
+        if not self.channels:
+            self.get_channels()
+        lv = int(self.user_info.get("lv") or 50)
+        normal = [
+            ch for ch in self.channels.values()
+            if int(ch.get("allowedRoomTypeId") or 1) == 1
+            and int(ch.get("limitMinLV") or 0) <= lv <= int(ch.get("limitMaxLV") or 999)
+        ]
+        if not normal:
+            normal = list(self.channels.values())
+        if not normal:
+            raise LobbyError("未获取到可用频道")
+        # Prefer populated normal channels (e.g. 自由频道 / 爆破频道 / 娱乐频道)
+        normal.sort(key=lambda c: (-int(c.get("number") or 0), int(c.get("position") or 999)))
+        return int(normal[0]["id"])
+
+    def list_channel_rooms(self, channel_id: int | None = None) -> list[dict[str, Any]]:
+        """Enter channel and fetch full live room list via official roomList -> callBackShowRoomList."""
+        with self.lock:
+            cid = int(channel_id) if channel_id else (self.current_channel_id or self.pick_default_channel_id())
+            self.ensure_channel(cid)
+            assert self.channel is not None
+            _send(self.channel, "roomList", [])
+            reply = _await(
+                self.channel,
+                {"callBackShowRoomList"},
+                limit=48,
+                on_other=self._handle_channel_push,
+            )
+            params = reply.get("parameters") or []
+            raw = params[0] if params else []
+            rows = _extract_dict_list(raw)
+            self.channel_rooms = {}
+            for r in rows:
+                rid = int(r.get("roomId") or 0)
+                if rid > 0:
+                    r.setdefault("channelId", cid)
+                    self.channel_rooms[rid] = r
+            return list(self.channel_rooms.values())
 
     def search_rooms(self, race_type: int, sub_race_type: int = 0,
                      map_id: int = 0) -> list[dict]:
-        if not self.main:
-            raise LobbyError("not connected")
-        if race_type <= 0:
-            raise ValueError("race_type must be positive")
-        _send(self.main, "searchRoomListAllChannel", [race_type, sub_race_type, map_id])
-        reply = _await(self.main, {"onSearchRoomListAllChannel"})
-        params = reply.get("parameters") or []
-        return params[0] if params and isinstance(params[0], list) else []
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            if race_type <= 0:
+                raise ValueError("race_type must be positive")
+            _send(self.main, "searchRoomListAllChannel", [race_type, sub_race_type, map_id])
+            reply = _await(self.main, {"onSearchRoomListAllChannel"})
+            params = reply.get("parameters") or []
+            return params[0] if params and isinstance(params[0], list) else []
 
     def enter_room(self, room_id: int, password: str = "") -> dict:
-        if not self.main:
-            raise LobbyError("not connected")
-        if not self.channels:
-            self.get_channels()
-        channel_id = room_id // (1 << 38)
-        channel = self.channels.get(channel_id)
-        if not channel:
-            raise LobbyError(f"channel {channel_id} is absent from the current list")
-        _send(self.main, "channelAvaliable", [channel_id])
-        available = _await(self.main, {"onChannelAvaliable"})
-        result = available.get("parameters") or []
-        if len(result) < 2 or result[0] != channel_id or result[1] != 1:
-            raise LobbyError(f"channel {channel_id} unavailable")
-        host = channel.get("serverDomain") or channel.get("ip")
-        port = int(channel["port"])
-        conn = socket.create_connection((host, port), timeout=6)
-        try:
-            conn.settimeout(8)
-            _send(conn, "enterChannel", [self.token, channel_id])
-            entered = _await(conn, {"callEnterChannelSuccess"})
-            if (entered.get("parameters") or [None])[0] != 1:
-                raise LobbyError("enterChannel rejected")
-            _send(conn, "joinRoom", [room_id, password])
-            joined = _await(conn, {"callBackJoinRoom", "callBackRoomNotExist",
-                                   "callBackRoomFull", "callBackJoinRoomFail"})
-            self.channel = conn
-            self.joined_room = (joined.get("functionName") == "callBackJoinRoom"
-                                and (joined.get("parameters") or [None])[0] == 1)
+        with self.lock:
+            if not self.main:
+                raise LobbyError("not connected")
+            if self.joined_room:
+                self.leave_room()
+            channel_id = room_id // (1 << 38)
+            self.ensure_channel(channel_id)
+            assert self.channel is not None
+            _send(self.channel, "joinRoom", [room_id, password])
+            joined = _await(
+                self.channel,
+                {
+                    "callBackJoinRoom",
+                    "callBackRoomNotExist",
+                    "callBackRoomFull",
+                    "callBackJoinRoomFail",
+                    "callBackEnterRoomPasswordFalse",
+                    "callBackRoomBlackUser",
+                },
+                on_other=self._handle_channel_push,
+            )
+            self._apply_join_reply(joined, fallback_room_id=room_id)
             return joined
-        except Exception:
-            conn.close()
-            raise
+
+    def create_room(
+        self,
+        room_name: str = "生死狙击，来战个痛快！",
+        race_type: int = 3,
+        sub_race_type: int = 0,
+        scene_id: int = 12,
+        game_limit: int = 16,
+        observer_flag: bool = True,
+        password: str = "",
+        rule_type: int = 1,
+        rule_value: int = 150,
+        channel_id: int | None = None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            cid = int(channel_id) if channel_id else (self.current_channel_id or self.pick_default_channel_id())
+            self.ensure_channel(cid)
+            assert self.channel is not None
+            total_limit = int(game_limit) + (2 if observer_flag else 0)
+            room_obj = {
+                "$class": "bean.RoomInfo",
+                "roomId": 0,
+                "roomDisplayId": 0,
+                "roomName": room_name[:24] or "生死狙击，来战个痛快！",
+                "password": password,
+                "raceType": int(race_type),
+                "subRaceType": int(sub_race_type),
+                "ruleType": int(rule_type),
+                "ruleValue": int(rule_value),
+                "limitNumber": total_limit,
+                "gameLimitNumber": int(game_limit),
+                "sceneId": int(scene_id),
+                "reLiveTime": 0,
+                "isJoin": True,
+                "observerFlag": bool(observer_flag),
+                "quickStartFlag": False,
+                "mateBoomHurtInvalid": False,
+                "botLevel": 1,
+                "botWeapon": 7,
+                "isUnlimitedSpeed": False,
+            }
+            _send(self.channel, "createRoom", [room_obj])
+            joined = _await(
+                self.channel,
+                {"callBackJoinRoom", "callbackCanNotCreateRoom", "callBackJoinRoomFail"},
+                on_other=self._handle_channel_push,
+            )
+            self._apply_join_reply(joined, fallback_room_id=0)
+            return joined
+
+    def _apply_join_reply(self, joined: dict[str, Any], fallback_room_id: int) -> None:
+        params = joined.get("parameters") or []
+        ok = joined.get("functionName") == "callBackJoinRoom" and (params[0] if params else None) == 1
+        self.joined_room = ok
+        self.pending_battle_ticket = None
+        self.last_room_error = ""
+        if ok:
+            room_dict = params[1] if len(params) > 1 and isinstance(params[1], dict) else {"roomId": fallback_room_id}
+            self.current_room = room_dict
+            owner_id = int(room_dict.get("createCharacterId") or 0)
+            raw_users = params[2] if len(params) > 2 else []
+            self.room_users = _normalize_room_users(raw_users, owner_id, self._my_char_ids())
+        else:
+            fn = str(joined.get("functionName") or "join failed")
+            err_map = {
+                "callBackRoomFull": "房间人数已满",
+                "callBackRoomNotExist": "房间已解散或不存在",
+                "callBackEnterRoomPasswordFalse": "房间密码错误",
+                "callBackRoomBlackUser": "无法加入该房间",
+                "callbackCanNotCreateRoom": "当前频道不支持创建该模式房间",
+            }
+            self.last_room_error = err_map.get(fn, fn)
+
+    def leave_room(self) -> None:
+        """Leave current room while keeping the channel connection open for instant room browsing."""
+        with self.lock:
+            if self.channel and self.joined_room:
+                try:
+                    _send(self.channel, "leaveRoom", [])
+                    self.poll_channel_events(timeout=0.15)
+                except OSError:
+                    pass
+            self.joined_room = False
+            self.current_room = None
+            self.room_users = []
+            self.pending_battle_ticket = None
+
+    def change_team(self, team: int, observer: bool = False) -> dict[str, Any]:
+        """Switch to Team 1 (雷霆战警 CT) or Team 2 (风暴联盟 T) via official changeTeam([1|2, False])."""
+        with self.lock:
+            if not self.channel or not self.joined_room:
+                raise LobbyError("当前不在房间内")
+            if observer:
+                return self.switch_to_observer()
+            target_team = 1 if int(team) <= 1 else 2
+            _send(self.channel, "changeTeam", [target_team, False])
+            self.poll_channel_events(timeout=0.35)
+            return {"ok": True, "team": target_team}
+
+    def switch_to_observer(self) -> dict[str, Any]:
+        """Switch into room observer seat via official changeGameToObserver."""
+        with self.lock:
+            if not self.channel or not self.joined_room:
+                raise LobbyError("当前不在房间内")
+            _send(self.channel, "changeGameToObserver", [])
+            self.poll_channel_events(timeout=0.35)
+            return {"ok": True, "observer": True}
+
+    def start_game(self) -> dict[str, Any]:
+        """Send startGame (ready / cancelReady / joinInProgress / hostStart) on channel socket."""
+        with self.lock:
+            if not self.channel or not self.joined_room:
+                raise LobbyError("当前不在房间内")
+            self.pending_battle_ticket = None
+            self.last_room_error = ""
+            race_type = int((self.current_room or {}).get("raceType") or 0)
+            if race_type in BIO_Z_MODES:
+                _send(self.channel, "syncBattleBioEquip", [])
+            else:
+                _send(self.channel, "startGame", [])
+
+            # Wait up to 2.2s: if host started or room is already in-game, callBackStartGame arrives immediately;
+            # if non-host clicked Ready in a waiting room, callBackRefreshUserStatus arrives quickly!
+            deadline = time.monotonic() + 2.2
+            saw_ready_change = False
+            while time.monotonic() < deadline:
+                evs = self.poll_channel_events(timeout=0.2)
+                if self.pending_battle_ticket:
+                    return {"ok": True, "ticket": self.pending_battle_ticket}
+                if self.last_room_error:
+                    return {"ok": False, "error": self.last_room_error}
+                if "callBackRefreshUserStatus" in evs:
+                    saw_ready_change = True
+                    break
+            if saw_ready_change:
+                return {"ok": True, "waiting": True, "message": "准备状态已更新，等待房主开始对局"}
+            return {"ok": True, "waiting": True, "message": "已发送请求，等待房主开局或服务器分配战斗服"}
+
+    def poll_channel_events(self, timeout: float = 0.05) -> list[str]:
+        events: list[str] = []
+        with self.lock:
+            if not self.channel:
+                return events
+            for _ in range(24):
+                try:
+                    readable, _, _ = select.select([self.channel], [], [], timeout)
+                except (OSError, ValueError):
+                    break
+                if not readable:
+                    break
+                timeout = 0.0
+                try:
+                    self.channel.settimeout(2.0)
+                    msg = decode_apc(read_packet(self.channel))
+                except (OSError, ValueError, TimeoutError):
+                    break
+                finally:
+                    if self.channel:
+                        self.channel.settimeout(8.0)
+                fn = str(msg.get("functionName") or "")
+                events.append(fn)
+                self._handle_channel_push(msg)
+        return events
+
+    def _handle_channel_push(self, msg: dict[str, Any]) -> None:
+        fn = msg.get("functionName")
+        params = msg.get("parameters") or []
+        owner_id = int((self.current_room or {}).get("createCharacterId") or 0)
+        my_ids = self._my_char_ids()
+
+        if fn == "callBackStartGame" and len(params) >= 6:
+            self.pending_battle_ticket = {
+                "characterId": int(params[0]),
+                "roomId": int(params[1]),
+                "serverIp": str(params[2]),
+                "serverPort": int(params[3]),
+                "timestamp": str(params[4]),
+                "passwordStr": str(params[5]),
+                "model": str(params[6]) if len(params) > 6 else "normal",
+            }
+        elif fn == "callbackSyncBattleBioEquip" and params and params[0] == 1 and self.channel:
+            try:
+                _send(self.channel, "startGame", [])
+            except OSError:
+                pass
+        elif fn == "callBackStartGameFail":
+            code = params[0] if params else "?"
+            code_map = {
+                162: "阵营人数不平衡或有人未准备",
+                163: "需要至少两名玩家才能开始",
+            }
+            self.last_room_error = code_map.get(code, f"无法开始对局 (错误码={code})")
+        elif fn == "callBackRefreshCurrentRoom" and params and isinstance(params[0], dict):
+            self.current_room = params[0]
+            new_owner = int(self.current_room.get("createCharacterId") or 0)
+            for u in self.room_users:
+                u["isOwner"] = (u["characterId"] == new_owner and new_owner > 0)
+        elif fn == "callBackRefreshRoomStatus" and params and self.current_room:
+            self.current_room["status"] = int(params[0])
+        elif fn == "callBackRefreshUser" and params:
+            self.room_users = _normalize_room_users(params[0], owner_id, my_ids)
+        elif fn == "callBackUserJoin" and params and isinstance(params[0], dict):
+            u = _normalize_room_user(params[0], owner_id, my_ids)
+            cid = u["characterId"]
+            self.room_users = [x for x in self.room_users if x["characterId"] != cid] + [u]
+        elif fn == "callBackUserLeave" and params:
+            # LobbyLogic: callBackUserLeave(newOwnerId, leftCharId)
+            if len(params) >= 2:
+                new_owner = int(params[0])
+                left_id = int(params[1])
+                if self.current_room and new_owner > 0:
+                    self.current_room["createCharacterId"] = new_owner
+                self.room_users = [x for x in self.room_users if x["characterId"] != left_id]
+                for u in self.room_users:
+                    u["isOwner"] = (u["characterId"] == new_owner and new_owner > 0)
+            else:
+                left_id = int(params[0])
+                self.room_users = [x for x in self.room_users if x["characterId"] != left_id]
+        elif fn == "callBackUserWasKicked" and params:
+            left_id = int(params[0])
+            self.room_users = [x for x in self.room_users if x["characterId"] != left_id]
+        elif fn == "callBackRefreshUserStatus" and len(params) >= 3:
+            cid = int(params[0])
+            ready_val = int(params[1])
+            in_game = bool(params[2])
+            for u in self.room_users:
+                if u["characterId"] == cid:
+                    u["ready"] = (ready_val == 1)
+                    u["inGame"] = in_game
+        elif fn == "callBackRefreshReadyUsersStatusStartGame" and params and isinstance(params[0], list):
+            cids = {int(x) for x in params[0] if isinstance(x, (int, float))}
+            for u in self.room_users:
+                if u["characterId"] in cids:
+                    u["ready"] = True
+                    u["inGame"] = True
+        elif fn == "callBackRefreshUserEndGame" and params and isinstance(params[0], list):
+            cids = {int(x) for x in params[0] if isinstance(x, (int, float))}
+            for u in self.room_users:
+                if u["characterId"] in cids:
+                    u["ready"] = False
+                    u["inGame"] = False
+        elif fn == "callBackChangeTeam" and len(params) >= 2:
+            cid = int(params[0])
+            new_team = int(params[1])
+            obs = bool(params[2]) if len(params) > 2 else False
+            for u in self.room_users:
+                if u["characterId"] == cid:
+                    if new_team in (1, 2):
+                        u["team"] = new_team
+                    u["observerFlag"] = obs
+        elif fn == "callBackChangeGameToObserver" and len(params) >= 2:
+            cid = int(params[0])
+            obs = bool(params[1])
+            for u in self.room_users:
+                if u["characterId"] == cid:
+                    u["observerFlag"] = obs
+        elif fn in ("callBackLeaveRoom", "callBackWasKickedRoom"):
+            self.joined_room = False
+            self.current_room = None
+            self.room_users = []
+        elif fn in ("callBackAddRoom", "callBackChangeRoomData") and len(params) >= 2 and isinstance(params[1], dict):
+            r = params[1]
+            rid = int(r.get("roomId") or 0)
+            if rid > 0:
+                r.setdefault("channelId", int(params[0]) if isinstance(params[0], (int, float)) else (self.current_channel_id or 0))
+                self.channel_rooms[rid] = r
+        elif fn == "callBackDeleteRoom" and len(params) >= 2:
+            rid = int(params[1])
+            self.channel_rooms.pop(rid, None)
+
+    def build_battle_launch_config(self, ticket: dict[str, Any]) -> BattleLaunchConfig:
+        """Assemble genuine official NetData.BootConfigData matching 5_64/10_64 debug.log."""
+        self.game_start_count += 1
+        tcp_port = int(ticket["serverPort"])
+        udp_port = tcp_port + 150
+
+        server_id_str = str(self.vars.get("serverId") or "5")
+        try:
+            server_id = int(server_id_str)
+        except ValueError:
+            server_id = 5
+
+        raw_login_id = self.user_info.get("loginId")
+        try:
+            login_id = int(raw_login_id) if raw_login_id is not None else 9
+        except (TypeError, ValueError):
+            login_id = 9
+
+        raw_op_id = self.user_info.get("operatorId")
+        try:
+            generate_id = int(raw_op_id) if raw_op_id is not None else 1
+        except (TypeError, ValueError):
+            generate_id = 1
+
+        setting = self.user_info.get("settingBean")
+        if not isinstance(setting, dict):
+            setting = {}
+        win_mode = str(setting.get("unityWindowModelValue") or "borderless").strip() or "borderless"
+        kill_icons_raw = setting.get("killIcon")
+        kill_icons = (
+            [str(x) for x in kill_icons_raw[:4]]
+            if isinstance(kill_icons_raw, list) and len(kill_icons_raw) >= 4
+            else []
+        )
+
+        return BattleLaunchConfig(
+            resource_base=str(self.vars.get("resurl") or ""),
+            battle_server_ip=str(ticket["serverIp"]),
+            battle_server_tcp_port=tcp_port,
+            battle_server_udp_port=udp_port,
+            room_id=int(ticket["roomId"]),
+            user_id=int(self.user_info.get("userId") or self.user_id or 0),
+            char_id=int(ticket["characterId"]),
+            timestamp=str(ticket["timestamp"]),
+            sign=str(ticket["passwordStr"]),
+            server_id=server_id,
+            platform=str(self.hall_config.get("platform") or "4399"),
+            game_start_count=self.game_start_count,
+            login_id=login_id,
+            generate_id=generate_id,
+            window_mode=win_mode,
+            is_new_player="false",
+            speech_control_close=True,
+            hall_mode_rule_id=1,
+            effect_is_open=True,
+            self_kill_icons=kill_icons,
+            game_start_json_attribute=DEFAULT_GAME_START_JSON,
+        )
+
+    def launch_battle_from_ticket(self, ticket: dict[str, Any],
+                                  dry_run: bool = False) -> dict[str, Any]:
+        cfg = self.build_battle_launch_config(ticket)
+        micro_json = ""
+        if not dry_run:
+            try:
+                micro_json = self.request_battle_token(battle_flag=1)
+            except Exception:
+                micro_json = ""
+            if self.battle_pre_sock:
+                try:
+                    self.battle_pre_sock.close()
+                except OSError:
+                    pass
+                self.battle_pre_sock = None
+            sock, pre_ok, pre_msg = pre_handshake_battle_server(cfg, micro_json)
+            self.battle_pre_sock = sock
+        else:
+            pre_ok, pre_msg = True, "dry_run"
+
+        res = launch_unity_battle(cfg, dry_run=dry_run)
+        res["pre_handshake_ok"] = pre_ok
+        res["pre_handshake_msg"] = pre_msg
+        return res
+
+
+def _extract_dict_list(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        return [r for r in raw if isinstance(r, dict)]
+    if isinstance(raw, dict):
+        return [r for r in raw.values() if isinstance(r, dict)]
+    return []
+
+
+def _normalize_room_user(row: dict[str, Any], owner_id: int, my_ids: set[int]) -> dict[str, Any]:
+    """Normalize ClientRoomUser using exact AS3 fields (`team` 1=CT/2=T, `observerFlag`, `readyGame`, `inGameServer`)."""
+    cid = int(row.get("characterId") or row.get("globalCharId") or 0)
+    raw_team = row.get("team")
+    if raw_team is None:
+        raw_team = row.get("_team")
+    team = int(raw_team) if isinstance(raw_team, (int, float)) and int(raw_team) in (1, 2) else 1
+    obs = bool(row.get("observerFlag"))
+    ready = int(row.get("readyGame") or 0) == 1
+    in_game = bool(row.get("inGameServer"))
+    return {
+        "characterId": cid,
+        "playerName": str(row.get("playerName") or row.get("name") or "玩家"),
+        "lv": int(row.get("lv") or 1),
+        "vipLv": int(row.get("vipLv") or 0),
+        "team": team,                  # 1 = 雷霆战警 (CT), 2 = 风暴联盟 (T)
+        "observerFlag": obs,           # True = 观战位
+        "ready": ready,
+        "inGame": in_game,
+        "isOwner": (cid == owner_id and owner_id > 0),
+        "isSelf": cid in my_ids,
+        "clanName": str(row.get("teamName") or ""),
+    }
+
+
+def _normalize_room_users(raw: Any, owner_id: int, my_ids: set[int]) -> list[dict[str, Any]]:
+    return [_normalize_room_user(r, owner_id, my_ids) for r in _extract_dict_list(raw)]

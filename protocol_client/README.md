@@ -1,6 +1,12 @@
 # 独立大厅客户端（协议实验）
 
-这个目录用于记录官服登录、大厅和房间协议。当前命令行客户端只做账号登录、区服配置、真实房间搜索、加入房间；不展示仓库、装备、活动，也不修改这些数据。它尚不提供 3D 战斗画面或替代 Unity 战斗端。
+这个目录包含官服登录、仓库、频道、房间和战斗票据的协议实现，以及本地网页大厅。工具箱的「本地客户端」入口启动 `ui_server`；页面上的账号、背包、角色、频道和房间来自当次官服回包。进入对局时仍拉起本机 Unity 战斗端，不自行渲染 3D 画面。角色页可切换官服角色背包，并通过 `equipRootAvatar` 装备已拥有角色。
+
+工具箱源码运行可使用 `python -m protocol_client.ui_server --auto-login-profile --sid 5`。仅查看本机抓包快照时可用 `python -m protocol_client.ui_server --replay-capture`，此模式不会连接官服或修改装备。工具箱打包版通过 `--local-client-ui` 子进程入口运行；工具箱中的账号、密码、区服经子进程标准输入传入，登录成功后才打开大厅。凭据不写入命令行；登录失败会直接在工具箱显示原因。
+
+武器槽位来自随包的 `weapon_slots.json`，它由 `_work/all_weapons.json` 的物品 ID/代码名与 `SSJJ-Server/Data/Tables/Weapon.json` 的 `Weapon.Name/WeaponType` 对齐生成；重建命令是 `python -m protocol_client.generate_weapon_slots D:/code/sjsf`。旧大厅导出的 `categoryName` 是商店分组，不能用来判断背包槽位。
+
+仓库品质来自随包的 `weapon_speciality.json`，从官服大厅 `GameData` 导出的 `_work/all_weapons.json` 的 `weaponType` 生成，重建命令是 `python -m protocol_client.generate_weapon_speciality D:/code/sjsf`。筛选顺序和数值按官服 `WeaponStorageListMediator.as`：传说品质(8)、黄金（NEW）(6)、黄金品质(2)、英雄品质(1)、卓越品质(3)、其它品质(0/4/5/7/9)。
 
 ## 已在联通二区验证
 
@@ -10,7 +16,7 @@
 2. 入口设置的 Cookie 可访问 `/s5/lobby_truly.php`，从中取得 `username`、`timestamp`、`sign`、`extParams`、`resurl` 等启动字段。
 3. `resurl/config/hall_config.xml` 下发大厅登录服列表；首选端点当时为 `tc-gz-076.4399ssjj3.com:2000`。
 4. 大厅帧为 4 字节大端长度 + 1 字节压缩标志 + AMF3 `common.net.APC`。`getUserCharacterState` 返回 `True`，`loginV3` 返回状态 `1`。
-5. `getUserDataByLogin` 回包含频道令牌；客户端只取必要令牌和角色 ID，不保存仓库内容。
+5. `getUserDataByLogin` 回包含频道令牌和仓库数据；本地大厅用回包构建背包与角色视图，原始抓包只保存在被 Git 忽略的本机 `captures/`。
 6. `getRoomChannel` 返回 25 个频道，`searchRoomListAllChannel(2,0,0)` 返回 20 个真实房间。
 7. 房间 ID 的频道号为 `int(roomId / 2^38)`。连接该频道下发的 `serverDomain:port`，执行 `enterChannel(token,channelId)` 和 `joinRoom(roomId,"")`，收到 `callBackJoinRoom` 状态 `1`。测试后发送 `leaveRoom`。
 
@@ -45,4 +51,4 @@ python -m protocol_client --sid 5 --race-type 2 --join-first-open
 
 用户提供的 `ssjj-client-shell` 是界面参考。它的频道和房间动作仍沿用 `MockOfficialAdapter`，而其静态“联通二区”区服 ID 写为 `9`；本次官服选区实际使用 `5`。它的战斗桥接使用推测的 UDP 端口，因此不能拿它生成的启动参数当作已验证的官服战斗票据。
 
-后续工具箱可以把本目录作为“本地客户端”入口，与官方启动器并列。实际战斗连接仍需从对局开始回包取得当次 `BootConfigData`，并实现战斗端的 TCP/UDP 状态同步与画面渲染；当前仅验证到加入房间。
+打包脚本会在 `D:/code/sjsf` 存在时，将该目录里的大厅图片和目录数据收进 EXE。可用 `SSJJ_LOBBY_SOURCE` 环境变量改成其他私服源码目录；若资源缺失，客户端仍能显示官服数据，但部分图片为空。战斗启动路径由 `battle_bridge.py` 处理，需按实际游戏版本和回包复测。

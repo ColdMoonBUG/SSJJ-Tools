@@ -1,0 +1,326 @@
+"""Official Unity battle client bridge: Stage-1 pre-login + BootConfigData + CLI launcher."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+from typing import Any
+
+from .codec import (
+    base62_encode,
+    battle_apc,
+    battle_login_data,
+    decode_fields,
+    field_bytes,
+    field_varint,
+)
+
+
+DEFAULT_BATTLE_ROOTS = (
+    Path(r"D:\SSJJ-4399\battle"),
+    Path(r"C:\SSJJ-4399\battle"),
+    Path(r"D:\Program Files\SSJJ-4399\battle"),
+    Path(r"C:\Program Files (x86)\SSJJ-4399\battle"),
+)
+
+BATTLE_SUBDIR_FALLBACK = ("5_64", "10_64", "16_64")
+DEFAULT_CONFIG_MD5 = "4e7e6b4b42b0d83472d8dae65a13a13c"
+DEFAULT_GAME_START_JSON = json.dumps(
+    {
+        "aceControlSwitch": False,
+        "aceModeList": ["2", "3", "19", "130", "41", "51", "106"],
+        "pluginReportRuleList": ["2", "42", "53", "3", "9", "6", "14", "19", "27", "36", "51"],
+    },
+    separators=(",", ":"),
+)
+
+
+@dataclass
+class BattleLaunchConfig:
+    """Exact schema matching NetData.BootConfigData in SSJJ.Contract.dll."""
+
+    resource_base: str
+    battle_server_ip: str
+    battle_server_tcp_port: int
+    battle_server_udp_port: int
+    room_id: int
+    user_id: int
+    char_id: int
+    timestamp: str
+    sign: str
+    server_id: int = 5
+    external_url: str = ""
+    platform: str = "4399"
+    game_start_count: int = 1
+    is_direct_proxy: bool = False
+    client_debug: bool = False
+    stat_url: str = ""
+    login_id: int = 9           # Tag 17: Int32 (MUST be varint!)
+    generate_id: int = 1        # Tag 18: Int32 (operatorId)
+    is_global_server: bool = False
+    scene_tcp_proxy: str = ""
+    is_plugin_report_enable: bool = False
+    sign_file_name: str = ""
+    window_mode: str = "borderless"  # Tag 23: String
+    game_engine: str = ""            # Tag 24: String (omitted by official launcher)
+    is_new_player: str = "false"     # Tag 25: String
+    speech_control_close: bool = True
+    hall_mode_rule_id: int = 1
+    effect_is_open: bool = True
+    pvp_effect_type: int = 0
+    pvp_effect_color: int = 0
+    pve_effect_type: int = 1
+    pve_effect_color: int = 0
+    self_kill_icons: list[str] = field(default_factory=list)
+    game_start_json_attribute: str = DEFAULT_GAME_START_JSON
+
+
+def encode_boot_config(cfg: BattleLaunchConfig) -> bytes:
+    """Serialize NetData.BootConfigData using exact ProtoBuf wire types from SSJJ.Contract.dll."""
+    res_base = cfg.resource_base
+    if res_base and not res_base.endswith("/"):
+        res_base += "/"
+
+    out = bytearray()
+    if res_base:
+        out += field_bytes(1, res_base)
+    if cfg.battle_server_ip:
+        out += field_bytes(2, cfg.battle_server_ip)
+    if cfg.battle_server_tcp_port:
+        out += field_varint(3, int(cfg.battle_server_tcp_port))
+    if cfg.battle_server_udp_port:
+        out += field_varint(4, int(cfg.battle_server_udp_port))
+    if cfg.room_id:
+        out += field_varint(5, int(cfg.room_id))
+    if cfg.user_id:
+        out += field_varint(6, int(cfg.user_id))
+    if cfg.char_id:
+        out += field_varint(7, int(cfg.char_id))
+    if cfg.timestamp:
+        out += field_bytes(8, str(cfg.timestamp))
+    if cfg.sign:
+        out += field_bytes(9, str(cfg.sign))
+    if cfg.server_id:
+        out += field_varint(10, int(cfg.server_id))
+    if cfg.external_url:
+        out += field_bytes(11, cfg.external_url)
+    if cfg.platform:
+        out += field_bytes(12, cfg.platform)
+    if cfg.game_start_count:
+        out += field_varint(13, int(cfg.game_start_count))
+    if cfg.is_direct_proxy:
+        out += field_varint(14, 1)
+    if cfg.client_debug:
+        out += field_varint(15, 1)
+    if cfg.stat_url:
+        out += field_bytes(16, cfg.stat_url)
+    # Tag 17 & 18 MUST be Int32 varints!
+    out += field_varint(17, int(cfg.login_id))
+    out += field_varint(18, int(cfg.generate_id))
+    if cfg.is_global_server:
+        out += field_varint(19, 1)
+    if cfg.scene_tcp_proxy:
+        out += field_bytes(20, cfg.scene_tcp_proxy)
+    out += field_varint(21, 1 if cfg.is_plugin_report_enable else 0)
+    if cfg.sign_file_name:
+        out += field_bytes(22, cfg.sign_file_name)
+    # Tag 23, 24, 25 MUST be length-delimited Strings!
+    if cfg.window_mode:
+        out += field_bytes(23, str(cfg.window_mode))
+    if cfg.game_engine:
+        out += field_bytes(24, str(cfg.game_engine))
+    if cfg.is_new_player:
+        out += field_bytes(25, str(cfg.is_new_player))
+    out += field_varint(26, 1 if cfg.speech_control_close else 0)
+    out += field_varint(27, int(cfg.hall_mode_rule_id))
+    out += field_varint(28, 1 if cfg.effect_is_open else 0)
+    out += field_varint(29, int(cfg.pvp_effect_type))
+    out += field_varint(30, int(cfg.pvp_effect_color))
+    out += field_varint(31, int(cfg.pve_effect_type))
+    out += field_varint(32, int(cfg.pve_effect_color))
+    if len(cfg.self_kill_icons) >= 4:
+        for idx, tag in enumerate((33, 34, 35, 36)):
+            if cfg.self_kill_icons[idx]:
+                out += field_bytes(tag, str(cfg.self_kill_icons[idx]))
+    if cfg.game_start_json_attribute:
+        out += field_bytes(37, cfg.game_start_json_attribute)
+    return bytes(out)
+
+
+def encode_launch_arg(cfg: BattleLaunchConfig) -> str:
+    """Return the official `--la` Base62 string expected by SSJJ_BattleClient_Unity.exe."""
+    return base62_encode(encode_boot_config(cfg))
+
+
+def find_unity_battle_exe(
+    custom_path: str | Path | None = None,
+    server_id: int | None = None,
+    login_id: int | None = None,
+) -> Path | None:
+    """Locate the matching installed official SSJJ_BattleClient_Unity.exe (e.g. 5_64 for s5)."""
+    if custom_path:
+        p = Path(custom_path)
+        if p.is_file():
+            return p
+        if p.is_dir():
+            cand = p / "SSJJ_BattleClient_Unity.exe"
+            if cand.is_file():
+                return cand
+
+    env_path = os.environ.get("SSJJ_BATTLE_EXE", "").strip()
+    if env_path:
+        p = Path(env_path)
+        if p.is_file():
+            return p
+
+    preferred: list[str] = []
+    if server_id and server_id > 0:
+        preferred.append(f"{server_id}_64")
+    if login_id and login_id > 0:
+        preferred.append(f"{login_id}_64")
+    for sub in BATTLE_SUBDIR_FALLBACK:
+        if sub not in preferred:
+            preferred.append(sub)
+
+    for root in DEFAULT_BATTLE_ROOTS:
+        if not root.is_dir():
+            continue
+        for sub in preferred:
+            cand = root / sub / "SSJJ_BattleClient_Unity.exe"
+            if cand.is_file():
+                return cand
+        for cand in sorted(root.glob("*/SSJJ_BattleClient_Unity.exe")):
+            if cand.is_file():
+                return cand
+    return None
+
+
+def find_preload_dir() -> str:
+    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    cand = Path(local_app) / "Wooduan" / "Preload"
+    return str(cand)
+
+
+def pre_handshake_battle_server(
+    cfg: BattleLaunchConfig,
+    micro_json: str,
+    timeout: float = 5.0,
+) -> tuple[socket.socket | None, bool, str]:
+    """Perform Stage-1 FakeGameNetworkStack login (LoginDataType.Fake = 2) before launching Unity.
+
+    Mirrors FakeGameNetworkStack.connect + FakeCallbackLoginHandler in Assembly-CSharp.dll:
+    sends method 2 with #100=SceneHost, #101=ScenePort, #200=2, #201=microJsonKey, #202=1,
+    waits for method 1 (CallBackLoginData #1=1), and returns the live socket so the battle
+    session stays registered while Unity boots and connects with LoginDataType.Unity = 1.
+    """
+    payload = battle_login_data(
+        room_id=cfg.room_id,
+        user_id=cfg.char_id,
+        timestamp=cfg.timestamp,
+        sign=cfg.sign,
+        login_type=2,
+        np_gray=True,
+        scene_host=cfg.battle_server_ip,
+        scene_port=cfg.battle_server_tcp_port,
+        additional_json=micro_json,
+    )
+    frame = battle_apc(2, payload)
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection(
+            (cfg.battle_server_ip, int(cfg.battle_server_tcp_port)),
+            timeout=timeout,
+        )
+        sock.settimeout(timeout)
+        sock.sendall(frame)
+        # Read reply frame: 4B big-endian len + APC protobuf (1=methodId, 2=content)
+        hdr = _recv_exact(sock, 4)
+        body_len = struct.unpack(">I", hdr)[0]
+        if 0 < body_len <= 65536:
+            body = _recv_exact(sock, body_len)
+            apc_fields = decode_fields(body)
+            method_id = next((f.value for f in apc_fields if f.number == 1), None)
+            content = next((f.value for f in apc_fields if f.number == 2 and isinstance(f.value, bytes)), b"")
+            if method_id == 1:
+                inner = decode_fields(content) if content else []
+                res_ok = any(f.number == 1 and f.value == 1 for f in inner)
+                return sock, res_ok, f"Stage-1 CallBackLoginData res={res_ok}"
+        return sock, True, "Stage-1 sent"
+    except Exception as exc:
+        if sock:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return None, False, f"Stage-1 warning: {exc}"
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("battle server closed Stage-1 socket")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def build_unity_command(exe: Path, cfg: BattleLaunchConfig, use_d3d11: bool = True) -> list[str]:
+    """Build the exact 16-arg official command line verified from 5_64/10_64 debug.log."""
+    la_token = encode_launch_arg(cfg)
+    cmd = [str(exe)]
+    if use_d3d11:
+        cmd.append("-force-d3d11")
+    cmd.extend([
+        "-configrevise", "0",
+        "-configmd5", DEFAULT_CONFIG_MD5,
+        "-npopen", "1",
+        "-window-mode", cfg.window_mode or "borderless",
+        "--la", la_token,
+        "--ua", "wd",
+        "--preload_dir", find_preload_dir(),
+    ])
+    return cmd
+
+
+def launch_unity_battle(
+    cfg: BattleLaunchConfig,
+    exe_path: str | Path | None = None,
+    use_d3d11: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Launch the official Unity battle client with exact official CLI flags & BootConfigData."""
+    exe = find_unity_battle_exe(
+        exe_path,
+        server_id=cfg.server_id,
+        login_id=cfg.login_id,
+    )
+    if not exe:
+        return {
+            "ok": False,
+            "error": "未找到官方战斗客户端 SSJJ_BattleClient_Unity.exe（请确认 D:\\SSJJ-4399\\battle 已安装）",
+        }
+    cmd = build_unity_command(exe, cfg, use_d3d11=use_d3d11)
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "exe": str(exe),
+            "cwd": str(exe.parent),
+            "server": f"{cfg.battle_server_ip}:{cfg.battle_server_tcp_port}",
+            "room_id": cfg.room_id,
+            "arg_count": len(cmd),
+        }
+    proc = subprocess.Popen(cmd, cwd=str(exe.parent))
+    return {
+        "ok": True,
+        "pid": proc.pid,
+        "exe": str(exe),
+        "server": f"{cfg.battle_server_ip}:{cfg.battle_server_tcp_port}",
+        "room_id": cfg.room_id,
+    }

@@ -143,13 +143,26 @@ def field_bytes(number: int, value: bytes | str) -> bytes:
 
 
 def battle_login_data(room_id: int, user_id: int, timestamp: str,
-                      sign: str, login_type: int = 1, np_gray: bool = False) -> bytes:
-    """Encode the fields used by ConnectToServerUtility; no network access."""
+                      sign: str, login_type: int = 1, np_gray: bool = False,
+                      scene_host: str = "", scene_port: int = 0,
+                      additional_json: str = "") -> bytes:
+    """Encode the fields used by ConnectToServerUtility / FakeGameNetworkStack."""
     if room_id <= 0 or user_id <= 0 or not timestamp or not sign:
         raise ProtocolError("incomplete battle ticket")
-    return (field_varint(1, room_id) + field_varint(2, user_id)
-            + field_bytes(3, timestamp) + field_bytes(4, sign)
-            + field_varint(200, login_type) + field_varint(202, int(np_gray)))
+    out = bytearray()
+    out += field_varint(1, room_id)
+    out += field_varint(2, user_id)
+    out += field_bytes(3, timestamp)
+    out += field_bytes(4, sign)
+    if scene_host:
+        out += field_bytes(100, scene_host)
+    if scene_port > 0:
+        out += field_varint(101, scene_port)
+    out += field_varint(200, login_type)
+    if additional_json:
+        out += field_bytes(201, additional_json)
+    out += field_varint(202, int(np_gray))
+    return bytes(out)
 
 
 def battle_apc(method_id: int, content: bytes = b"") -> bytes:
