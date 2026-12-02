@@ -9,7 +9,10 @@ import io
 import json
 import os
 import tempfile
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, patch
 
 from protocol_client.amf3 import decode_apc, encode_apc
@@ -25,6 +28,7 @@ from protocol_client.lobby_probe import flashvars_from_page
 from protocol_client.session import LobbySession, _normalize_room_user, parse_hall_config_xml
 from protocol_client.ui_server import (ClientState, _acquire_account_instance,
                                        _release_account_instance, main as ui_main,
+                                       make_handler,
                                        run_ui_server)
 
 
@@ -141,6 +145,62 @@ class ProtocolClientTests(unittest.TestCase):
         self.assertEqual(fallback_cfg.self_kill_icons,
                          ["defaultkill", "headshot", "knifekill", "defaultkill"])
 
+    def test_battle_does_not_launch_without_official_token_or_stage1_login(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.battle_pre_sock = None
+        session._battle_pre_stop = None
+        ticket = {"roomId": 123}
+        with patch.object(session, "build_battle_launch_config", return_value=MagicMock()), patch.object(
+            session, "request_battle_token", return_value=""
+        ), patch("protocol_client.session.pre_handshake_battle_server") as handshake, patch(
+            "protocol_client.session.launch_unity_battle"
+        ) as launch, patch("protocol_client.session.trace_protocol_event"):
+            result = session.launch_battle_from_ticket(ticket)
+            self.assertFalse(result["ok"])
+            handshake.assert_not_called()
+            launch.assert_not_called()
+
+        pre_socket = MagicMock()
+        with patch.object(session, "build_battle_launch_config", return_value=MagicMock()), patch.object(
+            session, "request_battle_token", return_value="issued-token"
+        ), patch("protocol_client.session.pre_handshake_battle_server",
+                 return_value=(pre_socket, False, "login rejected")), patch(
+            "protocol_client.session.launch_unity_battle"
+        ) as launch, patch("protocol_client.session.trace_protocol_event"):
+            result = session.launch_battle_from_ticket(ticket)
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["pre_handshake_ok"])
+            pre_socket.close.assert_called_once()
+            launch.assert_not_called()
+
+    def test_room_start_reports_battle_preflight_failure_to_ui(self) -> None:
+        session = MagicMock()
+        session.main = object()
+        session.lock = threading.RLock()
+        session.pending_battle_ticket = None
+        session.start_game.return_value = {"ok": True, "ticket": {"roomId": 123}}
+        state = MagicMock()
+        state.session = session
+        state._trigger_battle_launch.return_value = {"ok": False, "error": "战斗服预登录失败"}
+        state._room_state_dict.return_value = {"inRoom": True}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        try:
+            worker.start()
+            req = Request(f"http://127.0.0.1:{server.server_port}/api/room/start",
+                          data=b"{}", headers={"Content-Type": "application/json"},
+                          method="POST")
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(req, timeout=3)
+            self.assertEqual(caught.exception.code, 502)
+            body = json.loads(caught.exception.read())
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["error"], "战斗服预登录失败")
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)
+
     def test_closed_channel_is_forgotten_before_next_room_request(self) -> None:
         session = LobbySession.__new__(LobbySession)
         session.lock = threading.RLock()
@@ -204,6 +264,40 @@ class ProtocolClientTests(unittest.TestCase):
             _release_account_instance(first)
         second = _acquire_account_instance("test-only-instance-lock")
         _release_account_instance(second)
+
+    def test_account_switch_releases_old_instance_lock(self) -> None:
+        state = ClientState(replay_capture=False)
+        first = MagicMock(main=None)
+        second = MagicMock(main=None)
+        try:
+            with patch("protocol_client.ui_server._acquire_account_instance",
+                       side_effect=[101, 202]) as acquire, patch(
+                "protocol_client.ui_server._release_account_instance"
+            ) as release, patch("protocol_client.ui_server.fetch_lobby_page",
+                                return_value=b"lobby"), patch(
+                "protocol_client.ui_server.LobbySession", side_effect=[first, second]
+            ), patch.object(state, "get_bootstrap_payload", return_value={"connected": True}):
+                state.login("first-account", "test-password", 5)
+                state.login("second-account", "test-password", 5)
+                first.close.assert_called_once()
+                state.logout()
+                self.assertEqual(acquire.call_count, 2)
+                self.assertIn(101, [call.args[0] for call in release.call_args_list])
+                self.assertIn(202, [call.args[0] for call in release.call_args_list])
+        finally:
+            state.close()
+
+    def test_old_session_ticket_cannot_launch_after_account_switch(self) -> None:
+        state = ClientState(replay_capture=False)
+        active = MagicMock(main=None)
+        old = MagicMock(main=None)
+        try:
+            state.session = active
+            result = state._trigger_battle_launch(old, {"roomId": 123})
+            self.assertFalse(result["ok"])
+            old.launch_battle_from_ticket.assert_not_called()
+        finally:
+            state.close()
 
     def test_lobby_apc_and_duplicate_flashvars(self) -> None:
         payload = encode_apc("loginV3", ["hero", 1, "123", "sign", 1,

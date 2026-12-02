@@ -870,14 +870,17 @@ class LobbySession:
     def launch_battle_from_ticket(self, ticket: dict[str, Any],
                                   dry_run: bool = False) -> dict[str, Any]:
         cfg = self.build_battle_launch_config(ticket)
-        micro_json = ""
         if not dry_run:
             try:
                 micro_json = self.request_battle_token(battle_flag=1)
                 trace_protocol_event(f"lobby battle_token_present={bool(micro_json)}")
             except Exception as exc:
                 trace_protocol_event(f"lobby battle_token_error={type(exc).__name__}")
-                micro_json = ""
+                return {"ok": False, "error": "官服战斗令牌获取失败，已取消启动",
+                        "pre_handshake_ok": False}
+            if not micro_json:
+                return {"ok": False, "error": "官服未下发战斗令牌，已取消启动",
+                        "pre_handshake_ok": False}
             if self.battle_pre_sock:
                 if self._battle_pre_stop:
                     self._battle_pre_stop.set()
@@ -887,6 +890,14 @@ class LobbySession:
                     pass
                 self.battle_pre_sock = None
             sock, pre_ok, pre_msg = pre_handshake_battle_server(cfg, micro_json)
+            if not pre_ok:
+                if sock:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                return {"ok": False, "error": "战斗服预登录失败，已取消启动",
+                        "pre_handshake_ok": False, "pre_handshake_msg": pre_msg}
             self.battle_pre_sock = sock
             if sock and pre_ok:
                 cached_room = self.channel_rooms.get(cfg.room_id) or {}
@@ -915,6 +926,15 @@ class LobbySession:
             pre_ok, pre_msg = True, "dry_run"
 
         res = launch_unity_battle(cfg, dry_run=dry_run)
+        if not res.get("ok") and not dry_run:
+            if self._battle_pre_stop:
+                self._battle_pre_stop.set()
+            if self.battle_pre_sock:
+                try:
+                    self.battle_pre_sock.close()
+                except OSError:
+                    pass
+                self.battle_pre_sock = None
         res["pre_handshake_ok"] = pre_ok
         res["pre_handshake_msg"] = pre_msg
         return res

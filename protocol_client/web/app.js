@@ -1303,6 +1303,10 @@ function startRoomPolling() {
       if (rs.lastBattleLaunch?.ok && rs.lastBattleLaunch.time !== ui._lastNotifiedBattleTime) {
         ui._lastNotifiedBattleTime = rs.lastBattleLaunch.time;
         toast(`房主已开局，已自动启动官方战斗端 (PID=${rs.lastBattleLaunch.pid})`);
+      } else if (rs.lastBattleLaunch && !rs.lastBattleLaunch.ok &&
+                 rs.lastBattleLaunch.time !== ui._lastNotifiedBattleTime) {
+        ui._lastNotifiedBattleTime = rs.lastBattleLaunch.time;
+        toast(rs.lastBattleLaunch.error || "启动战斗端失败", true);
       }
     } catch (_) {}
   }, 1100);

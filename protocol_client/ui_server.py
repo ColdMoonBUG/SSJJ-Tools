@@ -59,6 +59,9 @@ class ClientState:
 
     def __init__(self, replay_capture: bool = False) -> None:
         self.lock = threading.RLock()
+        self._login_lock = threading.RLock()
+        self._account_handle: int | None = None
+        self._account_username = ""
         self.catalog = OfficialCatalog()
         self.session: LobbySession | None = None
         self.replay_mode = replay_capture
@@ -109,47 +112,83 @@ class ClientState:
 
     def _trigger_battle_launch(self, sess: LobbySession, ticket: dict[str, Any]) -> dict[str, Any]:
         tkey = f"{ticket.get('roomId')}:{ticket.get('timestamp')}:{ticket.get('serverPort')}"
-        with self.lock:
-            if tkey in self._launched_ticket_keys:
-                return self.last_battle_launch or {"ok": True, "dedup": True}
-            self._launched_ticket_keys.add(tkey)
-        res = sess.launch_battle_from_ticket(ticket, dry_run=False)
-        with self.lock:
-            self.last_battle_launch = {**res, "time": time.time()}
-            if res.get("ok"):
-                self.status_message = f"已拉起官方战斗端 ({res.get('server')})，PID={res.get('pid')}"
-            else:
-                self.last_error = str(res.get("error") or "拉起战斗端失败")
-        return res
+        with self._login_lock:
+            with self.lock:
+                if self.session is not sess:
+                    return {"ok": False, "error": "大厅会话已切换，已取消旧战斗票据"}
+                if tkey in self._launched_ticket_keys:
+                    return self.last_battle_launch or {"ok": True, "dedup": True}
+                self._launched_ticket_keys.add(tkey)
+            res = sess.launch_battle_from_ticket(ticket, dry_run=False)
+            with self.lock:
+                self.last_battle_launch = {**res, "time": time.time()}
+                if res.get("ok"):
+                    self.status_message = f"已拉起官方战斗端 ({res.get('server')})，PID={res.get('pid')}"
+                else:
+                    self.last_error = str(res.get("error") or "拉起战斗端失败")
+            return res
 
     def close(self) -> None:
         self._stop_event.set()
-        with self.lock:
-            if self.session:
-                self.session.close()
-                self.session = None
+        self.logout()
+
+    def logout(self) -> None:
+        """Release both the official session and its per-account instance lock."""
+        with self._login_lock:
+            with self.lock:
+                if self.session:
+                    self.session.close()
+                    self.session = None
+                _release_account_instance(self._account_handle)
+                self._account_handle = None
+                self._account_username = ""
+                self._launched_ticket_keys.clear()
+                self.last_battle_launch = None
+                self.replay_mode = False
+                self.status_message = "已退出登录"
 
     def login(self, username: str, password: str, sid: int, server_name: str = "") -> dict[str, Any]:
+        with self._login_lock:
+            return self._login_serialized(username, password, sid, server_name)
+
+    def _login_serialized(self, username: str, password: str, sid: int,
+                          server_name: str) -> dict[str, Any]:
         username = username.strip()
         if not username or not password:
             raise LobbyError("请输入 4399 账号和密码")
         if not server_name:
             server_name = next((n for n, s in quick_login.SERVERS if s == sid), f"区服 {sid}")
-
+        account_key = username.casefold()
+        handle = (self._account_handle if account_key == self._account_username
+                  else _acquire_account_instance(username))
         with self.lock:
             if self.session:
                 self.session.close()
                 self.session = None
+            if handle is not self._account_handle:
+                _release_account_instance(self._account_handle)
+            self._account_handle = handle
+            self._account_username = account_key
+            self._launched_ticket_keys.clear()
+            self.last_battle_launch = None
             self.last_error = ""
             self.status_message = f"正在登录 4399 ({server_name})…"
 
-        page = fetch_lobby_page(username, password, sid)
-        sess = LobbySession(page, server_name=server_name)
-        sess.connect()
         try:
-            sess.get_channels()
+            page = fetch_lobby_page(username, password, sid)
+            sess = LobbySession(page, server_name=server_name)
+            sess.connect()
+            try:
+                sess.get_channels()
+            except Exception:
+                pass
         except Exception:
-            pass
+            with self.lock:
+                _release_account_instance(self._account_handle)
+                self._account_handle = None
+                self._account_username = ""
+                self.status_message = "官服登录失败"
+            raise
 
         with self.lock:
             self.session = sess
@@ -362,11 +401,11 @@ def make_handler(state: ClientState):
                     return self._send_json({"inRoom": False, "room": None, "users": []})
                 if sess.channel:
                     sess.poll_channel_events(timeout=0.05)
-                    with sess.lock:
-                        ticket = sess.pending_battle_ticket
-                        sess.pending_battle_ticket = None
-                    if ticket:
-                        state._trigger_battle_launch(sess, ticket)
+                with sess.lock:
+                    ticket = sess.pending_battle_ticket
+                    sess.pending_battle_ticket = None
+                if ticket:
+                    state._trigger_battle_launch(sess, ticket)
                 return self._send_json(state._room_state_dict(sess))
 
             if path.startswith("/assets/official/"):
@@ -418,11 +457,7 @@ def make_handler(state: ClientState):
                     return self._send_json({"ok": True, "state": payload})
 
                 if path == "/api/logout":
-                    with state.lock:
-                        if state.session:
-                            state.session.close()
-                            state.session = None
-                        state.status_message = "已退出登录"
+                    state.logout()
                     return self._send_json({"ok": True, "state": state.get_bootstrap_payload()})
 
                 sess = state.session
@@ -514,6 +549,13 @@ def make_handler(state: ClientState):
                         sess.pending_battle_ticket = None
                     if ticket:
                         battle_res = state._trigger_battle_launch(sess, ticket)
+                    if battle_res is not None and not battle_res.get("ok"):
+                        return self._send_json({
+                            "ok": False,
+                            "error": str(battle_res.get("error") or "启动战斗端失败"),
+                            "battle": battle_res,
+                            "roomState": state._room_state_dict(sess),
+                        }, status=502)
                     return self._send_json({
                         "ok": bool(res.get("ok")),
                         "result": res,
@@ -557,14 +599,6 @@ def run_ui_server(
     initial_login: dict[str, Any] | None = None,
     status_file: str = "",
 ) -> int:
-    account_handle: int | None = None
-    if initial_login or auto_login_profile:
-        username = (initial_login or quick_login.load_profile() or {}).get("username")
-        try:
-            account_handle = _acquire_account_instance(str(username or ""))
-        except (OSError, LobbyError) as exc:
-            _write_startup_status(status_file, {"ok": False, "error": str(exc)})
-            return 1
     state = ClientState(replay_capture=replay_capture)
     try:
         if initial_login:
@@ -581,7 +615,6 @@ def run_ui_server(
         server = ThreadingHTTPServer((host, port), make_handler(state))
     except Exception as exc:
         state.close()
-        _release_account_instance(account_handle)
         _write_startup_status(status_file, {"ok": False, "error": str(exc)})
         return 1
     actual_port = server.server_address[1]
@@ -604,7 +637,6 @@ def run_ui_server(
     finally:
         server.server_close()
         state.close()
-        _release_account_instance(account_handle)
     return 0
 
 
