@@ -351,6 +351,7 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
                            key: str, stop: threading.Event) -> None:
     """Keep the Fake lobby socket responsive while the official battle exe runs."""
     started = datetime.now()
+    end_reason = "stop_requested"
     trace_protocol_event("stage1 relay_start")
     try:
         sock.settimeout(15.0)
@@ -361,6 +362,7 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
             hdr = _recv_exact(sock, 4)
             length = struct.unpack(">I", hdr)[0]
             if not 0 < length <= 4 * 1024 * 1024:
+                end_reason = "invalid_frame_length"
                 break
             frame = hdr + _recv_exact(sock, length)
             method, content = parse_battle_frame(frame)
@@ -374,9 +376,10 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
             else:
                 trace_protocol_event(f"stage1 recv method={method}")
     except (OSError, ConnectionError, ValueError) as exc:
+        end_reason = "peer_closed" if isinstance(exc, ConnectionError) else type(exc).__name__
         trace_protocol_event(f"stage1 relay_error={type(exc).__name__}")
     finally:
-        trace_protocol_event(f"stage1 relay_end elapsed_s={int((datetime.now() - started).total_seconds())} stop_requested={stop.is_set()}")
+        trace_protocol_event(f"stage1 relay_end elapsed_s={int((datetime.now() - started).total_seconds())} reason={end_reason} stop_requested={stop.is_set()}")
 
 
 def build_unity_command(exe: Path, cfg: BattleLaunchConfig,
@@ -427,6 +430,8 @@ def launch_unity_battle(
             "arg_count": len(cmd),
         }
     proc = subprocess.Popen(cmd, cwd=str(exe.parent))
+    threading.Thread(target=_watch_battle_process, args=(proc,), daemon=True,
+                     name="ssjj-battle-exit-watch").start()
     return {
         "ok": True,
         "pid": proc.pid,
@@ -434,3 +439,14 @@ def launch_unity_battle(
         "server": f"{cfg.battle_server_ip}:{cfg.battle_server_tcp_port}",
         "room_id": cfg.room_id,
     }
+
+
+def _watch_battle_process(proc: subprocess.Popen[Any]) -> None:
+    """Log only process lifetime and exit code for disconnect correlation."""
+    started = datetime.now()
+    try:
+        exit_code = proc.wait()
+        elapsed = int((datetime.now() - started).total_seconds())
+        trace_protocol_event(f"unity process_exit elapsed_s={elapsed} code={exit_code}")
+    except OSError as exc:
+        trace_protocol_event(f"unity process_watch_error={type(exc).__name__}")

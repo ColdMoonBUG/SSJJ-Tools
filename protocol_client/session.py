@@ -528,7 +528,6 @@ class LobbySession:
             cid = int(channel_id) if channel_id else (self.current_channel_id or self.pick_default_channel_id())
             self.ensure_channel(cid)
             assert self.channel is not None
-            total_limit = int(game_limit) + (2 if observer_flag else 0)
             room_obj = {
                 "$class": "bean.RoomInfo",
                 "roomId": 0,
@@ -539,8 +538,10 @@ class LobbySession:
                 "subRaceType": int(sub_race_type),
                 "ruleType": int(rule_type),
                 "ruleValue": int(rule_value),
-                "limitNumber": total_limit,
-                "gameLimitNumber": int(game_limit),
+                # Official CreateRoomMediator copies the selected player count
+                # directly into limitNumber. The server fills gameLimitNumber.
+                "limitNumber": int(game_limit),
+                "gameLimitNumber": 0,
                 "sceneId": int(scene_id),
                 "reLiveTime": 0,
                 "isJoin": True,

@@ -8,9 +8,9 @@
 | 仓库与五背包 | `getUserDataByLogin`、`selectBag`、`equip`、`unequip` | 回包解析和组件测试；装备操作待实测 | 对照官服拒绝码、返回大厅后刷新 |
 | 角色背包 | `selectAvatarBag`、`equipRootAvatar`、`avatarChanged` | 组件测试；官服角色切换待实测 | 阵营与当前角色状态同步 |
 | 频道与搜房 | `getRoomChannel`、`enterChannel`、`roomList`、跨频道搜索 | 历史搜房与进房实测；断线重连组件测试 | 频道关闭后恢复、不同模式过滤 |
-| 房间 | 创建、加入、离开、换边、观战、准备及开局推送 | 加入房间历史实测；其余待逐项实测 | 房主与非房主开局、观战席和异常码 |
+| 房间 | 创建、加入、离开、换边、观战、准备及开局推送；创建人数按官服 `limitNumber` 字段发送 | 加入房间历史实测；创建参数对照官服源码，创建结果待实测 | 房主与非房主开局、观战席和异常码 |
 | 战斗票据 | `loginBattle` 回调后 Stage-1 `LoginDataType.Fake` | 帧结构测试；实战断线待确认 | 令牌有效期和战斗服拒绝原因 |
-| 战斗代理 | `getRoomInfo`、`getFriendlyFlag` 回应；其他方法记录类型 | 房间号与回包组件测试；好友状态为默认 `false` | 按官服社交关系回包；核对 `getConfig` 请求 |
-| Unity 战斗端 | 使用官服票据、本机官方 EXE、当次大厅配置和账号图形设置启动 | 能进图；短时间断线仍待新版实战复测 | 对齐 Stage-1、Unity TCP 结束时间及战斗日志 |
+| 战斗代理 | `getRoomInfo`、`getFriendlyFlag` 回应；其他方法记录类型及连接结束原因 | 房间号与回包组件测试；好友状态为默认 `false` | 按官服社交关系回包；有实际 `getConfig` 请求时核对 `ConfigManager` 属性及回包 |
+| Unity 战斗端 | 使用官服票据、本机官方 EXE、当次大厅配置和账号图形设置启动；记录进程退出时间和代码 | 能进图；短时间断线仍待新版实战复测 | 对齐 Stage-1、Unity TCP 结束时间及战斗日志 |
 
 诊断日志：`%LOCALAPPDATA%/ssjj-toolbox/local_client_protocol.log` 只记录方法类型和连接状态，不保存原始回包、账号、签名或玩家昵称。每次改动先做组件测试，再打独立版本；进局稳定性必须由实际对局验证。

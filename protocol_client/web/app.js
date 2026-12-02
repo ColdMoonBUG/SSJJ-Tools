@@ -1074,8 +1074,8 @@ function openCreateRoomModal() {
     <div class="form-row">
       <span>观战席位</span>
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-        <input type="checkbox" id="cr-obs" checked />
-        <span>开启 2 个观战位（总席位 16+2）</span>
+        <input type="checkbox" id="cr-obs" />
+        <span>允许观战（由官服分配席位）</span>
       </label>
     </div>
     <div class="form-row">

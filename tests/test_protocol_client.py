@@ -93,6 +93,7 @@ class ProtocolClientTests(unittest.TestCase):
         self.assertEqual(json.loads(fields[4]),
                          {"Friendly": False, "Cid": 1234, "PlayerName": "test"})
 
+
         fake, server = socket.socketpair()
         stop = threading.Event()
         def run_relay_without_disk_log():
@@ -234,6 +235,23 @@ class ProtocolClientTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join(timeout=2)
+
+    def test_create_room_uses_official_player_limit_even_with_observers(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.current_channel_id = 82
+        session.channel = MagicMock()
+        with patch.object(session, "ensure_channel"), patch.object(
+            session, "_apply_join_reply"
+        ), patch("protocol_client.session._send") as send, patch(
+            "protocol_client.session._await", return_value={"functionName": "callBackJoinRoom"}
+        ):
+            session.create_room(game_limit=16, observer_flag=True)
+        room = send.call_args.args[2][0]
+        self.assertEqual(send.call_args.args[1], "createRoom")
+        self.assertEqual(room["limitNumber"], 16)
+        self.assertEqual(room["gameLimitNumber"], 0)
+        self.assertTrue(room["observerFlag"])
 
     def test_closed_channel_is_forgotten_before_next_room_request(self) -> None:
         session = LobbySession.__new__(LobbySession)
