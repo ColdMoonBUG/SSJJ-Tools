@@ -78,6 +78,8 @@ def parse_hall_config_xml(content: bytes) -> dict[str, Any]:
         "statURL": root.findtext("statURL") or "",
         "sceneTcpProxy": root.findtext("sceneTcpProxy") or "",
         "signConfigFileName": root.findtext("signConfigFileName") or "",
+        "directProxyIsp": [v.strip() for v in (root.findtext("direct_proxy_isp") or "").replace(",", "|").split("|") if v.strip()],
+        "speechControlClose": (root.findtext("SpeechControlClose") or "false").strip().lower() == "true",
         "platform": root.findtext("platform") or "4399",
     }
 
@@ -757,6 +759,8 @@ class LobbySession:
             cid = int(params[0])
             new_team = int(params[1])
             obs = bool(params[2]) if len(params) > 2 else False
+            if cid in my_ids and new_team in (1, 2):
+                self.user_info["clientTeam"] = new_team
             for u in self.room_users:
                 if u["characterId"] == cid:
                     if new_team in (1, 2):
@@ -809,7 +813,9 @@ class LobbySession:
         setting = self.user_info.get("settingBean")
         if not isinstance(setting, dict):
             setting = {}
-        win_mode = str(setting.get("unityWindowModelValue") or "borderless").strip() or "borderless"
+        # UserSettingBean.unityWindowModelValue is a computed Flash getter; the
+        # official AMF object only contains the raw "0"/"1" field.
+        win_mode = "exclusive" if str(setting.get("unityWindowModel") or "0") == "1" else "borderless"
         other_setting: dict[str, Any] = {}
         try:
             parsed_other = json.loads(setting.get("otherSettingString") or "{}")
@@ -850,13 +856,19 @@ class LobbySession:
             timestamp=str(ticket["timestamp"]),
             sign=str(ticket["passwordStr"]),
             server_id=server_id,
+            external_url=str(self.hall_config.get("externalURL") or ""),
             platform=str(self.hall_config.get("platform") or "4399"),
             game_start_count=self.game_start_count,
+            is_direct_proxy=str(self.user_info.get("isp") or "") in self.hall_config.get("directProxyIsp", []),
+            client_debug=bool(self.user_info.get("isDebugAccount")),
+            stat_url=str(self.hall_config.get("statURL") or ""),
             login_id=login_id,
             generate_id=generate_id,
+            scene_tcp_proxy=str(self.hall_config.get("sceneTcpProxy") or ""),
+            sign_file_name=str(self.hall_config.get("signConfigFileName") or ""),
             window_mode=win_mode,
             is_new_player="false",
-            speech_control_close=True,
+            speech_control_close=bool(self.hall_config.get("speechControlClose", False)),
             hall_mode_rule_id=1,
             effect_is_open=True,
             pvp_effect_type=pvp_effect_type,
@@ -865,6 +877,7 @@ class LobbySession:
             pve_effect_color=pve_effect_color,
             self_kill_icons=kill_icons,
             game_start_json_attribute=DEFAULT_GAME_START_JSON,
+            use_d3d11=bool(other_setting.get("useD3d11", False)),
         )
 
     def launch_battle_from_ticket(self, ticket: dict[str, Any],

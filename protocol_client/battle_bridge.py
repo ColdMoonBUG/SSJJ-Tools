@@ -97,6 +97,7 @@ class BattleLaunchConfig:
     pve_effect_color: int = 0
     self_kill_icons: list[str] = field(default_factory=list)
     game_start_json_attribute: str = DEFAULT_GAME_START_JSON
+    use_d3d11: bool = True  # Local launch flag; not a BootConfigData field.
 
 
 def encode_boot_config(cfg: BattleLaunchConfig) -> bytes:
@@ -378,11 +379,12 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
         trace_protocol_event(f"stage1 relay_end elapsed_s={int((datetime.now() - started).total_seconds())} stop_requested={stop.is_set()}")
 
 
-def build_unity_command(exe: Path, cfg: BattleLaunchConfig, use_d3d11: bool = True) -> list[str]:
+def build_unity_command(exe: Path, cfg: BattleLaunchConfig,
+                        use_d3d11: bool | None = None) -> list[str]:
     """Build the exact 16-arg official command line verified from 5_64/10_64 debug.log."""
     la_token = encode_launch_arg(cfg)
     cmd = [str(exe)]
-    if use_d3d11:
+    if (cfg.use_d3d11 if use_d3d11 is None else use_d3d11):
         cmd.append("-force-d3d11")
     cmd.extend([
         "-configrevise", "0",
@@ -399,7 +401,7 @@ def build_unity_command(exe: Path, cfg: BattleLaunchConfig, use_d3d11: bool = Tr
 def launch_unity_battle(
     cfg: BattleLaunchConfig,
     exe_path: str | Path | None = None,
-    use_d3d11: bool = True,
+    use_d3d11: bool | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Launch the official Unity battle client with exact official CLI flags & BootConfigData."""

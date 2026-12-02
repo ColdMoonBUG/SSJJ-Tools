@@ -16,7 +16,8 @@ from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, patch
 
 from protocol_client.amf3 import decode_apc, encode_apc
-from protocol_client.battle_bridge import (BattleLaunchConfig, encode_boot_config,
+from protocol_client.battle_bridge import (BattleLaunchConfig, build_unity_command,
+                                           encode_boot_config,
                                            encode_launch_arg, encode_unity_proxy,
                                            handle_battle_proxy_frame,
                                            run_battle_proxy_relay)
@@ -144,6 +145,39 @@ class ProtocolClientTests(unittest.TestCase):
             "characterId": 987, "timestamp": "123456", "passwordStr": "signed"})
         self.assertEqual(fallback_cfg.self_kill_icons,
                          ["defaultkill", "headshot", "knifekill", "defaultkill"])
+        self.assertNotIn("-force-d3d11", build_unity_command(Path("battle.exe"), fallback_cfg))
+
+    def test_launch_config_uses_current_hall_config_fields(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.game_start_count = 0
+        session.vars = {"serverId": "5", "resurl": "https://example.invalid/s5/"}
+        session.hall_config = parse_hall_config_xml(
+            b"<config><servers>example.invalid:2000</servers>"
+            b"<externalURL>https://external.invalid/</externalURL>"
+            b"<statURL>https://stat.invalid/</statURL>"
+            b"<sceneTcpProxy>scene.invalid:2300</sceneTcpProxy>"
+            b"<signConfigFileName>signed.json</signConfigFileName>"
+            b"<direct_proxy_isp>telecom</direct_proxy_isp>"
+            b"<SpeechControlClose>true</SpeechControlClose></config>"
+        )
+        session.user_id = 987
+        session.user_info = {"userId": 456, "loginId": 9, "operatorId": 1,
+                             "isp": "telecom", "isDebugAccount": True,
+                             "settingBean": {"unityWindowModel": "1",
+                                             "otherSettingString": '{"useD3d11":true}'}}
+        cfg = session.build_battle_launch_config({
+            "serverPort": 1810, "serverIp": "example.invalid", "roomId": 12345,
+            "characterId": 987, "timestamp": "123456", "passwordStr": "signed"})
+        fields = {f.number: f.value for f in decode_fields(encode_boot_config(cfg))}
+        self.assertEqual(fields[11], b"https://external.invalid/")
+        self.assertEqual(fields[14], 1)
+        self.assertEqual(fields[15], 1)
+        self.assertEqual(fields[16], b"https://stat.invalid/")
+        self.assertEqual(fields[20], b"scene.invalid:2300")
+        self.assertEqual(fields[22], b"signed.json")
+        self.assertEqual(fields[26], 1)
+        self.assertEqual(fields[23], b"exclusive")
+        self.assertIn("-force-d3d11", build_unity_command(Path("battle.exe"), cfg))
 
     def test_battle_does_not_launch_without_official_token_or_stage1_login(self) -> None:
         session = LobbySession.__new__(LobbySession)
@@ -223,6 +257,17 @@ class ProtocolClientTests(unittest.TestCase):
         finally:
             if session.channel:
                 session.channel.close()
+
+    def test_own_room_team_push_updates_lobby_profile(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.user_id = 77
+        session.user_info = {"characterId": 77, "clientTeam": 1}
+        session.current_room = {"createCharacterId": 77}
+        session.room_users = [{"characterId": 77, "team": 1, "observerFlag": False}]
+        session._handle_channel_push({"functionName": "callBackChangeTeam",
+                                      "parameters": [77, 2, False]})
+        self.assertEqual(session.user_info["clientTeam"], 2)
+        self.assertEqual(session.room_users[0]["team"], 2)
 
     def test_room_list_reconnects_after_stale_channel_send(self) -> None:
         session = LobbySession.__new__(LobbySession)
@@ -348,11 +393,15 @@ class ProtocolClientTests(unittest.TestCase):
             b"<config><servers>tc-gz.4399ssjj3.com:2000|tc-sh.4399ssjj3.com:2000</servers>"
             b"<externalURL>https://ext.example</externalURL>"
             b"<statURL>https://stat.example</statURL>"
-            b"<sceneTcpProxy>1.2.3.4:9000</sceneTcpProxy></config>"
+            b"<sceneTcpProxy>1.2.3.4:9000</sceneTcpProxy>"
+            b"<direct_proxy_isp>telecom|unicom</direct_proxy_isp>"
+            b"<SpeechControlClose>true</SpeechControlClose></config>"
         )
         parsed = parse_hall_config_xml(xml)
         self.assertEqual(parsed["endpoints"][0], ("tc-gz.4399ssjj3.com", 2000))
         self.assertEqual(parsed["sceneTcpProxy"], "1.2.3.4:9000")
+        self.assertEqual(parsed["directProxyIsp"], ["telecom", "unicom"])
+        self.assertTrue(parsed["speechControlClose"])
 
         catalog = OfficialCatalog()
         hydrated = catalog.hydrate_user_state({
