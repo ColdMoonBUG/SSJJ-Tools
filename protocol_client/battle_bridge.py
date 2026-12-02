@@ -243,7 +243,8 @@ def pre_handshake_battle_server(
         timestamp=cfg.timestamp,
         sign=cfg.sign,
         login_type=2,
-        np_gray=True,
+        # FakeGameNetworkStack.connect never sets NpGray; only Unity login does.
+        np_gray=False,
         scene_host=cfg.battle_server_ip,
         scene_port=cfg.battle_server_tcp_port,
         additional_json=micro_json,

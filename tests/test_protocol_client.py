@@ -45,9 +45,11 @@ class ProtocolClientTests(unittest.TestCase):
     def test_battle_login_tag_numbers(self) -> None:
         login = battle_login_data(1001, 2002, "123456", "signed")
         self.assertEqual([f.number for f in decode_fields(login)],
-                         [1, 2, 3, 4, 200, 202])
+                         [1, 2, 3, 4, 200])
         outer = battle_apc(2, login)
         self.assertEqual(parse_battle_frame(outer), (2, login))
+        unity_login = battle_login_data(1001, 2002, "123456", "signed", np_gray=True)
+        self.assertEqual([f.number for f in decode_fields(unity_login)][-1], 202)
 
     def test_battle_room_lookup_uses_fake_lobby_proxy(self) -> None:
         self.assertEqual(encode_unity_proxy("onGetRoomInfo", "sign", [b'{"roomId":12}']),

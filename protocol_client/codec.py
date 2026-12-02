@@ -161,7 +161,8 @@ def battle_login_data(room_id: int, user_id: int, timestamp: str,
     out += field_varint(200, login_type)
     if additional_json:
         out += field_bytes(201, additional_json)
-    out += field_varint(202, int(np_gray))
+    if np_gray:
+        out += field_varint(202, 1)
     return bytes(out)
 
 
