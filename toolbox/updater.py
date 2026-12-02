@@ -19,7 +19,7 @@ try:
 except ModuleNotFoundError:
     from toolbox import lanzou_update
 
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.2.23"
 GITHUB_OWNER = "ColdMoonBUG"
 GITHUB_REPO = "SSJJ-Tools"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases/latest" % (GITHUB_OWNER, GITHUB_REPO)
@@ -339,6 +339,15 @@ def check_update_github(timeout=12):
     return base
 
 
+def list_update_files(timeout=15):
+    """Fetch all files from the password-protected Lanzou folder using FOLDER_PASSWORD."""
+    try:
+        files = lanzou_update.list_folder(timeout=timeout)
+        return True, files, ""
+    except Exception as exc:
+        return False, [], "获取蓝奏云目录失败：%s" % exc
+
+
 def check_update(timeout=15):
     """Read the newest version from the owner's Lanzou folder."""
     base = {
@@ -348,17 +357,23 @@ def check_update(timeout=15):
         "download_url": "", "asset_url": "", "file_share_url": "",
         "html_url": lanzou_update.FOLDER_URL,
         "release_url": lanzou_update.FOLDER_URL,
+        "files": [],
         "source": "lanzou", "error": "",
     }
     try:
-        entries = [entry for entry in lanzou_update.list_folder(timeout=timeout)
-                   if entry["name"].lower().endswith(".exe") and
-                   parse_version(entry["name"]) != (0,)]
+        all_files = lanzou_update.list_folder(timeout=timeout)
     except Exception as exc:
         base["error"] = "检查蓝奏云更新失败：%s" % exc
         return base
+    base["files"] = all_files
+    entries = [entry for entry in all_files
+               if entry["name"].lower().endswith((".exe", ".zip")) and
+               parse_version(entry["name"]) != (0,)]
     if not entries:
-        base["error"] = "蓝奏云目录中没有带版本号的 EXE"
+        if all_files:
+            base["ok"] = True
+            return base
+        base["error"] = "蓝奏云目录为空"
         return base
     latest = max(entries, key=lambda entry: parse_version(entry["name"]))
     version = ".".join(str(x) for x in parse_version(latest["name"]))

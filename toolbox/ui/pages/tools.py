@@ -1,12 +1,84 @@
 # -*- coding: utf-8 -*-
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QGridLayout,
+                               QHBoxLayout, QHeaderView, QLabel, QPushButton,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 import backend
 from lanzou_update import FOLDER_PASSWORD, FOLDER_URL
 from ui.diagnostic_export import choose_diagnostic_path
 from ui.widgets import Badge, Card, ScrollPage, dim, page_header
+
+
+class LanzouFolderDialog(QDialog):
+    """自动用提取码解锁蓝奏云文件夹后，列出全部版本供用户自选下载。"""
+
+    def __init__(self, files, parent=None):
+        super().__init__(parent)
+        self._files = list(files or [])
+        self.setWindowTitle("蓝奏云更新目录（已自动解锁）")
+        self.resize(640, 400)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        tip = dim("已自动使用密码 %s 解锁 %s，点击对应版本即可直接免密打开下载："
+                  % (FOLDER_PASSWORD, FOLDER_URL))
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        self.table = QTableWidget(len(self._files), 4)
+        self.table.setHorizontalHeaderLabels(["文件名", "大小", "上传时间", "操作"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.table.setColumnWidth(3, 112)
+
+        for row, entry in enumerate(self._files):
+            self.table.setItem(row, 0, QTableWidgetItem(str(entry.get("name") or "")))
+            self.table.setItem(row, 1, QTableWidgetItem(str(entry.get("size") or "")))
+            self.table.setItem(row, 2, QTableWidgetItem(str(entry.get("time") or "")))
+            btn = QPushButton("打开下载")
+            btn.setObjectName("Primary")
+            btn.setStyleSheet("padding: 4px 12px; min-height: 24px;")
+            url = str(entry.get("url") or "")
+            btn.clicked.connect(lambda _=False, u=url: self._open_file(u))
+            self.table.setCellWidget(row, 3, btn)
+            self.table.setRowHeight(row, 44)
+
+        self.table.cellDoubleClicked.connect(self._on_double_click)
+        lay.addWidget(self.table, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        btn_web = QPushButton("浏览器打开原目录（复制密码 %s）" % FOLDER_PASSWORD)
+        btn_web.clicked.connect(self._open_raw_folder)
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(self.accept)
+        foot.addWidget(btn_web)
+        foot.addStretch(1)
+        foot.addWidget(btn_close)
+        lay.addLayout(foot)
+
+    def _open_file(self, url):
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _on_double_click(self, row, _col):
+        if 0 <= row < len(self._files):
+            self._open_file(str(self._files[row].get("url") or ""))
+
+    def _open_raw_folder(self):
+        cb = QApplication.clipboard()
+        if cb:
+            cb.setText(FOLDER_PASSWORD)
+        QDesktopServices.openUrl(QUrl(FOLDER_URL))
 
 class ToolsPage(ScrollPage):
     TITLE = "设置"
@@ -165,20 +237,28 @@ class ToolsPage(ScrollPage):
         self._busy = True
         self.btn_check_upd.setEnabled(False)
         self.btn_open_upd.setEnabled(False)
-        self.lb_upd_msg.setText("正在解析蓝奏云最新文件链接…")
+        self.lb_upd_msg.setText("正在自动解锁蓝奏云目录（密码 %s）…" % FOLDER_PASSWORD)
 
         def job(_worker):
-            return backend.update_open_url(self._latest_info)
+            return backend.list_update_files()
 
         def done(result):
             self._busy = False
             self.btn_check_upd.setEnabled(True)
             self.btn_open_upd.setEnabled(True)
-            url, detail = result or (FOLDER_URL, "直链解析失败，已打开蓝奏云目录")
-            if QDesktopServices.openUrl(QUrl(url)):
-                self.lb_upd_msg.setText(detail)
-            elif url != FOLDER_URL and QDesktopServices.openUrl(QUrl(FOLDER_URL)):
-                self.lb_upd_msg.setText("直链无法打开，已打开蓝奏云目录（提取码：%s）。" % FOLDER_PASSWORD)
+            ok, files, err = result or (False, [], "目录获取失败")
+            if ok and files:
+                self.lb_upd_msg.setText("已解锁蓝奏云目录，共 %d 个文件，请选择需要的版本下载。" % len(files))
+                dlg = LanzouFolderDialog(files, self)
+                dlg.exec()
+                return
+            cb = QApplication.clipboard()
+            if cb:
+                cb.setText(FOLDER_PASSWORD)
+            if QDesktopServices.openUrl(QUrl(FOLDER_URL)):
+                self.lb_upd_msg.setText(
+                    "%s；已打开蓝奏云目录，提取码 %s 已复制到剪贴板，直接粘贴即可。"
+                    % (err or "目录为空", FOLDER_PASSWORD))
             else:
                 self.lb_upd_msg.setText("浏览器未能打开蓝奏云，请复制更新地址：%s（提取码：%s）。" %
                                         (FOLDER_URL, FOLDER_PASSWORD))

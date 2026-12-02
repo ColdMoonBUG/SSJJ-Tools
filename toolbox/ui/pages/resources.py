@@ -71,6 +71,16 @@ class ResourcesPage(ScrollPage):
                                self.tile_miss, self.tile_404)):
             grid.addWidget(t, i // 2, i % 2)
         lobby.add_layout(grid)
+        self.ed_lobby_dir = QLineEdit(backend.lobby_cache_selected_dir())
+        self.ed_lobby_dir.setPlaceholderText("选择已有大厅缓存，或输入新目录")
+        self.btn_lobby_browse = QPushButton("选择缓存路径")
+        lobby_path_row = QHBoxLayout()
+        lobby_path_row.addWidget(self.ed_lobby_dir, 1)
+        lobby_path_row.addWidget(self.btn_lobby_browse)
+        lobby.add_layout(lobby_path_row)
+        self.lb_lobby_path = dim("当前使用：" + backend.lobby_cache_dir(), small=True)
+        self.lb_lobby_path.setWordWrap(True)
+        lobby.add(self.lb_lobby_path)
         row = QHBoxLayout()
         row.setSpacing(8)
         self.btn_cov = QPushButton("刷新覆盖率")
@@ -172,6 +182,8 @@ class ResourcesPage(ScrollPage):
         self.btn_bcat.clicked.connect(self._choose_battle)
         self.btn_browse.clicked.connect(self._browse_path)
         self.btn_bpath.clicked.connect(self._apply_path)
+        self.btn_lobby_browse.clicked.connect(self._browse_lobby_path)
+        self.ed_lobby_dir.returnPressed.connect(self._apply_lobby_path)
 
     # ------------------------------------------------------------ 状态
     def on_show(self):
@@ -204,6 +216,13 @@ class ResourcesPage(ScrollPage):
         self.tile_have.set("%d（%.1f%%）" % (cov["have"], cov["pct"]))
         self.tile_miss.set(str(cov["missing"]))
         self.tile_404.set(str(cov["known404"]))
+        active_lobby = backend.lobby_cache_dir()
+        selected_lobby = backend.lobby_cache_selected_dir()
+        self.lb_lobby_path.setText("当前使用：" + active_lobby +
+                                   ("\n待切换到：" + selected_lobby
+                                    if selected_lobby != active_lobby else ""))
+        if not self.ed_lobby_dir.hasFocus():
+            self.ed_lobby_dir.setText(selected_lobby)
 
         self.lb_bdir.setText("缓存目录：" + d["bdir"])
         if not self.ed_bdir.hasFocus():
@@ -230,7 +249,8 @@ class ResourcesPage(ScrollPage):
     def _set_busy(self, busy, label="空闲"):
         self._busy = busy
         for b in (self.btn_cov, self.btn_cover, self.btn_prewarm, self.btn_ball,
-                  self.btn_bcat, self.btn_browse, self.btn_bpath):
+                  self.btn_bcat, self.btn_browse, self.btn_bpath,
+                  self.btn_lobby_browse):
             b.setEnabled(not busy)
         self.lb_prog.setText(label)
         if not busy:
@@ -268,6 +288,21 @@ class ResourcesPage(ScrollPage):
                                                    self.ed_bdir.text() or backend.battle_preload_dir())
         if chosen:
             self.ed_bdir.setText(chosen)
+
+    def _browse_lobby_path(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择缓存路径文件夹",
+            self.ed_lobby_dir.text() or backend.lobby_cache_dir())
+        if chosen:
+            self.ed_lobby_dir.setText(chosen)
+            self._apply_lobby_path()
+
+    def _apply_lobby_path(self):
+        if self._busy:
+            return
+        ok, message = backend.lobby_set_cache_dir(self.ed_lobby_dir.text())
+        self.log_view.line(("[OK] " if ok else "[!] ") + message)
+        self.refresh()
 
     def _apply_path(self):
         if self._busy:

@@ -169,7 +169,8 @@ class LobbyStreamerDeltaTest(unittest.TestCase):
             config, record = root / "config.json", root / "record.json"
             config.write_text('{"enabled":true,"lobby_overlay":true}', encoding="utf8")
             record.write_text(json.dumps({"original": original, "variant": variant,
-                                          "config_path": str(config)}), encoding="utf8")
+                                          "config_path": str(config),
+                                          "template_sha256": lobby_streamer._TEMPLATE_SHA256}), encoding="utf8")
             body = ('{"lobbyFileName":"%s","other":"%s"}' % (original, original)).encode()
             rewrite = lambda p, b, h=(): lobby_streamer.rewrite_bootstrap(p, b, h, record, root, config)
             result, state = rewrite("/s10/lobby_truly.php?v=test", body)
@@ -184,7 +185,7 @@ class LobbyStreamerDeltaTest(unittest.TestCase):
             another = b'{"lobbyFileName":"Lobby_' + b'b' * 32 + b'.swf"}'
             self.assertEqual(rewrite("/s10/lobby_truly.php", body + another),
                              (body + another, "field-count-2"))
-            self.assertEqual(rewrite("/s10/lobby_truly.php", another), (another, "unexpected-lobby"))
+            self.assertEqual(rewrite("/s10/lobby_truly.php", another), (another, "source-missing"))
             config.write_text('{"enabled":false}', encoding="utf8")
             self.assertEqual(rewrite("/s10/lobby_truly.php", body), (body, "disabled"))
 
@@ -195,6 +196,47 @@ class LobbyStreamerDeltaTest(unittest.TestCase):
             match = lobby_streamer._BOOTSTRAP_FIELD.search(body)
             self.assertIsNotNone(match, body)
             self.assertEqual(match.group(1), old)
+
+    def test_login_repairs_stale_record_and_fetches_missing_official_lobby(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_data = b"official lobby fixture"
+            official = "Lobby_%s.swf" % __import__("hashlib").md5(source_data).hexdigest()
+            variant_data = b"display variant fixture"
+            variant = root / ("Lobby_%s.swf" % __import__("hashlib").md5(variant_data).hexdigest())
+            variant.write_bytes(variant_data)
+            config, record = root / "config.json", root / "record.json"
+            config.write_text('{"enabled":true,"lobby_overlay":true}', encoding="utf8")
+            record.write_text('{"original":"Lobby_old.swf","variant":"Lobby_lost.swf"}',
+                              encoding="utf8")
+            body = ('{"lobbyFileName":"%s"}' % official).encode()
+            fetched = []
+
+            def fetch(name):
+                fetched.append(name)
+                return source_data
+
+            with patch.object(lobby_streamer, "prepare_variant", return_value=variant) as prepare:
+                output, state = lobby_streamer.rewrite_bootstrap(
+                    "/s5/lobby_truly.php", body, [], record, root, config, fetch)
+            self.assertEqual(state, "rewritten")
+            self.assertIn(variant.name.encode(), output)
+            self.assertEqual(fetched, [official])
+            prepare.assert_called_once_with(root / official, root, config)
+            self.assertEqual((root / official).read_bytes(), source_data)
+            self.assertEqual(json.loads(record.read_text())["original"], official)
+
+    def test_login_rejects_fetched_file_with_wrong_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.json"
+            config.write_text('{"enabled":true,"lobby_overlay":true}', encoding="utf8")
+            body = b'{"lobbyFileName":"Lobby_' + b"a" * 32 + b'.swf"}'
+            output, state = lobby_streamer.rewrite_bootstrap(
+                "/s5/lobby_truly.php", body, [], root / "record.json", root,
+                config, lambda _name: b"wrong")
+            self.assertEqual((output, state), (body, "invalid-source"))
+            self.assertFalse((root / ("Lobby_" + "a" * 32 + ".swf")).exists())
 
 
 if __name__ == "__main__":

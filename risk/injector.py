@@ -140,9 +140,11 @@ def payload_candidates():
             external.append(os.path.join(_PD, n))
     except Exception:
         pass
-    # 打包版允许 exe 旁的重编译载荷覆盖包内旧副本。
-    # 源码版仍优先取刚编出的 bin 目录。
-    cands = (external + bundled) if getattr(sys, "frozen", False) else (bundled + external)
+    # Release builds must use their bundled payload. A stale DLL left beside
+    # an older EXE otherwise silently overrides fixes in the new version.
+    # Developers can explicitly opt into an external override.
+    override = os.environ.get("SSJJ_PAYLOAD_OVERRIDE") == "1"
+    cands = (external + bundled) if override else (bundled + external)
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         for n in (ASM_NAME,) + ASM_LEGACY_NAMES:
@@ -974,7 +976,7 @@ def _game_refs():
             if os.path.isfile(os.path.join(GAME_MANAGED, n))]
 
 
-def csc_build(out_path=None):
+def csc_build(out_path=None, publish=True):
     r"""引用「游戏自带 mscorlib」编译载荷 —— 这是唯一跑得通的路线。
 
     实测对比（同一个 stub、同一个进程）：
@@ -987,8 +989,10 @@ def csc_build(out_path=None):
     outs = []
     csc = _csc()
     refs = _game_refs()
+    # GGRelay belongs to the retired independent lobby experiment. Do not
+    # include its GameGuard pipe/ordinal calls in the official-client payload.
     srcs = sorted(os.path.join(PAYLOAD_DIR, f) for f in os.listdir(PAYLOAD_DIR)
-                  if f.lower().endswith(".cs"))
+                  if f.lower().endswith(".cs") and f.lower() != "ggrelay.cs")
     if not csc:
         return None, ["[!] 找不到 csc（dotnet SDK 的 Roslyn 目录）"]
     if not srcs:
@@ -1011,7 +1015,8 @@ def csc_build(out_path=None):
         return None, outs + ["[!] csc 编译失败"] + lines[-16:]
     outs += lines[-6:]
     outs.append("[*] 载荷编译完成: %s (%d 字节)" % (out_path, os.path.getsize(out_path)))
-    _publish_payload()
+    if publish:
+        _publish_payload()
     return out_path, outs
 
 

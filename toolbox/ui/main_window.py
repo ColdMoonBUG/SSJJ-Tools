@@ -23,13 +23,12 @@ from ui.pages.tools import ToolsPage
 from ui.theme import ACCENT
 from ui.widgets import glyph_icon, icon_badge
 
+# 合并后只保留必要入口：换肤注入/武器皮肤与加载图已缝合进「一键启动」，
+# 本地加速与资源下载合并为「加速与资源」。
 NAV = [("一键启动", "one", "\uE768"),
-       ("换肤注入", "risk", "\uE7BA"),
-       ("武器皮肤与加载图", "look", "\uE91B"),
        ("画面净化", "cleanse", "\uE790"),
        ("大厅帧率", "fps", "\uE7FC"),
-       ("本地加速", "accel", "\uE896"),
-       ("资源下载", "res", "\uE8A7"),
+       ("加速与资源", "accel", "\uE896"),
        ("设置", "tools", "\uE713")]
 
 
@@ -480,7 +479,9 @@ class MainWindow(QWidget):
             try:
                 _a = QApplication.instance()
                 if _a is not None:
-                    _a.setProperty("ssjj_shutdown_done", True)
+                    done = getattr(_a, "ssjj_shutdown_event", None)
+                    if done is not None:
+                        done.set()
             except Exception:
                 pass
 

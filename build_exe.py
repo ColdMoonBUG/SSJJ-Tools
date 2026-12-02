@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent
 ENTRY = ROOT / "toolbox" / "ssjj_toolbox.py"
 NAME = "生死狙击工具箱"
 PAYLOAD = ROOT / "risk" / "payload"
+PAYLOAD_DLL = PAYLOAD / "bin" / "System.Configuration.Install.dll"
 VERSION_DIR = ROOT / "versions" / ("v" + APP_VERSION)
 DIST = VERSION_DIR / "dist"
 
@@ -45,7 +46,7 @@ def main(argv=None):
     # 否则 exe 会携带上次的代理，即使 payload/bin 已经是新版本。
     if "--use-existing-proxy" not in argv:
         from risk import injector
-        payload, lines = injector.csc_build()
+        payload, lines = injector.csc_build(publish=False)
         for line in lines:
             print(line)
         if not payload:
@@ -70,9 +71,9 @@ def main(argv=None):
         "--specpath", str(VERSION_DIR / "spec"),
         "--paths", str(ROOT),            # ssjj_paths / local_cdn / risk
         "--paths", str(ENTRY.parent),    # backend / ui
-        # 预编译载荷：打包版没有 dotnet，注入时只能读包内这一份
-        # 目标目录必须正好是 risk\payload（injector.payload_candidates() 里按这个找）
-        "--add-data", "%s;risk\\payload" % PAYLOAD,
+        # Frozen builds use the compiled payload; do not ship C# sources or
+        # the retired independent-lobby relay experiment.
+        "--add-data", "%s;risk\\payload\\bin" % PAYLOAD_DLL,
         # hid.dll 代理（进程内加载通道）。不带这个，点「部署代理」会找不到 DLL。
         "--add-data", "%s;risk\\proxy" % (ROOT / "risk" / "proxy" / "hid.dll"),
         "--add-data", "%s;risk\\data" % (ROOT / "risk" / "data" / "lobby_streamer_eccd118a_report.bsdiff"),
@@ -99,7 +100,7 @@ def main(argv=None):
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
     for mod in ("quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
-                "updater", "diagnostics", "ui.diagnostic_export",
+                "updater", "cache_location", "diagnostics", "ui.diagnostic_export",
                 "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
                 "risk.lobby", "risk.injector", "risk.mitm", "risk.guard",
                 "risk.proxy", "risk.proxy.build_proxy", "risk.privilege",

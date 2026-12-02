@@ -132,6 +132,7 @@ namespace SsjjRisk
                 string p = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "ssjj-toolbox", "risk_hard.txt");
+                // 普通版与界面一致：只有显式写 on 才启用强杀。
                 if (!File.Exists(p)) { _hardFlag = 0; return false; }
                 string v = "";
                 try { v = File.ReadAllText(p).Trim().ToLowerInvariant(); } catch { }
@@ -171,19 +172,24 @@ namespace SsjjRisk
         [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
         static extern IntPtr GetModuleHandleA(string name);
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
-        static extern IntPtr LoadLibraryA(string name);
-
         /// <summary>GameGuard 的用户态模块在不在本进程里。
         /// 真会话里它比我们早加载；我们裸起测试时它要 3 秒才出现——
-        /// 这条日志用来区分两种环境，别再拿裸起的结果当准。</summary>
+        /// 这条日志用来区分两种环境，别再拿裸起的结果当准。
+        ///
+        /// 这里**绝对不能 LoadLibrary**：以前第 186 行会主动 LoadLibraryA("npggNT64.des")，
+        /// 等于在 GG 没准备好时替它把模块拉起来，还多一份引用计数；
+        /// 收尾时 GG 自己 FreeLibrary，模块处于「半死」状态，残留线程再进就 0xC0000005。
+        /// 探测只用 GetModuleHandle，不改变模块引用计数。</summary>
         static string NpggState()
         {
             try
             {
+                // 只探测，不加载，也不 PIN。
+                // PIN 会让 npgg 永远卸不掉，而 npgg 收尾时要卸载自己；
+                // 卸不掉很可能被它判成被篡改（检测提示）。
+                // 崩溃那条只靠「不主动 LoadLibrary」就够了。
                 if (GetModuleHandleA("npggNT64.des") != IntPtr.Zero) return "npggNT64.des=已加载";
                 if (GetModuleHandleA("npggNT.des") != IntPtr.Zero) return "npggNT.des=已加载";
-                if (LoadLibraryA("npggNT64.des") != IntPtr.Zero) return "npggNT64.des=延迟加载成功";
                 return "npgg=未加载（当前是裸起环境，测不出真会话的问题）";
             }
             catch { return "npgg=未知"; }
@@ -212,7 +218,7 @@ namespace SsjjRisk
                                            BindingFlags.Static | BindingFlags.Instance |
                                            BindingFlags.FlattenHierarchy;
 
-        static bool _done;
+        static int _loadStarted;
         static bool _guardPatched;
         static bool _acePatched;
         static bool _exitGuarded;
@@ -224,6 +230,7 @@ namespace SsjjRisk
         public static void Load()
         {
             Log("[load-diag] 已进入 Loader.Load，线程=" + Thread.CurrentThread.ManagedThreadId);
+            if (Interlocked.Exchange(ref _loadStarted, 1) != 0) return;
             if (HardMode())
             {
                 // 强杀模式第一件事：先把异常/退出/模块枚举三条通道堵上，
@@ -238,8 +245,6 @@ namespace SsjjRisk
                     Log("[!] 强杀模式安装失败: " + ex.GetType().Name + " " + ex.Message);
                 }
             }
-            if (_done) return;
-            _done = true;
             try
             {
                 Log("=== 风险模式载荷载入 pid=" + System.Diagnostics.Process.GetCurrentProcess().Id +

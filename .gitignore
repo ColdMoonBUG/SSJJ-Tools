@@ -42,6 +42,8 @@ risk/proxy/payload_dll.h
 *.pid
 cover_failed.json
 _*.py
+!protocol_client/__init__.py
+!protocol_client/__main__.py
 _*.dll
 _manifest_cache.xml*
 **/__pycache__/
@@ -49,6 +51,7 @@ __pycache__/
 
 # ---- 本机账号 / 个人配置 / 私钥：绝不上传 ----
 quick_login.json
+protocol_client/captures/
 toolbox_settings.json
 risk_config.json
 risk_config.*.json

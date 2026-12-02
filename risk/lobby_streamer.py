@@ -15,9 +15,21 @@ import swf_fps
 
 
 _BASE_SHA256 = "eccd118a33474dc495104d416493b21b42e8ab69c141d062b5097b60678adef3"
-_TEMPLATE_SHA256 = "d7531553051b6d31303e90a5689e2017fdb12a6642bdbdec2f420fa0545170f7"
+_TEMPLATE_SHA256 = "4104bf3cc2ac51c64d75fb6c5e9256a4b1de94ab6319f1e2f3f80e44ccc9ee5b"
 _PLACEHOLDER = b"C:\\__SSJJ_STREAMER_CONFIG__|" + b"~" * 512
+CONFIG_ENDPOINT = "/__ssjj_streamer_config__.json"
 _DELTA = Path(__file__).resolve().parent / "data" / "lobby_streamer_eccd118a_report.bsdiff"
+
+
+def read_config_payload(config_path):
+    """Return the local streamer config JSON bytes, or {} if absent/unreadable."""
+    try:
+        data = _read_json(config_path)
+        if isinstance(data, dict):
+            return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (OSError, ValueError, TypeError):
+        pass
+    return b"{}"
 
 
 def _number(data):
@@ -90,7 +102,8 @@ def prepare_variant(source, output_dir, config_path):
         raise ValueError("直播实验补丁校验失败")
     if template.count(_PLACEHOLDER) != 1:
         raise ValueError("直播配置入口校验失败")
-    replacement = config_bytes + b"|" + b"~" * (len(_PLACEHOLDER) - len(config_bytes) - 1)
+    endpoint_bytes = CONFIG_ENDPOINT.encode("ascii")
+    replacement = endpoint_bytes + b"|" + b"~" * (len(_PLACEHOLDER) - len(endpoint_bytes) - 1)
     patched = template.replace(_PLACEHOLDER, replacement, 1)
     props = blob[12:17] if signature == "ZWS" else None
     result = swf_fps.encode(patched, signature.encode(), blob[3], props)
@@ -184,7 +197,34 @@ _BOOTSTRAP_FIELD = re.compile(
 )
 
 
-def rewrite_bootstrap(path, body, headers, manifest_path, cache_dir, config_path):
+def _prepare_bootstrap_variant(original, manifest_path, cache_dir, config_path,
+                               fetch_source=None):
+    """Rebuild a missing/stale display variant for the lobby named by login."""
+    cache_dir, manifest_path = Path(cache_dir), Path(manifest_path)
+    source = cache_dir / original
+    if not source.is_file():
+        if fetch_source is None:
+            return "source-missing"
+        data = fetch_source(original)
+        if (not isinstance(data, bytes) or len(data) > 16 * 1024 * 1024
+                or hashlib.md5(data).hexdigest() != original[6:-4]):
+            return "invalid-source"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with source.open("xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            pass
+    variant = prepare_variant(source, cache_dir, config_path)
+    manifest = {"original": original, "variant": variant.name,
+                "config_path": str(Path(config_path)),
+                "template_sha256": _TEMPLATE_SHA256}
+    _write_json(manifest_path, manifest)
+    return "prepared"
+
+
+def rewrite_bootstrap(path, body, headers, manifest_path, cache_dir, config_path,
+                      fetch_source=None):
     """Replace one unambiguous lobby filename in the login page, or leave it intact."""
     if not _BOOTSTRAP_PATH.fullmatch(path.split("?", 1)[0]):
         return body, "not-target"
@@ -195,7 +235,24 @@ def rewrite_bootstrap(path, body, headers, manifest_path, cache_dir, config_path
         if any(k.lower() == "content-encoding" and v.lower().strip() not in ("", "identity")
                for k, v in headers):
             return body, "encoded-response"
-        manifest = _read_json(manifest_path)
+        matches = list(_BOOTSTRAP_FIELD.finditer(body))
+        if len(matches) != 1:
+            return body, "field-count-%d" % len(matches)
+        advertised = matches[0].group(1).decode("ascii")
+        try:
+            manifest = _read_json(manifest_path)
+        except FileNotFoundError:
+            manifest = {}
+        if (manifest.get("original") != advertised
+                or manifest.get("config_path") != str(Path(config_path))
+                or manifest.get("template_sha256") != _TEMPLATE_SHA256
+                or not isinstance(manifest.get("variant"), str)
+                or not (Path(cache_dir) / manifest["variant"]).is_file()):
+            state = _prepare_bootstrap_variant(
+                advertised, manifest_path, cache_dir, config_path, fetch_source)
+            if state != "prepared":
+                return body, state
+            manifest = _read_json(manifest_path)
         original, variant = manifest["original"], manifest["variant"]
         if (not isinstance(original, str) or not _LOBBY_NAME.fullmatch(original)
                 or not isinstance(variant, str) or not _LOBBY_NAME.fullmatch(variant)
@@ -204,11 +261,6 @@ def rewrite_bootstrap(path, body, headers, manifest_path, cache_dir, config_path
         data = (Path(cache_dir) / variant).read_bytes()
         if hashlib.md5(data).hexdigest() != variant[6:-4]:
             return body, "invalid-variant"
-        matches = list(_BOOTSTRAP_FIELD.finditer(body))
-        if len(matches) != 1:
-            return body, "field-count-%d" % len(matches)
-        if matches[0].group(1).decode("ascii") != original:
-            return body, "unexpected-lobby"
         start, end = matches[0].span(1)
         return body[:start] + variant.encode("ascii") + body[end:], "rewritten"
     except (OSError, ValueError, TypeError, KeyError):

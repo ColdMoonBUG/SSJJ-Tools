@@ -16,17 +16,16 @@ namespace SsjjRisk
     {
         private const int BombSite = 0;
         private const int TeammateName = 1;
-        private const int LoadingBackground = 2;
         private const uint PageExecuteReadWrite = 0x40;
         private static readonly BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic |
                                                    BindingFlags.Instance | BindingFlags.Static;
         private static readonly string ConfigPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ssjj-toolbox", "visual_cleanse.json");
-        private static readonly HookState[] Hooks = new HookState[3];
+        private static readonly HookState[] Hooks = new HookState[2];
         private static readonly object InstallLock = new object();
         private static readonly List<Delegate> Pinned = new List<Delegate>();
-        private static readonly bool[] Enabled = new bool[3];
+        private static readonly bool[] Enabled = new bool[2];
         private static volatile bool _restored;
         private static bool _started;
         private static int _applyFailures;
@@ -52,15 +51,13 @@ namespace SsjjRisk
                 string config = File.Exists(ConfigPath) ? File.ReadAllText(ConfigPath) : "";
                 Enabled[BombSite] = ReadEnabled(config, "bomb_sites");
                 Enabled[TeammateName] = ReadEnabled(config, "teammate_names");
-                Enabled[LoadingBackground] = ReadEnabled(config, "battle_loading_background");
-                if (!Enabled[BombSite] && !Enabled[TeammateName] && !Enabled[LoadingBackground]) return;
+                if (!Enabled[BombSite] && !Enabled[TeammateName]) return;
                 Thread thread = new Thread(InstallWhenReady);
                 thread.IsBackground = true;
                 thread.Name = "SsjjVisualCleanse";
                 thread.Start();
                 Loader.Log("[cleanse] 已读取画面净化开关: bomb=" + Enabled[BombSite] +
-                           " teammate=" + Enabled[TeammateName] +
-                           " loading=" + Enabled[LoadingBackground]);
+                           " teammate=" + Enabled[TeammateName]);
             }
             catch (Exception ex) { Loader.Log("[cleanse] 启动失败: " + ex.Message); }
         }
@@ -80,11 +77,8 @@ namespace SsjjRisk
                     TryInstall(BombSite, "Assets.Sources.Info.Effect.SceneBufferEffect.Render.BreakPointEffectRender", "Init", 2);
                 if (Enabled[TeammateName] && Hooks[TeammateName] == null)
                     TryInstall(TeammateName, "Assets.Sources.Info.Effect.PlayerHpBar.PlayerHpBarRender", "Init", 2);
-                if (Enabled[LoadingBackground] && Hooks[LoadingBackground] == null)
-                    TryInstall(LoadingBackground, "SSJJ.BattleLoading.BattleLoadingViewModel", "Start", 0);
                 if ((!Enabled[BombSite] || Hooks[BombSite] != null) &&
-                    (!Enabled[TeammateName] || Hooks[TeammateName] != null) &&
-                    (!Enabled[LoadingBackground] || Hooks[LoadingBackground] != null)) return;
+                    (!Enabled[TeammateName] || Hooks[TeammateName] != null)) return;
                 Thread.Sleep(250);
             }
             if (!_restored) Loader.Log("[cleanse] 等待游戏显示组件超时；未安装的开关本局不生效");
@@ -229,7 +223,6 @@ namespace SsjjRisk
             {
                 if (kind == BombSite) HideBombSite(args[2]);
                 else if (kind == TeammateName) HideTeammateName(args[0], args[1], args[2]);
-                else if (kind == LoadingBackground) HideLoadingBackground(args[0]);
             }
             catch (Exception ex)
             {
@@ -318,17 +311,6 @@ namespace SsjjRisk
             if (myTeam <= 0 || (int)team != myTeam) return;
             DisableText(effectObject, "ScreenSpace/NameText");
             DisableText(effectObject, "WorldSpace/NameText");
-        }
-
-        private static void HideLoadingBackground(object viewModel)
-        {
-            foreach (string name in new[] { "Back", "RpgBack" })
-            {
-                object image = Member(viewModel, name);
-                if (image == null) continue;
-                PropertyInfo enabled = image.GetType().GetProperty("enabled", All);
-                if (enabled != null) enabled.SetValue(image, false, null);
-            }
         }
 
         public static int Restore()

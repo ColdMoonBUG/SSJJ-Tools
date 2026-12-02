@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -14,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import boot
+import cache_location
 
 DATA = boot.bootstrap()
 
@@ -273,6 +275,31 @@ def accel_stop():
 
 # ---------------------------------------------------------------- 资源库
 _cache_info = {"ts": 0.0, "val": None}
+
+
+def lobby_cache_dir():
+    """The directory currently used for CDN cache reads and new downloads."""
+    return str(P.CACHE_DIR)
+
+
+def lobby_cache_selected_dir():
+    """The saved directory, which can take effect after the daemon restarts."""
+    return cache_location.selected_dir(P.CACHE_DIR)
+
+
+def lobby_set_cache_dir(path):
+    ok, result = cache_location.set_dir(path)
+    if not ok:
+        return False, result
+    if accel_running():
+        return True, "已选择大厅缓存：%s；关闭并重新开启本地加速后生效。" % result
+    P.CACHE_DIR = result
+    P.MANIFEST_DIR = os.path.join(result, "config")
+    C.CACHE = result
+    C.DYN_DIR = os.path.join(result, "_dyn")
+    EF.CACHE = result
+    _cache_info.update(ts=0.0, val=None)
+    return True, "大厅资源缓存已切换为：%s；已有文件会直接复用，新资源也下载到这里。" % result
 
 
 def cache_stats(ttl=0):
@@ -1259,6 +1286,10 @@ def quick_login_launch(username, password, server_name, with_accel=True, emit=No
     return QL.launch_official(emit=emit)
 
 
+def launch_local_client(*_args, **_kwargs):
+    """Compatibility shim for old callers; the independent lobby is retired."""
+    return False, "本地客户端已停用，请使用官方客户端"
+
 # ---------------------------------------------------------------- 武器皮肤与建模替换
 def skin_catalog(force=False):
     import skin_swap as SS
@@ -1416,6 +1447,11 @@ def check_update():
     return U.check_update()
 
 
+def list_update_files():
+    import updater as U
+    return U.list_update_files()
+
+
 def update_open_url(info=None):
     import updater as U
     return U.update_open_url(info)
@@ -1497,8 +1533,9 @@ def restore_on_startup():
     try:
         streamer = streamer_load_config()
         if streamer.get("enabled") and streamer.get("lobby_overlay"):
-            streamer_lobby_experiment(True)
-            logs.append("大厅昵称实验已准备；启动时会检查入口")
+            prepared = streamer_lobby_experiment(True)
+            logs.append("大厅显示等待登录时准备" if prepared.get("pending")
+                        else "大厅显示已准备；登录时会检查入口")
     except Exception as e:
         logs.append("大厅昵称实验准备失败: %s" % e)
     try:
@@ -1513,17 +1550,13 @@ def restore_on_startup():
 
 
 def startup_housekeeping():
-    """启动时后台自动清理：过期崩溃转储(.dmp)、无窗口残留 MicroClient 与废弃缓存碎片。
-
-    - 只在没有可见官方大厅窗口时清理无界面的残留 MicroClient.exe，避免锁死 CEF 缓存。
-    - 绝不碰私服进程；对用户态无法终止的内核态僵尸句柄仅记录提示。
-    """
+    """启动时清理旧缓存碎片并检查代理残留，不终止官方客户端。"""
     summary = {"dumps_removed": 0, "dumps_mb": 0.0, "mc_killed": 0,
                "cache_removed": 0, "zombies": []}
     local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     tb_dir = os.path.join(local_app, "ssjj-toolbox")
 
-    # 1. 清理 hangdumps 里的超大 .dmp 崩溃转储（保留 .txt 诊断日志）
+    # 1. 只清理超过 14 天的崩溃转储，保留近期故障证据。
     dump_dir = os.path.join(tb_dir, "hangdumps")
     if os.path.isdir(dump_dir):
         freed = 0
@@ -1532,6 +1565,8 @@ def startup_housekeeping():
                 continue
             fp = os.path.join(dump_dir, name)
             try:
+                if time.time() - os.path.getmtime(fp) < 14 * 86400:
+                    continue
                 sz = os.path.getsize(fp)
                 os.remove(fp)
                 summary["dumps_removed"] += 1
@@ -1540,7 +1575,8 @@ def startup_housekeeping():
                 pass
         summary["dumps_mb"] = round(freed / 1048576.0, 1)
 
-    # 2. 如果当前没有可见的官方大厅主窗口，清理后台无窗口残留的 MicroClient.exe
+    # 2. MicroClient 是官方大厅的多进程宿主。即使没有可见大厅窗口，
+    #    它也可能仍持有对局连接；仅记录其存在，不在工具箱启动时终止。
     try:
         import psutil
         import quick_login as QL
@@ -1549,19 +1585,7 @@ def startup_housekeeping():
         for proc in psutil.process_iter(["pid", "name"]):
             pname = (proc.info.get("name") or "").lower()
             if pname == "microclient.exe":
-                if not has_lobby:
-                    try:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2.0)
-                        except Exception:
-                            proc.kill()
-                        summary["mc_killed"] += 1
-                    except Exception:
-                        summary["zombies"].append("MicroClient.exe(%d)" % proc.info["pid"])
-                        mc_alive.append(proc.info["pid"])
-                else:
-                    mc_alive.append(proc.info["pid"])
+                mc_alive.append(proc.info["pid"])
             elif pname == "ssjj_battleclient_unity.exe":
                 try:
                     if proc.num_threads() == 0:
@@ -1573,10 +1597,14 @@ def startup_housekeeping():
         if not has_lobby and not mc_alive:
             wd_dir = os.path.join(local_app, "Wooduan")
             if os.path.isdir(wd_dir):
+                wd_root = Path(wd_dir).resolve()
                 for name in os.listdir(wd_dir):
                     if name.lower().startswith("old_microclient"):
-                        fp = os.path.join(wd_dir, name)
+                        fp = wd_root / name
                         try:
+                            # 不跟随目录联接或符号链接删除 Wooduan 目录外的内容。
+                            if fp.is_symlink() or fp.resolve().parent != wd_root:
+                                continue
                             shutil.rmtree(fp, ignore_errors=True)
                             if not os.path.exists(fp):
                                 summary["cache_removed"] += 1
@@ -1722,7 +1750,16 @@ def streamer_lobby_experiment(install=True):
     record = Path(DATA_ROOT) / "streamer_lobby_experiment.json"
     caption_record = streamer_config_path().with_name("microclient_streamer.json")
     if install:
-        result = lobby_streamer.install(P.PARAS, P.CACHE_DIR, record, streamer_config_path())
+        try:
+            result = lobby_streamer.install(P.PARAS, P.CACHE_DIR, record,
+                                            streamer_config_path())
+        except FileNotFoundError:
+            # 新安装目录的大厅缓存常在登录后才落盘。登录页回源时会按
+            # lobbyFileName 即时生成变体；微端标题栏仍可先行准备。
+            current = P.read_paras().get("lobbyFileName")
+            if not current or Path(P.CACHE_DIR, current).is_file():
+                raise
+            result = {"original": current, "variant": "", "pending": True}
         cfg = streamer_load_config()
         if cfg["enabled"] and cfg["lobby_overlay"]:
             microclient_streamer.install(P.GAME_DIR, caption_record,

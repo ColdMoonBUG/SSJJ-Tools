@@ -30,8 +30,6 @@ public class FakeBasicInfo { public FakePlayerData Current = new FakePlayerData(
 public class FakePlayer { public FakeBasicInfo basicInfo = new FakeBasicInfo(); }
 public class HpBarName { private bool _isFriendly; public HpBarName(bool friendly) => _isFriendly = friendly; }
 public class FakeHpBar { private readonly List<object> _updateList = new List<object>(); public FakeHpBar(bool friendly) => _updateList.Add(new HpBarName(friendly)); }
-public class FakeImage { public bool enabled { get; set; } = true; }
-public class FakeLoading { public FakeImage Back = new FakeImage(); public FakeImage RpgBack = new FakeImage(); }
 
 public static class Program
 {
@@ -81,9 +79,6 @@ public static class Program
         Invoke("HideTeammateName", new FakeHpBar(false), enemy, hp);
         Check(screenName.Text.enabled && worldName.Text.enabled, "enemy names preserved");
 
-        var loading = new FakeLoading();
-        Invoke("HideLoadingBackground", loading);
-        Check(!loading.Back.enabled && !loading.RpgBack.enabled, "both loading backgrounds hidden");
-        Console.WriteLine("VisualCleanse: site visuals, ally names and loading backgrounds OK");
+        Console.WriteLine("VisualCleanse: site visuals and ally names OK");
     }
 }

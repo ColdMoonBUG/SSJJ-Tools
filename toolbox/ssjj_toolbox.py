@@ -20,9 +20,11 @@ class _Null:
 
 
 def _fix_stdio():
-    if sys.stdout is None:
+    # A PyInstaller --noconsole child may expose a non-None stream backed by
+    # an invalid Windows handle. print(..., flush=True) then raises Errno 22.
+    if getattr(sys, "frozen", False) or sys.stdout is None:
         sys.stdout = _Null()
-    if sys.stderr is None:
+    if getattr(sys, "frozen", False) or sys.stderr is None:
         sys.stderr = _Null()
     if getattr(sys, "frozen", False):
         def hook(exc_type, exc, tb):
@@ -57,23 +59,21 @@ def _risk_inject_once(pid):
 
 
 def _install_quit_guard(app):
-    """退出兜底：1.5 秒后强制 os._exit，避免守护线程/Qt 子对象把退出拖死。
+    """退出兜底：后台收尾卡住时才强制退出。
 
     普通退出路径先跑完（窗口 close、事件循环返回、sys.exit），只有它卡住时
     这个看门线程才会真的开枪。
     """
+    shutdown_done = threading.Event()
+    app.ssjj_shutdown_event = shutdown_done
+
     def arm():
         def shoot():
-            # 先等收尾线程把「后台已全部停止」做完（最多 20 秒），再硬退。
+            # Event 可跨线程等待；不要从看门线程读取 Qt QObject 属性。
+            # 先等收尾线程最多 20 秒，再硬退。
             # 以前是固定 1.5 秒后 os._exit，正好把 shutdown_all 掐在半路：
             # 注入守护停了、风险模式停了，加速守护和 hosts 还原根本没跑到。
-            for _ in range(100):
-                try:
-                    if app.property("ssjj_shutdown_done"):
-                        break
-                except Exception:
-                    break
-                time.sleep(0.2)
+            shutdown_done.wait(timeout=20.0)
             try:
                 os._exit(0)
             except Exception:
@@ -217,8 +217,14 @@ $me = [int]$env:SSJJ_TOOLBOX_CLEANUP_ME
 $parent = [int]$env:SSJJ_TOOLBOX_CLEANUP_PARENT
 Get-CimInstance Win32_Process | Where-Object {
     $_.ProcessId -ne $me -and $_.ProcessId -ne $parent -and
-    $_.Name -match '^(生死狙击工具箱|生死工具箱|SSJJ-Toolbox)' -and
+    (
+        # 同名不同目录的旧版也要杀
+        $_.Name -match '^(生死狙击工具箱|生死工具箱|SSJJ-Toolbox)' -or
+        # 换了名字但放在同一个目录里的旧版
+        ($_.ExecutablePath -and [IO.Path]::GetDirectoryName($_.ExecutablePath).TrimEnd('\') -ieq $folder)
+    ) -and
     $_.Name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -and
+    # 只放过常驻加速守护；清理旧版本留下的独立大厅窗口。
     (-not $_.CommandLine -or $_.CommandLine -notmatch '--accel-daemon|--risk-inject')
 } | ForEach-Object {
     try {
@@ -240,10 +246,62 @@ Get-CimInstance Win32_Process | Where-Object {
         return []
 
 
+# 启动时暴力清理：把所有跟游戏相关的进程全部杀掉，再干净启动。
+# 顺序：先杀游戏侧（战斗端/微端/GameGuard），再杀遗留的工具箱实例。
+_FORCE_KILL_NAMES = (
+    "SSJJ_BattleClient_Unity.exe",
+    "MicroClient.exe",
+    "AirLobbyPreloader.exe",
+    "GameMon64.des",
+    "GameMon.des",
+    "npsc64.des",
+    "npsc.des",
+    "生死狙击工具箱.exe",
+    "生死工具箱.exe",
+    "SSJJ-Toolbox.exe",
+)
+
+
+def _force_kill_all(emit=None):
+    """暴力全杀：不等、不确认、不留活口。返回被杀掉的 [(pid, name), ...]。"""
+    import subprocess
+    killed = []
+    try:
+        names = ",".join("'%s'" % n for n in _FORCE_KILL_NAMES)
+        ps = (
+            "$names=@(" + names + ");"
+            "$me=[int]$env:SSJJ_KILL_ME;"
+            "Get-Process -ErrorAction SilentlyContinue | Where-Object {"
+            "  $names -contains ($_.ProcessName + '.exe') -or $names -contains $_.ProcessName"
+            "} | Where-Object { $_.Id -ne $me } | ForEach-Object {"
+            "  try { Stop-Process -Id $_.Id -Force -ErrorAction Stop;"
+            "        '{0}|{1}' -f $_.Id, $_.ProcessName } catch {}"
+            "}"
+        )
+        env = os.environ.copy()
+        env["SSJJ_KILL_ME"] = str(os.getpid())
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            capture_output=True, text=True, timeout=20, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        for line in out.splitlines():
+            line = line.strip()
+            if "|" in line:
+                pid, name = line.split("|", 1)
+                if pid.isdigit():
+                    killed.append((int(pid), name))
+    except Exception as exc:
+        if emit:
+            emit("[!] 暴力清理异常: %s" % exc)
+    if emit and killed:
+        emit("[*] 已强制结束 %d 个进程: %s" % (
+            len(killed), ", ".join("%s(%d)" % (n, p) for p, n in killed[:12])))
+    return killed
+
+
 def _ensure_single_instance():
-    """启动时自动清理同目录旧版，随后取得单实例锁。"""
+    """取得单实例锁；已有实例时提示用户自行关闭。"""
     global _SINGLETON_MUTEX
-    _kill_other_gui_instances()
     try:
         import ctypes
         from ctypes import wintypes
@@ -274,6 +332,9 @@ def _ensure_single_instance():
 def main():
     _fix_stdio()
     argv = sys.argv[1:]
+
+    if "--local-client-ui" in argv:
+        return 2  # The standalone lobby is no longer part of the toolbox.
 
     if "--selfcheck" in argv:
         sys.exit(_selfcheck())
