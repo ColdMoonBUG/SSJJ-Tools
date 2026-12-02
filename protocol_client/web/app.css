@@ -1,21 +1,18 @@
-/* ==========================================================================
-   4399 生死狙击 1:1 原版视觉复刻系统 (1024 x 650 等比缩放舞台)
-   还原原版暗钢蓝底色、金属描边、左侧人物+5背包、2x4红金武器卡、8v8+2观战房间大厅
-   ========================================================================== */
+/* 本地大厅：保留官服数据与操作，使用更清晰的桌面布局。 */
 
 :root {
-  --stage-w: 1024px;
-  --stage-h: 650px;
-  --bg-outer: #070b11;
-  --bg-deep: #121a25;
-  --bg-panel: #182230;
-  --border-metal: #334357;
-  --text-main: #e6edf7;
-  --text-dim: #9db0c7;
-  --text-gold: #f6d354;
+  --stage-w: 1152px;
+  --stage-h: 720px;
+  --bg-outer: #080b12;
+  --bg-deep: #0d1420;
+  --bg-panel: #151e2c;
+  --border-metal: #2c3a4e;
+  --text-main: #e9eff8;
+  --text-dim: #a7b6ca;
+  --text-gold: #f3c85c;
   --text-green: #58d66c;
   --text-cyan: #57c8ff;
-  --font-ui: "Microsoft YaHei", "Microsoft YaHei UI", "SimHei", sans-serif;
+  --font-ui: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --font-mono: Consolas, "Cascadia Code", monospace;
 }
 
@@ -28,7 +25,7 @@ html, body {
   background: var(--bg-outer);
   color: var(--text-main);
   font-family: var(--font-ui);
-  font-size: 12px;
+  font-size: 13px;
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
@@ -40,60 +37,64 @@ html, body {
   width: var(--stage-w);
   height: var(--stage-h);
   transform-origin: top left;
-  background:
-    linear-gradient(180deg, rgba(18, 26, 38, 0.82) 0%, rgba(12, 18, 28, 0.92) 100%),
-    url('/assets/ui/lobby_bg.png') center/cover no-repeat;
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.82);
-  border: 1px solid #2b3a4e;
+  background: #0d1420;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.58);
+  border: 1px solid #2b394b;
+  border-radius: 12px;
   overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
-/* ==================== 顶部导航栏 (38px) ==================== */
+/* 顶部导航 */
 .ssjj-topbar {
-  height: 38px;
+  height: 54px;
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  background: linear-gradient(180deg, #2b3544 0%, #1c2430 55%, #151c26 100%);
-  border-bottom: 1px solid #090e14;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  grid-template-columns: 166px repeat(6, minmax(0, 1fr));
+  background: #101824;
+  border-bottom: 1px solid #2b394b;
   flex-shrink: 0;
 }
 
+.app-brand { display: flex; align-items: center; gap: 10px; padding: 0 14px; min-width: 0; }
+.app-brand > span:last-child { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.app-brand strong { font-size: 14px; letter-spacing: .08em; color: #f7f9fc; white-space: nowrap; }
+.app-brand small { font-size: 9px; color: #93a6bf; white-space: nowrap; }
+.brand-mark { width: 30px; height: 30px; display: grid; place-items: center; flex-shrink: 0;
+  border-radius: 8px; background: #e7b94d; color: #151c26; font: 900 18px var(--font-mono); }
+
 .top-tab {
   border: none;
-  border-right: 1px solid rgba(9, 14, 20, 0.7);
-  border-left: 1px solid rgba(255, 255, 255, 0.05);
+  border-right: 0;
+  border-left: 0;
   background: transparent;
-  color: #cdd8e6;
+  color: #9eafc5;
   font-family: var(--font-ui);
   font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
+  font-weight: 600;
   cursor: pointer;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.88);
+  text-shadow: none;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
 .top-tab:hover {
-  background: linear-gradient(180deg, rgba(114, 145, 184, 0.28), rgba(61, 84, 114, 0.25));
+  background: #1b2636;
   color: #ffffff;
 }
 
-.top-tab.gold { color: #ffe249; }
+.top-tab.gold { color: #e9c778; }
 
 .top-tab.active {
-  background: linear-gradient(180deg, #627285 0%, #465567 52%, #394757 100%);
+  background: #1d2b3e;
   color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), inset 0 -2px 0 #7fb5ff;
+  box-shadow: inset 0 -3px 0 #e4b94e;
 }
 
 .top-tab.warehouse-tab.active {
-  background: linear-gradient(180deg, #ffe75a 0%, #e5b822 100%);
-  color: #1c1604;
-  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.45);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  background: #1d2b3e;
+  color: #fff;
+  text-shadow: none;
+  box-shadow: inset 0 -3px 0 #e4b94e;
 }
 
 /* ==================== 主体三栏 ==================== */
@@ -105,9 +106,9 @@ html, body {
 
 /* ==================== 左侧常驻人物与背包栏 (276px) ==================== */
 .left-dock {
-  width: 276px;
-  background: linear-gradient(180deg, #1b2535 0%, #152131 55%, #101824 100%);
-  border-right: 1px solid #0b1018;
+  width: 282px;
+  background: #121b29;
+  border-right: 1px solid #2b394b;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
@@ -801,3 +802,59 @@ html, body {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
 }
 .toast.err { border-color: #f87171; color: #fecaca; }
+
+/* Consistent surfaces and spacing across hall, rooms, and warehouse. */
+.player-banner { height: 60px; padding: 8px 12px; gap: 10px; background: #172235;
+  border-bottom: 1px solid #32445d; box-shadow: none; }
+.rank-crest { width: 40px; height: 40px; border-radius: 10px; box-shadow: none; }
+.player-name-line { font-size: 14px; text-shadow: none; }
+.player-rank-line { font-size: 11px; text-shadow: none; }
+.banner-emblem { border-radius: 8px; }
+.title-strip { margin: 8px 12px 0; height: 26px; border: 1px solid #594a2a;
+  border-radius: 6px; background: #2c261b; text-shadow: none; }
+.char-stage { min-height: 236px; background:
+  radial-gradient(ellipse at 50% 78%, rgba(54, 105, 159, .27), transparent 66%),
+  linear-gradient(180deg, #121d2d, #0e1724); }
+.char-pedestal { box-shadow: none; }
+.ssjj-btn-blue, .ssjj-btn-steel, .dock-action-btn, .btn-return, .btn-recharge,
+.wh-cat-btn, .wh-sub-btn, .ssjj-input, .ssjj-select { border-radius: 6px; text-shadow: none; }
+.ssjj-btn-blue { background: #285b85; }
+.ssjj-btn-steel, .dock-action-btn { background: #26374b; }
+.dock-bag-tabs, .dock-bottom-bar, .dock-action-row { background: #121b29; }
+.dock-weapon-cell, .wh-slot-card { border-radius: 7px; background: #172234; }
+.center-stage { background: #0e1623; }
+.currency-bar { height: 48px; padding: 0 16px; background: #121e2d; border-bottom: 1px solid #29394d; }
+.stage-content { padding: 14px 16px 18px; }
+.hall-poster-grid, .hall-col { gap: 14px; }
+.mode-poster { border-radius: 10px; border-color: #344459; padding: 16px;
+  align-items: flex-start; text-align: left; }
+.mode-poster::before { content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(0deg, rgba(8, 14, 24, .9), rgba(8, 14, 24, .05) 72%); }
+.mode-poster > * { z-index: 1; }
+.mode-poster:hover { box-shadow: 0 8px 26px rgba(0, 0, 0, .28); border-color: #e0b851; }
+.poster-title { font-size: 22px; letter-spacing: 0; color: #fff1ce; text-shadow: none; }
+.poster-sub { font-size: 11.5px; line-height: 1.5; color: #c5d4e6; text-shadow: none; }
+.poster-badge { border-radius: 5px; background: rgba(14, 22, 34, .84); }
+.wh-shell { gap: 12px; grid-template-columns: 210px minmax(0, 1fr); background: none; }
+.wh-left-bag { border-radius: 8px; background: #141e2d; padding: 8px; }
+.wh-top-cats { gap: 6px; margin-bottom: 7px; }
+.wh-sub-cats { gap: 5px; margin-bottom: 8px; }
+.wh-card-grid { gap: 8px; }
+.ssjj-weapon-card { border-radius: 8px; background: #1a2535; box-shadow: none; }
+.ssjj-weapon-card.rarity-epic, .ssjj-weapon-card.rarity-standard { background: #1a2535; }
+.card-title-name { text-shadow: none; }
+.wh-pager-bar, .ssjj-table-wrap, .room-header-box, .camp-panel, .observer-bar { border-radius: 8px; }
+.ssjj-table th { background: #1b2a3d; }
+.room-header-box, .camp-head { background: #1b2a3d; }
+.camp-slot { background: #1a2535; border-radius: 4px; }
+.right-rail { width: 82px; padding: 10px 6px 20px; gap: 6px;
+  background: #121b29; border-left: 1px solid #2b394b; }
+.rail-btn { border-radius: 8px; padding: 8px 2px; }
+.rail-btn:hover { background: #253448; border-color: #435875; }
+.rail-ico { font-size: 19px; }
+.perf-hud { right: 90px; bottom: 5px; }
+.modal-box { border-radius: 12px; background: #172235; border-color: #415673; }
+.toast { border-radius: 8px; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: #34465e; border-radius: 6px; }
+::-webkit-scrollbar-track { background: #111b29; }

@@ -4,21 +4,28 @@ from __future__ import annotations
 
 import unittest
 import threading
+import socket
 import io
 import json
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from protocol_client.amf3 import decode_apc, encode_apc
 from protocol_client.battle_bridge import (BattleLaunchConfig, encode_boot_config,
-                                           encode_launch_arg)
+                                           encode_launch_arg, encode_unity_proxy,
+                                           handle_battle_proxy_frame,
+                                           run_battle_proxy_relay)
 from protocol_client.catalog import OfficialCatalog
 from protocol_client.codec import (base62_decode, base62_encode, battle_apc,
-                                   battle_login_data, decode_fields, parse_battle_frame)
+                                   battle_login_data, decode_fields, field_bytes,
+                                   field_varint, parse_battle_frame)
 from protocol_client.lobby_probe import flashvars_from_page
 from protocol_client.session import LobbySession, _normalize_room_user, parse_hall_config_xml
-from protocol_client.ui_server import ClientState, main as ui_main, run_ui_server
+from protocol_client.ui_server import (ClientState, _acquire_account_instance,
+                                       _release_account_instance, main as ui_main,
+                                       run_ui_server)
 
 
 class ProtocolClientTests(unittest.TestCase):
@@ -41,6 +48,158 @@ class ProtocolClientTests(unittest.TestCase):
                          [1, 2, 3, 4, 200, 202])
         outer = battle_apc(2, login)
         self.assertEqual(parse_battle_frame(outer), (2, login))
+
+    def test_battle_room_lookup_uses_fake_lobby_proxy(self) -> None:
+        self.assertEqual(encode_unity_proxy("onGetRoomInfo", "sign", [b'{"roomId":12}']),
+                         battle_apc(23, bytes.fromhex(
+                             "080112047369676E1A0D6F6E476574526F6F6D496E666F"
+                             "220D7B22726F6F6D4964223A31327D")))
+        # This is the same UnityProxyData wire layout serialized by SSJJ.Contract.dll.
+        query = battle_apc(199, field_varint(1, 1) +
+                           field_bytes(2, "signed") + field_bytes(3, "getRoomInfo"))
+        room = {"channelName": "自由频道", "channelId": 82, "roomId": 514,
+                "roomName": "测试房间", "limitNumber": 18, "battleType": 0}
+        conn = MagicMock()
+        self.assertTrue(handle_battle_proxy_frame(conn, query, room, "signed"))
+        method, content = parse_battle_frame(conn.sendall.call_args.args[0])
+        self.assertEqual(method, 23)
+        fields = {f.number: f.value for f in decode_fields(content)}
+        self.assertEqual(fields[3], b"onGetRoomInfo")
+        self.assertEqual(json.loads(fields[4]), room)
+        conn.reset_mock()
+        self.assertFalse(handle_battle_proxy_frame(conn, query, room, "other-key"))
+        conn.sendall.assert_not_called()
+
+        # Tolerate forwarded UnityProxyData when BattleServer omits Key.
+        keyless_query = battle_apc(199, field_varint(1, 1) + field_bytes(3, "getRoomInfo"))
+        self.assertTrue(handle_battle_proxy_frame(conn, keyless_query, room, "signed"))
+
+        conn.reset_mock()
+        friend_query = battle_apc(199, field_varint(1, 1) +
+                                  field_bytes(3, "getFriendlyFlag") +
+                                  field_bytes(4, '{"Cid":1234,"PlayerName":"test"}'))
+        self.assertTrue(handle_battle_proxy_frame(conn, friend_query, room, "signed"))
+        method, content = parse_battle_frame(conn.sendall.call_args.args[0])
+        self.assertEqual(method, 23)
+        fields = {f.number: f.value for f in decode_fields(content)}
+        self.assertEqual(fields[3], b"onGetFriendlyFlag")
+        self.assertEqual(json.loads(fields[4]),
+                         {"Friendly": False, "Cid": 1234, "PlayerName": "test"})
+
+        fake, server = socket.socketpair()
+        stop = threading.Event()
+        worker = threading.Thread(target=run_battle_proxy_relay,
+                                  args=(fake, room, "signed", stop), daemon=True)
+        try:
+            server.settimeout(3)
+            worker.start()
+            server.sendall(query)
+            header = server.recv(4)
+            length = int.from_bytes(header, "big")
+            body = bytearray()
+            while len(body) < length:
+                body.extend(server.recv(length - len(body)))
+            method, content = parse_battle_frame(header + bytes(body))
+            self.assertEqual(method, 23)
+            self.assertEqual(json.loads(next(f.value for f in decode_fields(content)
+                                             if f.number == 4)), room)
+        finally:
+            stop.set()
+            fake.close()
+            server.close()
+            worker.join(timeout=2)
+
+    def test_launch_config_reads_kill_icons_from_official_setting_json(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.game_start_count = 0
+        session.vars = {"serverId": "5", "resurl": "http://example.invalid/s5/"}
+        session.hall_config = {"platform": "4399"}
+        session.user_id = 123
+        session.user_info = {
+            "userId": 456, "loginId": 9, "operatorId": 1,
+            "settingBean": {"otherSettingString": json.dumps({
+                "killIcon": ["ak47_legend_ct_default", "awm_legend_ct_headshotkill",
+                             "awm_legend_t_knife", "awm_legend_ct_awakekill"]})},
+        }
+        cfg = session.build_battle_launch_config({
+            "serverPort": 1810, "serverIp": "example.invalid", "roomId": 12345,
+            "characterId": 987, "timestamp": "123456", "passwordStr": "signed"})
+        self.assertEqual(cfg.self_kill_icons[0], "ak47_legend_ct_default")
+        self.assertEqual(cfg.self_kill_icons[1], "awm_legend_ct_headshotkill")
+        fields = {f.number: f.value for f in decode_fields(encode_boot_config(cfg))}
+        self.assertEqual([fields[i].decode() for i in (33, 34, 35, 36)],
+                         cfg.self_kill_icons)
+
+        session.user_info["settingBean"] = {}
+        fallback_cfg = session.build_battle_launch_config({
+            "serverPort": 1810, "serverIp": "example.invalid", "roomId": 12345,
+            "characterId": 987, "timestamp": "123456", "passwordStr": "signed"})
+        self.assertEqual(fallback_cfg.self_kill_icons,
+                         ["defaultkill", "headshot", "knifekill", "defaultkill"])
+
+    def test_closed_channel_is_forgotten_before_next_room_request(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.channel, peer = socket.socketpair()
+        session.current_channel_id = 82
+        session.joined_room = True
+        session.current_room = {"roomId": 1001}
+        session.room_users = [{"characterId": 1}]
+        session.pending_battle_ticket = {"roomId": 1001}
+        session.channel_rooms = {1001: {"roomId": 1001}}
+        try:
+            peer.close()
+            with patch("protocol_client.session.trace_protocol_event"):
+                self.assertEqual(session.poll_channel_events(timeout=0.1), [])
+            self.assertIsNone(session.channel)
+            self.assertIsNone(session.current_channel_id)
+            self.assertFalse(session.joined_room)
+            self.assertEqual(session.channel_rooms, {})
+            self.assertEqual(session.pending_battle_ticket, {"roomId": 1001})
+        finally:
+            if session.channel:
+                session.channel.close()
+
+    def test_room_list_reconnects_after_stale_channel_send(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.channel, peer = socket.socketpair()
+        session.current_channel_id = 82
+        session.channel_rooms = {}
+        session.joined_room = False
+        session.current_room = None
+        session.room_users = []
+        session.pending_battle_ticket = None
+        replacement, replacement_peer = socket.socketpair()
+        def reconnect(_channel_id):
+            if session.channel is None:
+                session.channel = replacement
+                session.current_channel_id = 82
+        try:
+            with patch.object(session, "ensure_channel", side_effect=reconnect), patch(
+                "protocol_client.session._send", side_effect=[OSError("closed"), None]
+            ) as send, patch(
+                "protocol_client.session._await", return_value={"parameters": [[]]}
+            ), patch("protocol_client.session.trace_protocol_event"):
+                self.assertEqual(session.list_channel_rooms(82), [])
+            self.assertEqual(send.call_count, 2)
+            self.assertIs(session.channel, replacement)
+        finally:
+            if session.channel:
+                session.channel.close()
+            peer.close()
+            replacement_peer.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows named mutex")
+    def test_local_client_rejects_second_session_for_same_account(self) -> None:
+        first = _acquire_account_instance("test-only-instance-lock")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "已经在运行"):
+                _acquire_account_instance("test-only-instance-lock")
+        finally:
+            _release_account_instance(first)
+        second = _acquire_account_instance("test-only-instance-lock")
+        _release_account_instance(second)
 
     def test_lobby_apc_and_duplicate_flashvars(self) -> None:
         payload = encode_apc("loginV3", ["hero", 1, "123", "sign", 1,

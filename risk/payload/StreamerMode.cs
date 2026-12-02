@@ -58,6 +58,7 @@ namespace SsjjRisk
         private static volatile string _fakeTeam = "";
         private static volatile int _fakeVipLevel = -1;
         private static volatile string _realLocalName = "";
+        private static volatile string _lastAppliedEntityName = "";
         private static string _realLocalServer = "";
         private static bool _realLocalServerCaptured;
         private static string _realLocalTeam = "";
@@ -327,20 +328,18 @@ namespace SsjjRisk
             string fake = _fakeName;
             bool active = _enabled && !string.IsNullOrEmpty(fake);
 
-            // 首次见到本机玩家真实昵称时缓存
-            if (!string.IsNullOrEmpty(curName) && string.IsNullOrEmpty(_realLocalName))
-            {
-                if (!active || !string.Equals(curName, fake, StringComparison.Ordinal))
-                    _realLocalName = curName;
-            }
-
             if (active)
             {
                 UpdateLocalServer(current, true);
-                if (!string.Equals(curName, fake, StringComparison.Ordinal))
+                string display = ScoreDisplayName(fake);
+                CaptureRealLocalName(curName, fake, display);
+                if (string.IsNullOrEmpty(_realLocalServer) && string.IsNullOrEmpty(_fakeServer))
+                    display = ScoreDisplayName(fake);
+                if (!string.Equals(curName, display, StringComparison.Ordinal))
                 {
-                    SetString(current, _pEntityPlayerName, fake);
+                    SetString(current, _pEntityPlayerName, display);
                 }
+                _lastAppliedEntityName = display;
                 // 计分信息可能早于本机玩家 ID 到达；在本机实体更新时补一次已有条目。
                 // 在游戏线程执行并节流，避免后台线程并发访问游戏集合。
                 int now = Environment.TickCount;
@@ -354,12 +353,17 @@ namespace SsjjRisk
                 }
                 EnsureVipLevelSynced(fake);
             }
-            else if (!string.IsNullOrEmpty(_realLocalName) &&
-                     !string.Equals(curName, _realLocalName, StringComparison.Ordinal))
+            else
             {
-                SetString(current, _pEntityPlayerName, _realLocalName);
+                CaptureRealLocalName(curName, fake, "");
+                if (!string.IsNullOrEmpty(_realLocalName) &&
+                    !string.Equals(curName, _realLocalName, StringComparison.Ordinal))
+                {
+                    SetString(current, _pEntityPlayerName, _realLocalName);
+                }
+                _lastAppliedEntityName = "";
+                UpdateLocalServer(current, false);
             }
-            if (!active) UpdateLocalServer(current, false);
         }
 
         // ------------------------------------------------------------------ Hook 2: AllKillInfoDataHandler.Handle
@@ -503,13 +507,10 @@ namespace SsjjRisk
                 if (nameSpec)
                 {
                     string origName = GetString(item, _pOneKillName);
-                    if (string.IsNullOrEmpty(_realLocalName) &&
-                        !string.IsNullOrEmpty(origName) &&
-                        !string.Equals(origName, fake, StringComparison.Ordinal))
-                    {
-                        _realLocalName = origName;
-                    }
-                    SetString(item, _pOneKillName, ScoreDisplayName(fake));
+                    string display = ScoreDisplayName(fake);
+                    CaptureRealLocalName(origName, fake, display);
+                    display = ScoreDisplayName(fake);
+                    SetString(item, _pOneKillName, display);
                 }
                 if (_pOneKillTeamName != null &&
                     (_pOneKillTeamNameSpec == null || GetBool(item, _pOneKillTeamNameSpec)))
@@ -632,9 +633,23 @@ namespace SsjjRisk
                 string fake = _fakeName;
                 string real = _realLocalName;
                 if (string.IsNullOrEmpty(fake) || string.IsNullOrEmpty(real)) return xml;
-                if (string.Equals(real, fake, StringComparison.Ordinal)) return xml;
-                if (xml.IndexOf(real, StringComparison.Ordinal) >= 0)
-                    return xml.Replace(real, fake);
+                string display = ScoreDisplayName(fake);
+                string replacement = ExtractLeadingServerTag(real).Length > 0 ? display : fake;
+                if (!string.Equals(real, replacement, StringComparison.Ordinal) &&
+                    xml.IndexOf(real, StringComparison.Ordinal) >= 0)
+                {
+                    xml = xml.Replace(real, replacement);
+                }
+                string bareReal = StripLeadingServerTag(real);
+                if (!string.IsNullOrEmpty(bareReal) &&
+                    !string.Equals(bareReal, real, StringComparison.Ordinal) &&
+                    !string.Equals(bareReal, fake, StringComparison.Ordinal) &&
+                    display.IndexOf(bareReal, StringComparison.Ordinal) < 0 &&
+                    xml.IndexOf(bareReal, StringComparison.Ordinal) >= 0)
+                {
+                    xml = xml.Replace(bareReal, fake);
+                }
+                return xml;
             }
             catch { }
             return xml;
@@ -682,40 +697,38 @@ namespace SsjjRisk
                 if (localId > 0)
                 {
                     int killerId = GetInt(killData, _pKillPlayerId);
+                    int beKillerId = GetInt(killData, _pBeKillPlayerId);
+                    if (killerId == localId || beKillerId == localId)
+                    {
+                        SyncLocalEntityPlayerName(fake);
+                        display = ScoreDisplayName(fake);
+                    }
+
                     if (killerId == localId && _pKillPlayerName != null)
                     {
                         string orig = GetString(killData, _pKillPlayerName);
-                        if (string.IsNullOrEmpty(_realLocalName) &&
-                            !string.IsNullOrEmpty(orig) &&
-                            !string.Equals(orig, fake, StringComparison.Ordinal) &&
-                            !string.Equals(orig, display, StringComparison.Ordinal))
-                        {
-                            _realLocalName = orig;
-                        }
+                        CaptureRealLocalName(orig, fake, display);
+                        display = ScoreDisplayName(fake);
                         SetString(killData, _pKillPlayerName, display);
                     }
 
-                    int beKillerId = GetInt(killData, _pBeKillPlayerId);
                     if (beKillerId == localId && _pBeKillPlayerName != null)
                     {
                         string orig = GetString(killData, _pBeKillPlayerName);
-                        if (string.IsNullOrEmpty(_realLocalName) &&
-                            !string.IsNullOrEmpty(orig) &&
-                            !string.Equals(orig, fake, StringComparison.Ordinal) &&
-                            !string.Equals(orig, display, StringComparison.Ordinal))
-                        {
-                            _realLocalName = orig;
-                        }
+                        CaptureRealLocalName(orig, fake, display);
+                        display = ScoreDisplayName(fake);
                         SetString(killData, _pBeKillPlayerName, display);
+                        // 确保 StrokeAnalysisModel.SetInfoList 读取的 Get_uiMyPlayer_PlayerName()
+                        // 与 BeKillPlayerName 完全一致，避免死亡面板保留预制体占位符 Robot9527。
+                        SyncLocalEntityPlayerName(fake);
                     }
                 }
 
-                string real = _realLocalName;
-                if (!string.IsNullOrEmpty(real) && _pConnectPlayerName != null)
+                if (_pConnectPlayerName != null)
                 {
                     string conn = GetString(killData, _pConnectPlayerName);
-                    if (!string.IsNullOrEmpty(conn) && string.Equals(conn, real, StringComparison.Ordinal))
-                        SetString(killData, _pConnectPlayerName, display);
+                    if (IsLocalRealNameVariant(conn))
+                        SetString(killData, _pConnectPlayerName, ScoreDisplayName(fake));
                 }
             }
             catch { }
@@ -731,10 +744,11 @@ namespace SsjjRisk
                 if (!_enabled) return origName;
                 string fake = _fakeName;
                 if (string.IsNullOrEmpty(fake)) return origName;
-                string real = _realLocalName;
+                string display = ScoreDisplayName(fake);
                 if (string.Equals(origName, fake, StringComparison.Ordinal) ||
-                    (!string.IsNullOrEmpty(real) && string.Equals(origName, real, StringComparison.Ordinal)))
-                    return ScoreDisplayName(fake);
+                    string.Equals(origName, display, StringComparison.Ordinal) ||
+                    IsLocalRealNameVariant(origName))
+                    return display;
             }
             catch { }
             return origName;
@@ -837,40 +851,37 @@ namespace SsjjRisk
                 RestoreInMemoryNames();
         }
 
+        private static void SyncLocalEntityPlayerName(string fakeName)
+        {
+            if (string.IsNullOrEmpty(fakeName)) return;
+            EnsureContextsReflection();
+            object myPlayer = GetMyPlayerEntity();
+            if (myPlayer == null) return;
+            ResolvePlayerMembers(myPlayer.GetType());
+            if (_pBasicInfo == null) return;
+            object basic = _pBasicInfo.GetValue(myPlayer, null);
+            object cur = GetBasicCurrent(basic);
+            if (cur == null) return;
+            EnsureEntityDataMembers(cur.GetType());
+            UpdateLocalServer(cur, true);
+            if (_pEntityPlayerName == null) return;
+            string orig = GetString(cur, _pEntityPlayerName);
+            string display = ScoreDisplayName(fakeName);
+            CaptureRealLocalName(orig, fakeName, display);
+            if (string.IsNullOrEmpty(_realLocalServer) && string.IsNullOrEmpty(_fakeServer))
+                display = ScoreDisplayName(fakeName);
+            if (!string.Equals(orig, display, StringComparison.Ordinal))
+                SetString(cur, _pEntityPlayerName, display);
+            _lastAppliedEntityName = display;
+        }
+
         private static void ApplyInMemoryNames(string fakeName)
         {
             if (string.IsNullOrEmpty(fakeName)) return;
             try
             {
-                EnsureContextsReflection();
-
-                // 1. 立即同步 myPlayerEntity.basicInfo.Current.PlayerName
-                object myPlayer = GetMyPlayerEntity();
-                if (myPlayer != null)
-                {
-                    ResolvePlayerMembers(myPlayer.GetType());
-                    if (_pBasicInfo != null)
-                    {
-                        object basic = _pBasicInfo.GetValue(myPlayer, null);
-                        object cur = GetBasicCurrent(basic);
-                        if (cur != null)
-                        {
-                            EnsureEntityDataMembers(cur.GetType());
-                            UpdateLocalServer(cur, true);
-                            if (_pEntityPlayerName != null)
-                            {
-                                string orig = GetString(cur, _pEntityPlayerName);
-                                if (string.IsNullOrEmpty(_realLocalName) &&
-                                    !string.IsNullOrEmpty(orig) &&
-                                    !string.Equals(orig, fakeName, StringComparison.Ordinal))
-                                {
-                                    _realLocalName = orig;
-                                }
-                                SetString(cur, _pEntityPlayerName, fakeName);
-                            }
-                        }
-                    }
-                }
+                // 1. 立即同步 myPlayerEntity.basicInfo.Current.PlayerName（含区服前缀）
+                SyncLocalEntityPlayerName(fakeName);
 
                 // 2. 立即同步 battleRoom.playerInfo.All 中本机项 + VipLevels
                 UpdateBattleRoomScoreName(fakeName);
@@ -903,6 +914,7 @@ namespace SsjjRisk
                         }
                     }
                 }
+                _lastAppliedEntityName = "";
 
                 if (!string.IsNullOrEmpty(real)) UpdateBattleRoomScoreName(real);
                 else UpdateBattleRoomTeamName();
@@ -964,9 +976,51 @@ namespace SsjjRisk
             if (!_enabled || !string.Equals(name, _fakeName, StringComparison.Ordinal))
                 return name;
             string server = !string.IsNullOrEmpty(_fakeServer) ? _fakeServer : _realLocalServer;
+            if (string.IsNullOrEmpty(server))
+                server = ExtractLeadingServerTag(_realLocalName);
             if (string.IsNullOrEmpty(server)) return name;
             server = ShortServerName(server);
             return server.Length == 0 ? name : "[" + server + "]" + name;
+        }
+
+        private static string ExtractLeadingServerTag(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value[0] != '[') return "";
+            int end = value.IndexOf(']');
+            if (end <= 1 || end > 5) return "";
+            string shortTag = ShortServerName(value.Substring(1, end - 1));
+            return shortTag.Length == 0 ? "" : "[" + shortTag + "]";
+        }
+
+        private static string StripLeadingServerTag(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value[0] != '[') return value ?? "";
+            int end = value.IndexOf(']');
+            if (end <= 1 || end > 5) return value;
+            string shortTag = ShortServerName(value.Substring(1, end - 1));
+            return shortTag.Length == 0 ? value : value.Substring(end + 1);
+        }
+
+        private static void CaptureRealLocalName(string candidate, string fake, string display)
+        {
+            if (!string.IsNullOrEmpty(_realLocalName) || string.IsNullOrEmpty(candidate))
+                return;
+            if (string.Equals(candidate, fake, StringComparison.Ordinal) ||
+                string.Equals(candidate, display, StringComparison.Ordinal) ||
+                string.Equals(candidate, _lastAppliedEntityName, StringComparison.Ordinal))
+                return;
+            _realLocalName = candidate;
+        }
+
+        private static bool IsLocalRealNameVariant(string candidate)
+        {
+            string real = _realLocalName;
+            if (string.IsNullOrEmpty(real) || string.IsNullOrEmpty(candidate)) return false;
+            if (string.Equals(candidate, real, StringComparison.Ordinal)) return true;
+            string bareReal = StripLeadingServerTag(real);
+            return !string.IsNullOrEmpty(bareReal) &&
+                   !string.Equals(bareReal, real, StringComparison.Ordinal) &&
+                   string.Equals(candidate, bareReal, StringComparison.Ordinal);
         }
 
         private static string ShortServerName(string value)
@@ -1043,10 +1097,17 @@ namespace SsjjRisk
                 if (!string.Equals(shown, fake, StringComparison.Ordinal))
                     SetString(current, _pEntityDName, fake);
             }
-            else if (_realLocalServerCaptured &&
-                     !string.Equals(shown, _realLocalServer, StringComparison.Ordinal))
+            else
             {
-                SetString(current, _pEntityDName, _realLocalServer);
+                if (!_realLocalServerCaptured)
+                {
+                    _realLocalServer = shown;
+                    _realLocalServerCaptured = true;
+                }
+                else if (!string.Equals(shown, _realLocalServer, StringComparison.Ordinal))
+                {
+                    SetString(current, _pEntityDName, _realLocalServer);
+                }
             }
         }
 
@@ -1071,7 +1132,12 @@ namespace SsjjRisk
 
                 int lv;
                 int wanted = _fakeVipLevel;
-                if (wanted < 0 && !vips.TryGetValue(real, out wanted)) return;
+                if (wanted < 0 && !vips.TryGetValue(real, out wanted))
+                {
+                    string bareReal = StripLeadingServerTag(real);
+                    if (string.IsNullOrEmpty(bareReal) || !vips.TryGetValue(bareReal, out wanted))
+                        return;
+                }
                 if (!vips.TryGetValue(fakeName, out lv) || lv != wanted)
                 {
                     vips[fakeName] = wanted;

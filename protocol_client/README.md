@@ -4,6 +4,8 @@
 
 工具箱源码运行可使用 `python -m protocol_client.ui_server --auto-login-profile --sid 5`。仅查看本机抓包快照时可用 `python -m protocol_client.ui_server --replay-capture`，此模式不会连接官服或修改装备。工具箱打包版通过 `--local-client-ui` 子进程入口运行；工具箱中的账号、密码、区服经子进程标准输入传入，登录成功后才打开大厅。凭据不写入命令行；登录失败会直接在工具箱显示原因。
 
+同一账号只允许一个新版本地大厅实例。`%LOCALAPPDATA%/ssjj-toolbox/local_client_protocol.log` 记录大厅与 Stage-1 连接事件，不含原始回包或登录凭据；进局断线时可将其与战斗端 `debug.log` 的时间对齐。
+
 武器槽位来自随包的 `weapon_slots.json`，它由 `_work/all_weapons.json` 的物品 ID/代码名与 `SSJJ-Server/Data/Tables/Weapon.json` 的 `Weapon.Name/WeaponType` 对齐生成；重建命令是 `python -m protocol_client.generate_weapon_slots D:/code/sjsf`。旧大厅导出的 `categoryName` 是商店分组，不能用来判断背包槽位。
 
 仓库品质来自随包的 `weapon_speciality.json`，从官服大厅 `GameData` 导出的 `_work/all_weapons.json` 的 `weaponType` 生成，重建命令是 `python -m protocol_client.generate_weapon_speciality D:/code/sjsf`。筛选顺序和数值按官服 `WeaponStorageListMediator.as`：传说品质(8)、黄金（NEW）(6)、黄金品质(2)、英雄品质(1)、卓越品质(3)、其它品质(0/4/5/7/9)。

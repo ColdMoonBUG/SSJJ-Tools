@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import socket
 import struct
 import subprocess
+import select
+import threading
 from typing import Any
 
 from .codec import (
@@ -18,6 +21,7 @@ from .codec import (
     decode_fields,
     field_bytes,
     field_varint,
+    parse_battle_frame,
 )
 
 
@@ -38,6 +42,21 @@ DEFAULT_GAME_START_JSON = json.dumps(
     },
     separators=(",", ":"),
 )
+
+
+def trace_protocol_event(event: str) -> None:
+    """Record protocol state without account names, tickets, keys or payload bodies."""
+    try:
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        folder = root / "ssjj-toolbox"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "local_client_protocol.log"
+        if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
+            path.replace(folder / "local_client_protocol.previous.log")
+        with path.open("a", encoding="utf-8") as log:
+            log.write(f"{datetime.now():%Y-%m-%d %H:%M:%S.%f} {event}\n")
+    except OSError:
+        pass
 
 
 @dataclass
@@ -232,26 +251,38 @@ def pre_handshake_battle_server(
     frame = battle_apc(2, payload)
     sock: socket.socket | None = None
     try:
+        trace_protocol_event("stage1 connect")
         sock = socket.create_connection(
             (cfg.battle_server_ip, int(cfg.battle_server_tcp_port)),
             timeout=timeout,
         )
         sock.settimeout(timeout)
         sock.sendall(frame)
-        # Read reply frame: 4B big-endian len + APC protobuf (1=methodId, 2=content)
-        hdr = _recv_exact(sock, 4)
-        body_len = struct.unpack(">I", hdr)[0]
-        if 0 < body_len <= 65536:
+        # Read reply frames: 4B big-endian len + APC protobuf (1=methodId, 2=content).
+        # BattleServer sends method 1000 (ConnectionID) first and method 1 (CallBackLoginData) second.
+        for attempt in range(4):
+            if attempt > 0:
+                readable, _, _ = select.select([sock], [], [], min(timeout, 0.8))
+                if not readable:
+                    break
+            hdr = _recv_exact(sock, 4)
+            body_len = struct.unpack(">I", hdr)[0]
+            if not 0 < body_len <= 65536:
+                break
             body = _recv_exact(sock, body_len)
             apc_fields = decode_fields(body)
             method_id = next((f.value for f in apc_fields if f.number == 1), None)
+            trace_protocol_event(f"stage1 recv method={method_id}")
             content = next((f.value for f in apc_fields if f.number == 2 and isinstance(f.value, bytes)), b"")
             if method_id == 1:
                 inner = decode_fields(content) if content else []
                 res_ok = any(f.number == 1 and f.value == 1 for f in inner)
+                trace_protocol_event(f"stage1 login_ok={res_ok}")
                 return sock, res_ok, f"Stage-1 CallBackLoginData res={res_ok}"
-        return sock, True, "Stage-1 sent"
+        trace_protocol_event("stage1 login_reply_missing")
+        return sock, False, "Stage-1 login reply missing"
     except Exception as exc:
+        trace_protocol_event(f"stage1 error={type(exc).__name__}")
         if sock:
             try:
                 sock.close()
@@ -268,6 +299,82 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
             raise ConnectionError("battle server closed Stage-1 socket")
         buf.extend(chunk)
     return bytes(buf)
+
+
+def encode_unity_proxy(func: str, key: str, params: list[bytes] | None = None) -> bytes:
+    """NetData.UnityProxyData: Type=1 (CALLMSG), Key, Func, repeated Params."""
+    payload = bytearray(field_varint(1, 1))
+    payload += field_bytes(2, key)
+    payload += field_bytes(3, func)
+    for param in params or []:
+        payload += field_bytes(4, param)
+    return battle_apc(23, bytes(payload))
+
+
+def handle_battle_proxy_frame(sock: socket.socket, frame: bytes,
+                              room_info: dict[str, Any], key: str) -> bool:
+    """Answer Unity lookups normally handled by the official Flash lobby."""
+    method, content = parse_battle_frame(frame)
+    if method != 199:
+        return False
+    fields = decode_fields(content)
+    values = {f.number: f.value for f in fields if f.number in (1, 2, 3, 4)}
+    func = values.get(3, b"")
+    req_key = values.get(2, b"")
+    if values.get(1) != 1:
+        return False
+    if key and req_key and req_key != key.encode("utf-8"):
+        return False
+    if func == b"getRoomInfo":
+        response = json.dumps(room_info, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        sock.sendall(encode_unity_proxy("onGetRoomInfo", key, [response]))
+        return True
+    if func == b"getFriendlyFlag" and isinstance(values.get(4), bytes):
+        try:
+            request = json.loads(values[4])
+            cid = int(request["Cid"])
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return False
+        # The standalone lobby has no verified social relationship cache yet.
+        # The official Flash command returns false for an unknown relationship.
+        response = json.dumps({"Friendly": False, "Cid": cid,
+                               "PlayerName": request.get("PlayerName", "")},
+                              ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        sock.sendall(encode_unity_proxy("onGetFriendlyFlag", key, [response]))
+        return True
+    return False
+
+
+def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
+                           key: str, stop: threading.Event) -> None:
+    """Keep the Fake lobby socket responsive while the official battle exe runs."""
+    started = datetime.now()
+    trace_protocol_event("stage1 relay_start")
+    try:
+        sock.settimeout(15.0)
+        while not stop.is_set():
+            readable, _, _ = select.select([sock], [], [], 1.0)
+            if not readable:
+                continue
+            hdr = _recv_exact(sock, 4)
+            length = struct.unpack(">I", hdr)[0]
+            if not 0 < length <= 4 * 1024 * 1024:
+                break
+            frame = hdr + _recv_exact(sock, length)
+            method, content = parse_battle_frame(frame)
+            handled = handle_battle_proxy_frame(sock, frame, room_info, key)
+            if method == 199:
+                func = next((f.value for f in decode_fields(content) if f.number == 3), b"")
+                known = func.decode("ascii", "ignore") if func in (
+                    b"getRoomInfo", b"getFriendlyFlag", b"LoginSucc",
+                    b"setBattleRaceType", b"getConfig") else "other"
+                trace_protocol_event(f"stage1 proxy={known} handled={handled}")
+            else:
+                trace_protocol_event(f"stage1 recv method={method}")
+    except (OSError, ConnectionError, ValueError) as exc:
+        trace_protocol_event(f"stage1 relay_error={type(exc).__name__}")
+    finally:
+        trace_protocol_event(f"stage1 relay_end elapsed_s={int((datetime.now() - started).total_seconds())} stop_requested={stop.is_set()}")
 
 
 def build_unity_command(exe: Path, cfg: BattleLaunchConfig, use_d3d11: bool = True) -> list[str]:

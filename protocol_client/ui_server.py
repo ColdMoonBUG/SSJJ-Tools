@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -19,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import webbrowser
 
 from .amf3 import decode_apc
-from .battle_bridge import find_unity_battle_exe
+from .battle_bridge import find_unity_battle_exe, trace_protocol_event
 from .catalog import OfficialCatalog, RACE_MODE_TABS
 from .lobby_probe import CAPTURES
 from .login_probe import quick_login
@@ -27,6 +29,29 @@ from .session import LobbyError, LobbySession, fetch_lobby_page
 
 
 WEB_DIR = Path(__file__).parent / "web"
+
+
+def _acquire_account_instance(username: str) -> int | None:
+    """Keep one live local lobby session per account on this Windows desktop."""
+    if os.name != "nt" or not username:
+        return None
+    digest = hashlib.sha256(username.strip().lower().encode("utf-8")).hexdigest()[:24]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateMutexW
+    create.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+    create.restype = ctypes.c_void_p
+    handle = create(None, 0, f"Local\\SSJJLocalClient-{digest}")
+    if not handle:
+        raise OSError(ctypes.get_last_error(), "无法创建本地客户端实例锁")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+        raise LobbyError("此账号的本地客户端已经在运行，请关闭旧窗口后重试")
+    return handle
+
+
+def _release_account_instance(handle: int | None) -> None:
+    if handle is not None:
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(ctypes.c_void_p(handle))
 
 
 class ClientState:
@@ -74,13 +99,13 @@ class ClientState:
                 sess.send_heartbeat()
                 if sess.channel:
                     sess.poll_channel_events(timeout=0.04)
-                    with sess.lock:
-                        ticket = sess.pending_battle_ticket
-                        sess.pending_battle_ticket = None
-                    if ticket:
-                        self._trigger_battle_launch(sess, ticket)
-            except Exception:
-                pass
+                with sess.lock:
+                    ticket = sess.pending_battle_ticket
+                    sess.pending_battle_ticket = None
+                if ticket:
+                    self._trigger_battle_launch(sess, ticket)
+            except Exception as exc:
+                trace_protocol_event(f"lobby background_error={type(exc).__name__}")
 
     def _trigger_battle_launch(self, sess: LobbySession, ticket: dict[str, Any]) -> dict[str, Any]:
         tkey = f"{ticket.get('roomId')}:{ticket.get('timestamp')}:{ticket.get('serverPort')}"
@@ -515,7 +540,7 @@ def open_desktop_window(url: str) -> None:
     for cand in candidates:
         if cand and os.path.isfile(cand):
             try:
-                subprocess.Popen([cand, f"--app={url}", "--window-size=1152,748"])
+                subprocess.Popen([cand, f"--app={url}", "--window-size=1280,820"])
                 return
             except OSError:
                 continue
@@ -532,6 +557,14 @@ def run_ui_server(
     initial_login: dict[str, Any] | None = None,
     status_file: str = "",
 ) -> int:
+    account_handle: int | None = None
+    if initial_login or auto_login_profile:
+        username = (initial_login or quick_login.load_profile() or {}).get("username")
+        try:
+            account_handle = _acquire_account_instance(str(username or ""))
+        except (OSError, LobbyError) as exc:
+            _write_startup_status(status_file, {"ok": False, "error": str(exc)})
+            return 1
     state = ClientState(replay_capture=replay_capture)
     try:
         if initial_login:
@@ -548,6 +581,7 @@ def run_ui_server(
         server = ThreadingHTTPServer((host, port), make_handler(state))
     except Exception as exc:
         state.close()
+        _release_account_instance(account_handle)
         _write_startup_status(status_file, {"ok": False, "error": str(exc)})
         return 1
     actual_port = server.server_address[1]
@@ -570,6 +604,7 @@ def run_ui_server(
     finally:
         server.server_close()
         state.close()
+        _release_account_instance(account_handle)
     return 0
 
 

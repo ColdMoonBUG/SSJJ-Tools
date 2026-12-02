@@ -20,6 +20,8 @@ from .battle_bridge import (
     BattleLaunchConfig,
     launch_unity_battle,
     pre_handshake_battle_server,
+    run_battle_proxy_relay,
+    trace_protocol_event,
 )
 from .lobby_probe import CAPTURES, endpoints, flashvars_from_page, read_packet
 from .login_probe import quick_login
@@ -111,6 +113,7 @@ class LobbySession:
         self.main: socket.socket | None = None
         self.channel: socket.socket | None = None
         self.battle_pre_sock: socket.socket | None = None
+        self._battle_pre_stop: threading.Event | None = None
         self.token = ""
         self.channels: dict[int, dict] = {}
         self.user_id: int | None = None
@@ -145,6 +148,8 @@ class LobbySession:
 
     def close(self) -> None:
         with self.lock:
+            if self._battle_pre_stop:
+                self._battle_pre_stop.set()
             if self.joined_room and self.channel:
                 try:
                     _send(self.channel, "leaveRoom", [])
@@ -161,6 +166,7 @@ class LobbySession:
             self.token = ""
             self.current_room = None
             self.room_users = []
+            self.pending_battle_ticket = None
             self.current_channel_id = None
             self.channel_rooms.clear()
 
@@ -218,8 +224,17 @@ class LobbySession:
                 if conn:
                     try:
                         _send(conn, "heartBeat", [])
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        target = "channel" if conn is self.channel else "main"
+                        trace_protocol_event(f"lobby heartbeat_error target={target} type={type(exc).__name__}")
+                        if conn is self.channel:
+                            self._drop_channel("heartbeat_error")
+                        else:
+                            try:
+                                self.main.close()
+                            except OSError:
+                                pass
+                            self.main = None
 
     def refresh_user_data(self) -> dict[str, Any]:
         with self.lock:
@@ -394,6 +409,21 @@ class LobbySession:
                 conn.close()
                 raise
 
+    def _drop_channel(self, reason: str) -> None:
+        """Forget a closed channel socket so the next room request can reconnect."""
+        trace_protocol_event(f"lobby channel_drop={reason}")
+        if self.channel:
+            try:
+                self.channel.close()
+            except OSError:
+                pass
+        self.channel = None
+        self.current_channel_id = None
+        self.joined_room = False
+        self.current_room = None
+        self.room_users = []
+        self.channel_rooms.clear()
+
     def pick_default_channel_id(self) -> int:
         if not self.channels:
             self.get_channels()
@@ -415,15 +445,22 @@ class LobbySession:
         """Enter channel and fetch full live room list via official roomList -> callBackShowRoomList."""
         with self.lock:
             cid = int(channel_id) if channel_id else (self.current_channel_id or self.pick_default_channel_id())
-            self.ensure_channel(cid)
-            assert self.channel is not None
-            _send(self.channel, "roomList", [])
-            reply = _await(
-                self.channel,
-                {"callBackShowRoomList"},
-                limit=48,
-                on_other=self._handle_channel_push,
-            )
+            for attempt in range(2):
+                self.ensure_channel(cid)
+                assert self.channel is not None
+                try:
+                    _send(self.channel, "roomList", [])
+                    reply = _await(
+                        self.channel,
+                        {"callBackShowRoomList"},
+                        limit=48,
+                        on_other=self._handle_channel_push,
+                    )
+                    break
+                except (OSError, LobbyError) as exc:
+                    self._drop_channel(type(exc).__name__)
+                    if attempt:
+                        raise
             params = reply.get("parameters") or []
             raw = params[0] if params else []
             rows = _extract_dict_list(raw)
@@ -617,7 +654,8 @@ class LobbySession:
             for _ in range(24):
                 try:
                     readable, _, _ = select.select([self.channel], [], [], timeout)
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    self._drop_channel(type(exc).__name__)
                     break
                 if not readable:
                     break
@@ -625,7 +663,10 @@ class LobbySession:
                 try:
                     self.channel.settimeout(2.0)
                     msg = decode_apc(read_packet(self.channel))
-                except (OSError, ValueError, TimeoutError):
+                except TimeoutError:
+                    break
+                except (OSError, ValueError) as exc:
+                    self._drop_channel(type(exc).__name__)
                     break
                 finally:
                     if self.channel:
@@ -769,12 +810,34 @@ class LobbySession:
         if not isinstance(setting, dict):
             setting = {}
         win_mode = str(setting.get("unityWindowModelValue") or "borderless").strip() or "borderless"
+        other_setting: dict[str, Any] = {}
+        try:
+            parsed_other = json.loads(setting.get("otherSettingString") or "{}")
+            if isinstance(parsed_other, dict):
+                other_setting = parsed_other
+        except (TypeError, ValueError, AttributeError):
+            other_setting = {}
+
+        default_kill_icons = ["defaultkill", "headshot", "knifekill", "defaultkill"]
         kill_icons_raw = setting.get("killIcon")
+        if not isinstance(kill_icons_raw, list):
+            kill_icons_raw = other_setting.get("killIcon")
         kill_icons = (
-            [str(x) for x in kill_icons_raw[:4]]
+            [str(x or fallback) for x, fallback in zip(kill_icons_raw[:4], default_kill_icons)]
             if isinstance(kill_icons_raw, list) and len(kill_icons_raw) >= 4
-            else []
+            else list(default_kill_icons)
         )
+
+        pvp_effect_type = (0 if bool(other_setting["pvpEfectType"]) else 1) if "pvpEfectType" in other_setting else 0
+        pve_effect_type = (0 if bool(other_setting["pveEfectType"]) else 1) if "pveEfectType" in other_setting else 1
+        try:
+            pvp_effect_color = int(other_setting.get("pvpEfectColor") or 0)
+        except (TypeError, ValueError):
+            pvp_effect_color = 0
+        try:
+            pve_effect_color = int(other_setting.get("pveEfectColor") or 0)
+        except (TypeError, ValueError):
+            pve_effect_color = 0
 
         return BattleLaunchConfig(
             resource_base=str(self.vars.get("resurl") or ""),
@@ -796,6 +859,10 @@ class LobbySession:
             speech_control_close=True,
             hall_mode_rule_id=1,
             effect_is_open=True,
+            pvp_effect_type=pvp_effect_type,
+            pvp_effect_color=pvp_effect_color,
+            pve_effect_type=pve_effect_type,
+            pve_effect_color=pve_effect_color,
             self_kill_icons=kill_icons,
             game_start_json_attribute=DEFAULT_GAME_START_JSON,
         )
@@ -807,9 +874,13 @@ class LobbySession:
         if not dry_run:
             try:
                 micro_json = self.request_battle_token(battle_flag=1)
-            except Exception:
+                trace_protocol_event(f"lobby battle_token_present={bool(micro_json)}")
+            except Exception as exc:
+                trace_protocol_event(f"lobby battle_token_error={type(exc).__name__}")
                 micro_json = ""
             if self.battle_pre_sock:
+                if self._battle_pre_stop:
+                    self._battle_pre_stop.set()
                 try:
                     self.battle_pre_sock.close()
                 except OSError:
@@ -817,6 +888,29 @@ class LobbySession:
                 self.battle_pre_sock = None
             sock, pre_ok, pre_msg = pre_handshake_battle_server(cfg, micro_json)
             self.battle_pre_sock = sock
+            if sock and pre_ok:
+                cached_room = self.channel_rooms.get(cfg.room_id) or {}
+                room = self.current_room or cached_room
+                ch_id = int(room.get("channelId") or self.current_channel_id or (cfg.room_id // (1 << 38)) or 0)
+                channel = self.channels.get(ch_id, {})
+                room_display_id = int(
+                    room.get("roomDisplayId")
+                    or cached_room.get("roomDisplayId")
+                    or (cfg.room_id % 10000)
+                )
+                room_info = {
+                    "channelName": str(channel.get("name") or ""),
+                    "channelId": ch_id,
+                    "roomId": room_display_id,
+                    "roomName": str(room.get("roomName") or cached_room.get("roomName") or ""),
+                    "limitNumber": int(room.get("limitNumber") or cached_room.get("limitNumber") or 0),
+                    "battleType": 0,
+                }
+                stop = threading.Event()
+                self._battle_pre_stop = stop
+                threading.Thread(target=run_battle_proxy_relay,
+                                 args=(sock, room_info, cfg.sign, stop),
+                                 daemon=True, name="ssjj-battle-proxy").start()
         else:
             pre_ok, pre_msg = True, "dry_run"
 

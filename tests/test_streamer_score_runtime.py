@@ -110,11 +110,13 @@ public static class Program {
         SsjjRisk.WeaponSwapper.LocalId = 0;
         Call("ProcessLocalPlayerEntity", player);
         Require((string)Prop(current, "DName") == "[电1]", "battle server abbreviation did not update");
+        Require((string)Prop(current, "PlayerName") == "[电1]alias", "entity player name lost server prefix");
         Require((string)Prop(mine, "PlayerName") == "actual", "unknown ID modified a scoreboard row");
         SsjjRisk.WeaponSwapper.LocalId = 42;
         Set("_scoreSyncAttempted", false);
         Call("ProcessLocalPlayerEntity", player);
         Require((string)Prop(mine, "PlayerName") == "[电1]alias", "late ID did not add server prefix");
+        Require((string)Prop(current, "PlayerName") == (string)Prop(mine, "PlayerName"), "Tab self highlight name mismatch");
         Require((string)Prop(other, "PlayerName") == "other", "another player's name was modified");
         Require((string)Prop(mine, "TeamName") == "stream team", "local team was not updated");
         Require((string)Prop(other, "TeamName") == "other team", "another player's team was modified");
@@ -122,6 +124,7 @@ public static class Program {
         Call("ProcessLocalPlayerEntity", player);
         Call("UpdateBattleRoomScoreName", "alias");
         Require((string)Prop(current, "DName") == "[双1]", "server did not hot update");
+        Require((string)Prop(current, "PlayerName") == "[双1]alias", "entity player name did not hot update");
         Require((string)Prop(mine, "PlayerName") == "[双1]alias", "score prefix did not hot update");
         Require((string)Prop(mine, "TeamName") == "new team", "team did not hot update");
         Require(vips["[双1]alias"] == 17 && vips["actual"] == 4, "VIP icon level did not update locally");
@@ -168,14 +171,30 @@ public static class Program {
         applyKill.Invoke(null, new object[] {kill, 42});
         Require((string)Prop(kill, "KillPlayerName") == "other", "victim feed changed another player");
         Require((string)Prop(kill, "BeKillPlayerName") == "[电6]alias", "victim feed lost server prefix");
+        Require((string)Prop(current, "PlayerName") == (string)Prop(kill, "BeKillPlayerName"),
+                "StrokeAnalysisModel Get_uiMyPlayer_PlayerName mismatch (causes Robot9527)");
         var resolveName = Mode.GetMethod("ResolveDisplayName", BindingFlags.Public | BindingFlags.Static);
         Require((string)resolveName.Invoke(null, new object[] {"actual"}) == "[电6]alias", "streak notice lost server prefix");
         Require((string)resolveName.Invoke(null, new object[] {"[电6]alias"}) == "[电6]alias", "streak notice duplicated server prefix");
         Set("_enabled", false);
         Call("RestoreInMemoryNames");
+        Require((string)Prop(current, "PlayerName") == "actual", "entity player name did not restore");
         Require((string)Prop(current, "DName") == "[联一]", "server did not restore");
         Require((string)Prop(mine, "TeamName") == "real team", "team did not restore");
         Require((string)Prop(other, "TeamName") == "other team", "restore modified another player");
+
+        // Cross-server room with empty _fakeServer and empty DName inherits [区服] tag from _realLocalName.
+        Set("_realLocalName", ""); Set("_realLocalServer", ""); Set("_realLocalServerCaptured", false);
+        Set("_fakeServer", ""); Set("_enabled", true); Set("_fakeName", "alias");
+        current.GetType().GetProperty("PlayerName").SetValue(current, "[联2]actual");
+        current.GetType().GetProperty("DName").SetValue(current, "");
+        Call("ProcessLocalPlayerEntity", player);
+        Require((string)Prop(current, "PlayerName") == "[联2]alias", "cross-server empty fake_server lost leading tag");
+        killType.GetProperty("BeKillPlayerName").SetValue(kill, "[联2]actual");
+        applyKill.Invoke(null, new object[] {kill, 42});
+        Require((string)Prop(kill, "BeKillPlayerName") == "[联2]alias", "cross-server victim feed lost leading tag");
+        Require((string)Prop(current, "PlayerName") == (string)Prop(kill, "BeKillPlayerName"),
+                "cross-server StrokeAnalysisModel name mismatch");
         Console.WriteLine("streamer scoreboard runtime checks passed");
     }
 }
