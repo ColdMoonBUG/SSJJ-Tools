@@ -90,8 +90,10 @@ class ProtocolClientTests(unittest.TestCase):
 
         fake, server = socket.socketpair()
         stop = threading.Event()
-        worker = threading.Thread(target=run_battle_proxy_relay,
-                                  args=(fake, room, "signed", stop), daemon=True)
+        def run_relay_without_disk_log():
+            with patch("protocol_client.battle_bridge.trace_protocol_event"):
+                run_battle_proxy_relay(fake, room, "signed", stop)
+        worker = threading.Thread(target=run_relay_without_disk_log, daemon=True)
         try:
             server.settimeout(3)
             worker.start()
