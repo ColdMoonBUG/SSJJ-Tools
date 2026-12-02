@@ -1,0 +1,7 @@
+{
+  "inject": {
+    "guard_bypass": false,
+    "exit_delay": 1.0,
+    "verbose": true
+  }
+}

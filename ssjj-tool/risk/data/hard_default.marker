@@ -1,0 +1,3 @@
+强杀版标记。打包时只有 build_exe.py --hard 会把本文件塞进 exe；
+工具箱启动看到它就往 %LOCALAPPDATA%\ssjj-toolbox\risk_hard.txt 写 on，
+即载荷默认装硬拦截层。用户手动把 risk_hard.txt 改成 off 之后不再回写。

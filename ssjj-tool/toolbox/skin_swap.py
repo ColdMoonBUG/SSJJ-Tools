@@ -9,11 +9,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import boot
+from catalog_order import ordered_catalog
 
 DATA = boot.bootstrap()
 import core
 
-SJSF_ROOT = Path(r"D:\Ccode\sjsf")
+SJSF_ROOT = Path(r"D:\code\sjsf")
 SJSF_WEAPON_JSON = SJSF_ROOT / "_work" / "reverse" / "official" / "gamedata" / "shop_weapon.json"
 SJSF_SKIN_JSON = SJSF_ROOT / "_work" / "reverse" / "official" / "gamedata" / "shop_skin.json"
 SJSF_MANIFEST = SJSF_ROOT / "_manifest_cache.xml"
@@ -78,6 +79,8 @@ def build_catalog_from_sjsf():
             }
         else:
             entry = weapons_by_code[code]
+            if (not 0 < entry["id"] < 100000) and wid.isdigit() and 0 < int(wid) < 100000:
+                entry["id"] = int(wid)
             if name != entry["name"] and name not in entry["aliases"]:
                 # 优先保留更简短的基础名作为主名（例如避免被“（乱斗）”顶掉）
                 if ("（" in entry["name"] or "(" in entry["name"]) and ("（" not in name and "(" not in name):
@@ -108,6 +111,7 @@ def build_catalog_from_sjsf():
         skins.append({
             "code": code,
             "name": name,
+            "id": int(v.get("id") or _k),
             "weapons": wcodes,
             "desc": desc,
         })
@@ -146,9 +150,7 @@ def build_catalog_from_sjsf():
     for w in weapons_by_code.values():
         w["search"] = " ".join([w["name"], w["code"]] + w.pop("aliases", [])).lower()
         weapons.append(w)
-    weapons.sort(key=lambda x: (x["subType"], x["name"]))
-    skins.sort(key=lambda x: x["name"])
-    cat = {"weapons": weapons, "skins": skins}
+    cat = ordered_catalog({"weapons": weapons, "skins": skins})
     out = Path(DATA) / "weapon_catalog.json"
     out.write_text(json.dumps(cat, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     return True, "已全量同步 %d 把武器、%d 款武器皮肤" % (len(weapons), len(skins)), cat
@@ -164,7 +166,7 @@ def load_catalog(force=False):
     p = catalog_path()
     if p.is_file():
         try:
-            _CATALOG_CACHE = json.loads(p.read_text(encoding="utf-8"))
+            _CATALOG_CACHE = ordered_catalog(json.loads(p.read_text(encoding="utf-8")))
             return _CATALOG_CACHE
         except Exception:
             pass

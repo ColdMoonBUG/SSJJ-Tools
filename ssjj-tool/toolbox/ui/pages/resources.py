@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog,
                                QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QListWidget, QListWidgetItem, QProgressBar,
+                               QLineEdit, QListWidget, QListWidgetItem, QProgressBar,
                                QPushButton, QSpinBox, QTableWidget,
                                QTableWidgetItem, QVBoxLayout)
 
@@ -71,6 +71,16 @@ class ResourcesPage(ScrollPage):
                                self.tile_miss, self.tile_404)):
             grid.addWidget(t, i // 2, i % 2)
         lobby.add_layout(grid)
+        self.ed_lobby_dir = QLineEdit(backend.lobby_cache_selected_dir())
+        self.ed_lobby_dir.setPlaceholderText("选择已有大厅缓存，或输入新目录")
+        self.btn_lobby_browse = QPushButton("选择缓存路径")
+        lobby_path_row = QHBoxLayout()
+        lobby_path_row.addWidget(self.ed_lobby_dir, 1)
+        lobby_path_row.addWidget(self.btn_lobby_browse)
+        lobby.add_layout(lobby_path_row)
+        self.lb_lobby_path = dim("当前使用：" + backend.lobby_cache_dir(), small=True)
+        self.lb_lobby_path.setWordWrap(True)
+        lobby.add(self.lb_lobby_path)
         row = QHBoxLayout()
         row.setSpacing(8)
         self.btn_cov = QPushButton("刷新覆盖率")
@@ -101,13 +111,27 @@ class ResourcesPage(ScrollPage):
         self.spin_jobs.setValue(8)
         self.spin_jobs.setPrefix("并发 ")
         row2.addWidget(self.spin_jobs)
-        self.btn_ball = QPushButton("预下载全部")
+        self.btn_ball = QPushButton("一键下载全部战斗资源")
         self.btn_ball.setObjectName("Primary")
         self.btn_bcat = QPushButton("按分类…")
         row2.addWidget(self.btn_ball)
         row2.addWidget(self.btn_bcat)
         row2.addStretch(1)
         battle.add_layout(row2)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(8)
+        self.ed_bdir = QLineEdit()
+        self.ed_bdir.setPlaceholderText("选择战斗资源下载目录")
+        self.ed_bdir.setText(backend.battle_preload_dir())
+        self.btn_browse = QPushButton("选择路径…")
+        self.btn_bpath = QPushButton("应用路径")
+        path_row.addWidget(self.ed_bdir, 1)
+        path_row.addWidget(self.btn_browse)
+        path_row.addWidget(self.btn_bpath)
+        battle.add_layout(path_row)
+        self.lb_path_msg = dim("选择新路径后，游戏默认缓存目录会指向它；已有缓存会保留备份。", small=True)
+        self.lb_path_msg.setWordWrap(True)
+        battle.add(self.lb_path_msg)
         battle.add(dim("全量约 17 GB。下完进图、换武器全部秒开；已在缓存里的包自动跳过，"
                        "中断后再点会续跑。", small=True))
         top.addWidget(battle, 1)
@@ -156,6 +180,10 @@ class ResourcesPage(ScrollPage):
         self.btn_prewarm.clicked.connect(self._do_prewarm)
         self.btn_ball.clicked.connect(lambda: self._do_battle(["all"]))
         self.btn_bcat.clicked.connect(self._choose_battle)
+        self.btn_browse.clicked.connect(self._browse_path)
+        self.btn_bpath.clicked.connect(self._apply_path)
+        self.btn_lobby_browse.clicked.connect(self._browse_lobby_path)
+        self.ed_lobby_dir.returnPressed.connect(self._apply_lobby_path)
 
     # ------------------------------------------------------------ 状态
     def on_show(self):
@@ -188,8 +216,17 @@ class ResourcesPage(ScrollPage):
         self.tile_have.set("%d（%.1f%%）" % (cov["have"], cov["pct"]))
         self.tile_miss.set(str(cov["missing"]))
         self.tile_404.set(str(cov["known404"]))
+        active_lobby = backend.lobby_cache_dir()
+        selected_lobby = backend.lobby_cache_selected_dir()
+        self.lb_lobby_path.setText("当前使用：" + active_lobby +
+                                   ("\n待切换到：" + selected_lobby
+                                    if selected_lobby != active_lobby else ""))
+        if not self.ed_lobby_dir.hasFocus():
+            self.ed_lobby_dir.setText(selected_lobby)
 
         self.lb_bdir.setText("缓存目录：" + d["bdir"])
+        if not self.ed_bdir.hasFocus():
+            self.ed_bdir.setText(d["bdir"])
         self.lb_bcache.setText("已缓存 %d 个包 / %s" % (d["bn"], backend.human(d["bb"])))
         if d["btotal"] >= 0:
             self.lb_bmanifest.setText("清单 %d 个包 / %s" % (d["btotal"], backend.human(d["bsize"])))
@@ -211,7 +248,9 @@ class ResourcesPage(ScrollPage):
     # ------------------------------------------------------------ 任务
     def _set_busy(self, busy, label="空闲"):
         self._busy = busy
-        for b in (self.btn_cov, self.btn_cover, self.btn_prewarm, self.btn_ball, self.btn_bcat):
+        for b in (self.btn_cov, self.btn_cover, self.btn_prewarm, self.btn_ball,
+                  self.btn_bcat, self.btn_browse, self.btn_bpath,
+                  self.btn_lobby_browse):
             b.setEnabled(not busy)
         self.lb_prog.setText(label)
         if not busy:
@@ -243,6 +282,36 @@ class ResourcesPage(ScrollPage):
     def _do_prewarm(self):
         jobs = self.spin_jobs.value()
         self._run_task(lambda w: backend.prewarm(jobs, emit=w.log.emit), "清单预热")
+
+    def _browse_path(self):
+        chosen = QFileDialog.getExistingDirectory(self, "选择战斗资源下载路径",
+                                                   self.ed_bdir.text() or backend.battle_preload_dir())
+        if chosen:
+            self.ed_bdir.setText(chosen)
+
+    def _browse_lobby_path(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择缓存路径文件夹",
+            self.ed_lobby_dir.text() or backend.lobby_cache_dir())
+        if chosen:
+            self.ed_lobby_dir.setText(chosen)
+            self._apply_lobby_path()
+
+    def _apply_lobby_path(self):
+        if self._busy:
+            return
+        ok, message = backend.lobby_set_cache_dir(self.ed_lobby_dir.text())
+        self.log_view.line(("[OK] " if ok else "[!] ") + message)
+        self.refresh()
+
+    def _apply_path(self):
+        if self._busy:
+            return
+        ok, message = backend.battle_set_preload_dir(self.ed_bdir.text())
+        self.lb_path_msg.setText(message)
+        if ok:
+            self.ed_bdir.setText(backend.battle_preload_dir())
+            self.refresh()
 
     def _do_cover(self):
         self._run_task(lambda w: backend.cover(emit=w.log.emit), "补齐上局缺失")

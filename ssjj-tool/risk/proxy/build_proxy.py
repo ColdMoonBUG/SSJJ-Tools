@@ -1,7 +1,7 @@
-"""把 version.dll 代理编译出来（clang + lld-link，无 CRT）。
+"""把 hid.dll 代理编译出来（clang + lld-link，无 CRT）。
 
 用法：
-    python risk\\proxy\\build_proxy.py            # 编译到 risk\\proxy\\version.dll
+    python risk\\proxy\\build_proxy.py            # 编译到 risk\\proxy\\hid.dll
     python risk\\proxy\\build_proxy.py --payload <dll> --out <path>
 
 载荷默认取 risk\\payload\\bin\\System.Configuration.Install.dll（--build 会生成）。
@@ -20,7 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent                      # ssjj-tool
 DEFAULT_PAYLOAD = ROOT / "risk" / "payload" / "bin" / "System.Configuration.Install.dll"
-DEFAULT_OUT = HERE / "version.dll"
+DEFAULT_OUT = HERE / "hid.dll"
 
 LLVM_BIN = Path(os.environ.get("LLVM_BIN") or r"C:\Program Files\LLVM\bin")
 KIT_LIB_CANDIDATES = [
@@ -46,14 +46,23 @@ def _kernel32() -> str:
 
 def gen_header(payload: Path, out: Path) -> int:
     data = payload.read_bytes()
+    # 载荷不再以明文 PE 编进代理：静态扫描 hid.dll 抓 MZ/PE 头与 SsjjRisk 字符串
+    # 是最省事的一条特征。这里按 32 字节密钥整体异或，运行时在进程内解到
+    # .data 缓冲区、交给 mono（need_copy=1，mono 自己复制一份）后立刻抹零。
+    key = (b"ssjj-hid-proxy-oblique-key-2026")
+    key = (key * 4)[:32]
+    enc = bytes(b ^ key[i % 32] for i, b in enumerate(data))
     lines = [
-        "/* auto-generated, do not edit - src: %s (%d bytes) */" % (payload.name, len(data)),
+        "/* auto-generated, do not edit - src: %s (%d bytes, xor-32) */" % (payload.name, len(data)),
         '#define PAYLOAD_NAME "%s"' % payload.name,
+        "static const unsigned char payload_key[32] = {",
+        "    " + ",".join("0x%02x" % b for b in key) + ",",
+        "};",
         "static const unsigned char payload_dll[] = {",
     ]
     chunk = 16
-    for i in range(0, len(data), chunk):
-        lines.append("    " + ",".join("0x%02x" % b for b in data[i:i + chunk]) + ",")
+    for i in range(0, len(enc), chunk):
+        lines.append("    " + ",".join("0x%02x" % b for b in enc[i:i + chunk]) + ",")
     lines.append("};")
     lines.append("static const unsigned int payload_dll_len = %d;" % len(data))
     out.write_text("\n".join(lines) + "\n", encoding="ascii")
@@ -70,7 +79,7 @@ def build(payload: Path, out: Path) -> Path:
     obj = HERE / "version_proxy.obj"
     clang = _tool("clang.exe")
     cmd = [
-        clang, "-target", "x86_64-pc-windows-msvc", "-O2", "-c",
+        clang, "-target", "x86_64-pc-windows-msvc", "-U_MSC_VER", "-O2", "-c",
         str(HERE / "version_proxy.c"), "-o", str(obj),
         "-fno-builtin", "-fno-stack-protector", "-Wno-everything",
     ]
@@ -82,15 +91,50 @@ def build(payload: Path, out: Path) -> Path:
     cmd = [
         link, "/dll", "/entry:DllMain", "/nodefaultlib", "/machine:x64",
         "/out:" + str(out), str(obj), str(Path(lib_dir) / "kernel32.lib"),
-        "/export:VerQueryValueW", "/export:VerQueryValueA",
-        "/export:GetFileVersionInfoW", "/export:GetFileVersionInfoA",
-        "/export:GetFileVersionInfoExW", "/export:GetFileVersionInfoExA",
-        "/export:GetFileVersionInfoSizeW", "/export:GetFileVersionInfoSizeA",
-        "/export:GetFileVersionInfoSizeExW", "/export:GetFileVersionInfoSizeExA",
-        "/export:GetFileVersionInfoByHandle",
-        "/export:VerFindFileA", "/export:VerFindFileW",
-        "/export:VerInstallFileA", "/export:VerInstallFileW",
-        "/export:VerLanguageNameA", "/export:VerLanguageNameW",
+        "/export:HidD_FlushQueue",
+        "/export:HidD_FreePreparsedData",
+        "/export:HidD_GetAttributes",
+        "/export:HidD_GetConfiguration",
+        "/export:HidD_GetFeature",
+        "/export:HidD_GetHidGuid",
+        "/export:HidD_GetIndexedString",
+        "/export:HidD_GetInputReport",
+        "/export:HidD_GetManufacturerString",
+        "/export:HidD_GetMsGenreDescriptor",
+        "/export:HidD_GetNumInputBuffers",
+        "/export:HidD_GetPhysicalDescriptor",
+        "/export:HidD_GetPreparsedData",
+        "/export:HidD_GetProductString",
+        "/export:HidD_GetSerialNumberString",
+        "/export:HidD_Hello",
+        "/export:HidD_SetConfiguration",
+        "/export:HidD_SetFeature",
+        "/export:HidD_SetNumInputBuffers",
+        "/export:HidD_SetOutputReport",
+        "/export:HidP_GetButtonCaps",
+        "/export:HidP_GetCaps",
+        "/export:HidP_GetData",
+        "/export:HidP_GetExtendedAttributes",
+        "/export:HidP_GetLinkCollectionNodes",
+        "/export:HidP_GetScaledUsageValue",
+        "/export:HidP_GetSpecificButtonCaps",
+        "/export:HidP_GetSpecificValueCaps",
+        "/export:HidP_GetUsageValue",
+        "/export:HidP_GetUsageValueArray",
+        "/export:HidP_GetUsages",
+        "/export:HidP_GetUsagesEx",
+        "/export:HidP_GetValueCaps",
+        "/export:HidP_InitializeReportForID",
+        "/export:HidP_MaxDataListLength",
+        "/export:HidP_MaxUsageListLength",
+        "/export:HidP_SetData",
+        "/export:HidP_SetScaledUsageValue",
+        "/export:HidP_SetUsageValue",
+        "/export:HidP_SetUsageValueArray",
+        "/export:HidP_SetUsages",
+        "/export:HidP_TranslateUsagesToI8042ScanCodes",
+        "/export:HidP_UnsetUsages",
+        "/export:HidP_UsageListDifference",
     ]
     print("[3/3] lld-link")
     subprocess.run(cmd, check=True)

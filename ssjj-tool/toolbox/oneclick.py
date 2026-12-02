@@ -14,6 +14,24 @@ import quick_login
 import skin_pack
 import skin_swap
 
+
+def hard_mode():
+    """强杀模式是否开着（载荷侧 risk_hard.txt）。"""
+    try:
+        import backend
+        return bool(backend.hard_mode_enabled())
+    except Exception:
+        return False
+
+
+def set_hard_mode(on):
+    """开关强杀模式。只影响下一局，注入链路本身不变。"""
+    try:
+        import backend
+        return bool(backend.risk_inject_option("hard", bool(on)))
+    except Exception:
+        return False
+
 MODE_INJECT = "inject"
 MODE_STATIC = "static"          # 仅为兼容旧调用保留，实际不再产生静态规则
 MODE_NAMES = {MODE_INJECT: "注入", MODE_STATIC: "静态"}
@@ -148,6 +166,7 @@ def status():
         "proxy_installed": px.get("installed", 0),
         "proxy_dirs": px.get("dirs") or [],
         "mode": "inject",
+        "hard_mode": hard_mode(),
     }
 
 
@@ -190,10 +209,10 @@ def launch(mode, weapon, skin, username, password, server, model="",
         st = guard.inject_state() or {}
         method = str(risk_config.get("inject.method") or "proxy").lower()
         if method == "proxy":
-            # 代理模式：载荷由 battle\*_64\version.dll 在战斗端启动时自己 load，
+            # 代理模式：载荷由 battle\*_64\hid.dll 在战斗端启动时自己 load，
             # 不需要常驻守护，也不需要 OpenProcess / CreateRemoteThread。
             ok2, msg2 = guard.inject_start()
-            say("③ 加载方式：version.dll 代理 · %s" % msg2)
+            say("③ 加载方式：hid.dll 代理 · %s" % msg2)
             if not ok2:
                 return False, "代理 DLL 未部署，换肤启动已停止：%s" % msg2
         elif not risk_config.get("inject.enabled") or not st.get("thread_alive"):
@@ -209,7 +228,7 @@ def launch(mode, weapon, skin, username, password, server, model="",
     if quick_login.active_official_lobby():
         say("④ 已在官方大厅，沿用当前会话；注入换肤已就绪")
         return True, "已在大厅，注入换肤已就绪（下一局生效）"
-    say("④ 打开官方启动器（在游戏窗口登录并选区）")
+    say("④ 直启官方微端（跳过启动器重复下载大厅，请在游戏窗口登录并选区）")
     return quick_login.launch_official(emit=say)
 
 

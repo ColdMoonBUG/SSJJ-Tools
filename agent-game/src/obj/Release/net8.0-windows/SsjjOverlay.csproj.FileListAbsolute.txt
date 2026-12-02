@@ -1,0 +1,15 @@
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.GeneratedMSBuildEditorConfig.editorconfig
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.AssemblyInfoInputs.cache
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.AssemblyInfo.cs
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.csproj.CoreCompileInputs.cache
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.sourcelink.json
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.dll
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\refint\SsjjOverlay.dll
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.pdb
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\SsjjOverlay.genruntimeconfig.cache
+d:\Ccode\ssjjmeihua\agent-game\src\obj\Release\net8.0-windows\ref\SsjjOverlay.dll
+d:\Ccode\ssjjmeihua\agent-game\output\SsjjOverlay.exe
+d:\Ccode\ssjjmeihua\agent-game\output\SsjjOverlay.deps.json
+d:\Ccode\ssjjmeihua\agent-game\output\SsjjOverlay.runtimeconfig.json
+d:\Ccode\ssjjmeihua\agent-game\output\SsjjOverlay.dll
+d:\Ccode\ssjjmeihua\agent-game\output\SsjjOverlay.pdb

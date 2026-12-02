@@ -671,6 +671,11 @@ def _dyn_refresh_https(L, path, host):
         _DYN_REFRESHING.discard(path)
 
 
+def _streamer_config_path():
+    return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                        "ssjj-toolbox", "streamer_mode.json")
+
+
 def _serve_request(L, tls, head, host, body=b""):
     """处理一个 HTTP 请求。返回 True 表示同一条 TLS 连接可以继续收下一个请求。
 
@@ -699,6 +704,14 @@ def _serve_request(L, tls, head, host, body=b""):
     t0 = time.time()
     with _lock:
         L.STATS["https_mitm"] = L.STATS.get("https_mitm", 0) + 1
+    if cacheable and path.split("?", 1)[0] == "/__ssjj_streamer_config__.json":
+        from . import lobby_streamer
+        payload = lobby_streamer.read_config_payload(_streamer_config_path())
+        tls.sendall(L.build_response(200, payload, "application/json; charset=utf-8",
+                                     head_only=(method == "HEAD"), keep_alive=keep,
+                                     cache_control="no-cache, no-store, max-age=0"))
+        record(path, host, 200, len(payload), local=True)
+        return keep
     dst = L.path_to_file(path) if cacheable else None
     if dst and os.path.isfile(dst) and os.path.getsize(dst) > 0:
         data0 = open(dst, "rb").read()
@@ -749,6 +762,30 @@ def _serve_request(L, tls, head, host, body=b""):
         tls.sendall(L.build_response(502, b"upstream unavailable",
                                      cache_control="no-store"))
         return False
+    if method == "GET" and code == 200:
+        try:
+            from . import lobby_streamer
+            def fetch_streamer_lobby(name):
+                server_prefix = path.split("/", 2)[1]
+                status, _reason, _headers, source = _fetch_upstream_full(
+                    "/%s/%s" % (server_prefix, name), host)
+                if status != 200:
+                    raise ValueError("官方大厅资源回源失败：HTTP %d" % status)
+                return source
+
+            config_path = _streamer_config_path()
+            updated, state = lobby_streamer.rewrite_bootstrap(
+                path, data, resp_hdrs, os.path.join(DATA_ROOT, "streamer_lobby_experiment.json"),
+                L.CACHE, config_path, fetch_source=fetch_streamer_lobby)
+            if state != "not-target":
+                L.log("STREAMER-BOOTSTRAP %s" % state)
+            if state == "rewritten":
+                data = updated
+                resp_hdrs = [(k, v) for k, v in resp_hdrs
+                             if k.lower() not in ("etag", "content-md5", "digest")]
+        except Exception as e:
+            # Preserve the upstream login response if the optional experiment fails.
+            L.log("STREAMER-BOOTSTRAP error=%s" % type(e).__name__)
     ext = os.path.splitext(path.split("?")[0])[1]
     upstream_ct = ""
     for k, v in resp_hdrs:

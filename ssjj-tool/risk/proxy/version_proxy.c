@@ -1,15 +1,14 @@
 /*
- * version.dll 代理（x64，无 CRT，纯 Win32）
+ * hid.dll 代理（x64，无 CRT，纯 Win32）
  *
  * 目的：把换肤载荷从「跨进程 CreateRemoteThread」改成「进程内加载」。
- * 原理：SSJJ_BattleClient_Unity.exe 只导入 KERNEL32 + UnityPlayer.dll，
- *       而 UnityPlayer.dll 的导入表里有 VERSION.dll，且 version.dll 不在
- *       KnownDLLs 里 —— 所以放在 battle\*_64\ 的同名 DLL 会被优先加载。
+ * 原理：UnityPlayer.dll 会加载同目录下的 hid.dll（不在 KnownDLLs 里，
+ *       不被 UnityCrashHandler64.exe 导入，也不被 AppCompatFlags 抢占）。
  *       我们的代码从 DllMain 起就在进程内、跑在真实模块里，
  *       不经过 OpenProcess / VirtualAllocEx / CreateRemoteThread，
  *       GameGuard 对「外部线程执行匿名页」的拦截不会触发。
  *
- * 导出：version.dll 全部 17 个导出原样转发到 C:\Windows\System32\version.dll。
+ * 导出：hid.dll 全部 44 个导出原样转发到 C:\Windows\System32\hid.dll。
  * 载荷：risk/payload/bin/System.Configuration.Install.dll 以字节数组编进来，
  *       工作线程等 mono-2.0-bdwgc.dll 出现后调用 SsjjRisk.Loader.Load()。
  *
@@ -24,7 +23,17 @@ typedef int ibool;
 typedef void *HANDLE;
 typedef void *HMODULE;
 
+#if defined(_MSC_VER)
 #include <intrin.h>   /* __readgsqword：读 PEB 用，编译器内建、不引 CRT */
+static u64 current_peb(void) { return __readgsqword(0x60); }
+#else
+static u64 current_peb(void)
+{
+    u64 result;
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(result));
+    return result;
+}
+#endif
 
 #define DLL_PROCESS_ATTACH 1
 #define GENERIC_WRITE 0x40000000u
@@ -50,6 +59,13 @@ __declspec(dllimport) u32 __stdcall GetModuleFileNameW(HMODULE m, u16 *buf, u32 
 __declspec(dllimport) ibool __stdcall MoveFileW(const u16 *from, const u16 *to);
 __declspec(dllimport) ibool __stdcall MoveFileExW(const u16 *from, const u16 *to, u32 flags);
 __declspec(dllimport) u32 __stdcall GetLastError(void);
+__declspec(dllimport) u32 __stdcall GetEnvironmentVariableW(const u16 *name, u16 *buf, u32 size);
+__declspec(dllimport) HANDLE __stdcall CreateFileW(const u16 *path, u32 access, u32 share, void *sa, u32 disp, u32 attr, HANDLE tmpl);
+__declspec(dllimport) int __stdcall MultiByteToWideChar(u32 cp, u32 flags, const char *src, int srclen, u16 *dst, int dstlen);
+__declspec(dllimport) ibool __stdcall DeleteFileW(const u16 *path);
+__declspec(dllimport) u32 __stdcall GetCurrentProcessId(void);
+__declspec(dllimport) u32 __stdcall GetCurrentThreadId(void);
+__declspec(dllimport) u32 __stdcall GetTickCount(void);
 
 #include "payload_dll.h"
 
@@ -117,11 +133,15 @@ static void plog_n(const char *a, u32 v)
     plog(buf);
 }
 
+/* DllMain 里找到就记下来：两条链摘掉之后 InLoadOrder 遍历不到自己了，
+   第 3 条链只能靠这个指针直接摘。 */
+static void *g_entry;
+
 /* 在三条链表里找 DllBase == self 的条目；mask=1 只摘前两条，mask=7 三条全摘。
    返回摘掉的链表条数。 */
 static int cloak_module(HMODULE self, int full)
 {
-    u64 peb = __readgsqword(0x60);
+    u64 peb = current_peb();
     if (!peb) { plog("[proxy] 读不到 PEB"); return 0; }
     void *ldr = *(void **)(u64)(peb + 0x18);
     if (!ldr) { plog("[proxy] PEB->Ldr 为空"); return 0; }
@@ -134,6 +154,7 @@ static int cloak_module(HMODULE self, int full)
         LDR_ENTRY *e = (LDR_ENTRY *)cur;
         if (e->DllBase == (void *)self) {
             int n = 0;
+            g_entry = (void *)e;
             unlink_entry(&e->InLoadOrderLinks);
             n++;
             unlink_entry(&e->InMemoryOrderLinks);
@@ -169,14 +190,14 @@ static void a2w(const char *src, u16 *dst, int cap)
     dst[i] = 0;
 }
 
-/* 把本模块在 LDR 条目里的完整路径就地改写成系统 version.dll 的路径。
+/* 把本模块在 LDR 条目里的完整路径就地改写成系统 hid.dll 的路径。
    游戏自带 RuntimeCheatGuard 判定「进程里有没有可疑代理」的做法是：拿到某个模块
    再取它的路径，看是不是在 System32 之外。路径一改，它就认为这是系统那份。
    只改字符串内容（原缓冲容量够大，系统路径更短），不动链表、不动文件句柄，
    所以 DllMain 里就能安全执行。真实路径在改写前已存进 g_real_path 给 hide_self 用。 */
 static int spoof_names(HMODULE self)
 {
-    u64 peb = __readgsqword(0x60);
+    u64 peb = current_peb();
     if (!peb) return 0;
     void *ldr = *(void **)(u64)(peb + 0x18);
     if (!ldr) return 0;
@@ -187,7 +208,7 @@ static int spoof_names(HMODULE self)
     while (cur && cur != head && guard++ < 4096) {
         LDR_ENTRY *e = (LDR_ENTRY *)cur;
         if (e->DllBase == (void *)self) {
-            const char *fake = "C:\\Windows\\System32\\version.dll";
+            const char *fake = "C:\\Windows\\System32\\hid.dll";
             int L = (int)slen(fake);
             if (!e->FullDllName.Buffer) return -1;
             if ((int)e->FullDllName.MaxLength < (L + 1) * 2) return -2;
@@ -208,31 +229,53 @@ static void cat(char *dst, int cap, const char *a, const char *b)
     dst[i] = 0;
 }
 
-static char g_log[512];
+static void u16cat(u16 *dst, int cap, const u16 *a, const u16 *b)
+{
+    int i = 0, j = 0;
+    while (a && a[i] && i < cap - 1) { dst[i] = a[i]; i++; }
+    while (b && b[j] && i < cap - 1) { dst[i] = b[j]; i++; j++; }
+    dst[i] = 0;
+}
+
+/* 日志路径用宽字符：用户目录带中文（如 C:\\Users\\张三\\AppData\\...）时，
+   原来的 CreateFileA 会按 ANSI 代码页去解释 UTF-8 字节，建文件失败 → 整局 proxy.log 0 行，
+   现场就只剩「游戏自己退出」一个现象，没法定位。 */
+static u16 g_logw[520];
 static ibool g_log_ready = 0;
 
 static void open_log(void)
 {
-    char base[400];
-    u32 n = GetEnvironmentVariableA("LOCALAPPDATA", base, (u32)sizeof(base));
-    if (n == 0 || n >= sizeof(base)) return;
-    char dir[460];
-    cat(dir, (int)sizeof(dir), base, "\\ssjj-toolbox");
-    /* 目录一般已存在（工具箱建过）；不存在时 CreateFileA 会失败，静默跳过 */
-    cat(g_log, (int)sizeof(g_log), dir, "\\proxy.log");
+    if (g_log_ready) return;
+    u16 base[400];
+    u32 n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, 400);
+    if (n == 0 || n >= 400) {
+        /* 极端情况（服务账户没有 LOCALAPPDATA）：退到 C:\\Windows\\Temp */
+        u16cat(g_logw, 520, L"C:\\Windows\\Temp", L"\\ssjj_proxy.log");
+        g_log_ready = 1;
+        return;
+    }
+    u16cat(g_logw, 520, base, L"\\ssjj-toolbox\\proxy.log");
     g_log_ready = 1;
 }
 
 static void plog(const char *msg)
 {
+    if (!g_log_ready) open_log();
     if (!g_log_ready) return;
-    HANDLE h = CreateFileA(g_log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+    /* 内容仍是 UTF-8 字节（工具箱的诊断包按 UTF-8 直接读），只有「路径」用宽字符：
+       中文用户名（C:\\Users\\张三\\AppData\\...）下 CreateFileA 会按 ANSI 解释
+       UTF-8 字节，建文件直接失败 → 整局 proxy.log 0 行，现场什么都看不到。 */
+    HANDLE h = CreateFileW(g_logw, 0x00000004u /*FILE_APPEND_DATA*/, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (h == (HANDLE)-1 || !h) return;
-    SetFilePointer(h, 0, 0, FILE_END);
-    u32 w = 0;
-    WriteFile(h, msg, slen(msg), &w, 0);
-    WriteFile(h, "\r\n", 2, &w, 0);
+    char line[2048];
+    u32 len = slen(msg);
+    if (len > sizeof(line) - 2) len = sizeof(line) - 2;
+    for (u32 i = 0; i < len; i++) line[i] = msg[i];
+    line[len++] = '\r';
+    line[len++] = '\n';
+    u32 wr = 0;
+    WriteFile(h, line, len, &wr, 0);
     CloseHandle(h);
 }
 
@@ -243,16 +286,16 @@ static void plog2(const char *a, const char *b)
     plog(buf);
 }
 
-/* ---------------- version.dll 转发 ---------------- */
+/* ---------------- hid.dll 转发（44 个导出） ---------------- */
 
 static HMODULE g_sys;
-static char g_sys_path[] = "C:\\Windows\\System32\\version.dll";
+static char g_sys_path[] = "C:\\Windows\\System32\\hid.dll";
 
 static HMODULE g_self;
 static u16 g_real_path[520];   /* DllMain 里抢在路径伪装之前存下来的真实路径 */
 static int g_spoof;            /* 路径伪装结果：1/0/-1/-2 */
 static int g_cloak_boot;       /* DllMain 摘链结果 */
-static HMODULE g_sys_pinned;   /* DllMain 里先钉住的系统 version.dll，防止伪装后被当成本模块 */
+static HMODULE g_sys_pinned;   /* DllMain 里先钉住的系统 hid.dll，防止伪装后被当成本模块 */
 
 static void *sysfn(const char *name)
 {
@@ -270,121 +313,69 @@ static void *sysfn(const char *name)
     return GetProcAddress(g_sys, name);
 }
 
-typedef ibool(__stdcall *fn_vqw)(const void *, const u16 *, void **, u32 *);
-typedef ibool(__stdcall *fn_gfviw)(const u16 *, u32, u32, void *);
-typedef u32(__stdcall *fn_gfvisw)(const u16 *, u32 *);
-typedef u32(__stdcall *fn_verb)(const void *, const u16 *, void **, u32 *);
+typedef u64(__stdcall *fn_hid8)(u64, u64, u64, u64, u64, u64, u64, u64);
 
-__declspec(dllexport) ibool __stdcall VerQueryValueW(const void *block, const u16 *sub, void **buf, u32 *len)
-{
-    fn_vqw p = (fn_vqw)sysfn("VerQueryValueW");
-    return p ? p(block, sub, buf, len) : 0;
+#define HID_FWD(name) \
+__declspec(dllexport) u64 __stdcall name(u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8) \
+{ \
+    fn_hid8 p = (fn_hid8)sysfn(#name); \
+    return p ? p(a1, a2, a3, a4, a5, a6, a7, a8) : 0; \
 }
-__declspec(dllexport) ibool __stdcall VerQueryValueA(const void *block, const char *sub, void **buf, u32 *len)
-{
-    fn_vqw p = (fn_vqw)sysfn("VerQueryValueA");
-    return p ? p(block, (const u16 *)sub, buf, len) : 0;
-}
-__declspec(dllexport) ibool __stdcall GetFileVersionInfoW(const u16 *f, u32 hs, u32 len, void *data)
-{
-    fn_gfviw p = (fn_gfviw)sysfn("GetFileVersionInfoW");
-    return p ? p(f, hs, len, data) : 0;
-}
-__declspec(dllexport) ibool __stdcall GetFileVersionInfoA(const char *f, u32 hs, u32 len, void *data)
-{
-    fn_gfviw p = (fn_gfviw)sysfn("GetFileVersionInfoA");
-    return p ? p((const u16 *)f, hs, len, data) : 0;
-}
-__declspec(dllexport) ibool __stdcall GetFileVersionInfoExW(u32 flags, const u16 *f, u32 hs, u32 len, void *data)
-{
-    typedef ibool(__stdcall *fn)(u32, const u16 *, u32, u32, void *);
-    fn p = (fn)sysfn("GetFileVersionInfoExW");
-    return p ? p(flags, f, hs, len, data) : 0;
-}
-__declspec(dllexport) ibool __stdcall GetFileVersionInfoExA(u32 flags, const char *f, u32 hs, u32 len, void *data)
-{
-    typedef ibool(__stdcall *fn)(u32, const char *, u32, u32, void *);
-    fn p = (fn)sysfn("GetFileVersionInfoExA");
-    return p ? p(flags, f, hs, len, data) : 0;
-}
-__declspec(dllexport) u32 __stdcall GetFileVersionInfoSizeW(const u16 *f, u32 *handle)
-{
-    fn_gfvisw p = (fn_gfvisw)sysfn("GetFileVersionInfoSizeW");
-    return p ? p(f, handle) : 0;
-}
-__declspec(dllexport) u32 __stdcall GetFileVersionInfoSizeA(const char *f, u32 *handle)
-{
-    fn_gfvisw p = (fn_gfvisw)sysfn("GetFileVersionInfoSizeA");
-    return p ? p((const u16 *)f, handle) : 0;
-}
-__declspec(dllexport) u32 __stdcall GetFileVersionInfoSizeExW(u32 flags, const u16 *f, u32 *handle)
-{
-    typedef u32(__stdcall *fn)(u32, const u16 *, u32 *);
-    fn p = (fn)sysfn("GetFileVersionInfoSizeExW");
-    return p ? p(flags, f, handle) : 0;
-}
-__declspec(dllexport) u32 __stdcall GetFileVersionInfoSizeExA(u32 flags, const char *f, u32 *handle)
-{
-    typedef u32(__stdcall *fn)(u32, const char *, u32 *);
-    fn p = (fn)sysfn("GetFileVersionInfoSizeExA");
-    return p ? p(flags, f, handle) : 0;
-}
-__declspec(dllexport) ibool __stdcall GetFileVersionInfoByHandle(u32 flags, HANDLE h, u32 len, void *data)
-{
-    typedef ibool(__stdcall *fn)(u32, HANDLE, u32, void *);
-    fn p = (fn)sysfn("GetFileVersionInfoByHandle");
-    return p ? p(flags, h, len, data) : 0;
-}
-__declspec(dllexport) u32 __stdcall VerFindFileA(u32 flags, const char *file, const char *winDir, const char *appDir,
-                                                char *curDir, u32 *curLen, char *destDir, u32 *destLen)
-{
-    typedef u32(__stdcall *fn)(u32, const char *, const char *, const char *, char *, u32 *, char *, u32 *);
-    fn p = (fn)sysfn("VerFindFileA");
-    return p ? p(flags, file, winDir, appDir, curDir, curLen, destDir, destLen) : 0;
-}
-__declspec(dllexport) u32 __stdcall VerFindFileW(u32 flags, const u16 *file, const u16 *winDir, const u16 *appDir,
-                                                u16 *curDir, u32 *curLen, u16 *destDir, u32 *destLen)
-{
-    typedef u32(__stdcall *fn)(u32, const u16 *, const u16 *, const u16 *, u16 *, u32 *, u16 *, u32 *);
-    fn p = (fn)sysfn("VerFindFileW");
-    return p ? p(flags, file, winDir, appDir, curDir, curLen, destDir, destLen) : 0;
-}
-__declspec(dllexport) u32 __stdcall VerInstallFileA(u32 flags, const char *src, const char *dest, const char *srcDir,
-                                                   const char *destDir, char *tmp, u32 *tmpLen)
-{
-    typedef u32(__stdcall *fn)(u32, const char *, const char *, const char *, const char *, char *, u32 *);
-    fn p = (fn)sysfn("VerInstallFileA");
-    return p ? p(flags, src, dest, srcDir, destDir, tmp, tmpLen) : 0;
-}
-__declspec(dllexport) u32 __stdcall VerInstallFileW(u32 flags, const u16 *src, const u16 *dest, const u16 *srcDir,
-                                                   const u16 *destDir, u16 *tmp, u32 *tmpLen)
-{
-    typedef u32(__stdcall *fn)(u32, const u16 *, const u16 *, const u16 *, const u16 *, u16 *, u32 *);
-    fn p = (fn)sysfn("VerInstallFileW");
-    return p ? p(flags, src, dest, srcDir, destDir, tmp, tmpLen) : 0;
-}
-__declspec(dllexport) u32 __stdcall VerLanguageNameA(u32 lang, char *buf, u32 len)
-{
-    typedef u32(__stdcall *fn)(u32, char *, u32);
-    fn p = (fn)sysfn("VerLanguageNameA");
-    return p ? p(lang, buf, len) : 0;
-}
-__declspec(dllexport) u32 __stdcall VerLanguageNameW(u32 lang, u16 *buf, u32 len)
-{
-    typedef u32(__stdcall *fn)(u32, u16 *, u32);
-    fn p = (fn)sysfn("VerLanguageNameW");
-    return p ? p(lang, buf, len) : 0;
-}
+
+HID_FWD(HidD_FlushQueue)
+HID_FWD(HidD_FreePreparsedData)
+HID_FWD(HidD_GetAttributes)
+HID_FWD(HidD_GetConfiguration)
+HID_FWD(HidD_GetFeature)
+HID_FWD(HidD_GetHidGuid)
+HID_FWD(HidD_GetIndexedString)
+HID_FWD(HidD_GetInputReport)
+HID_FWD(HidD_GetManufacturerString)
+HID_FWD(HidD_GetMsGenreDescriptor)
+HID_FWD(HidD_GetNumInputBuffers)
+HID_FWD(HidD_GetPhysicalDescriptor)
+HID_FWD(HidD_GetPreparsedData)
+HID_FWD(HidD_GetProductString)
+HID_FWD(HidD_GetSerialNumberString)
+HID_FWD(HidD_Hello)
+HID_FWD(HidD_SetConfiguration)
+HID_FWD(HidD_SetFeature)
+HID_FWD(HidD_SetNumInputBuffers)
+HID_FWD(HidD_SetOutputReport)
+HID_FWD(HidP_GetButtonCaps)
+HID_FWD(HidP_GetCaps)
+HID_FWD(HidP_GetData)
+HID_FWD(HidP_GetExtendedAttributes)
+HID_FWD(HidP_GetLinkCollectionNodes)
+HID_FWD(HidP_GetScaledUsageValue)
+HID_FWD(HidP_GetSpecificButtonCaps)
+HID_FWD(HidP_GetSpecificValueCaps)
+HID_FWD(HidP_GetUsageValue)
+HID_FWD(HidP_GetUsageValueArray)
+HID_FWD(HidP_GetUsages)
+HID_FWD(HidP_GetUsagesEx)
+HID_FWD(HidP_GetValueCaps)
+HID_FWD(HidP_InitializeReportForID)
+HID_FWD(HidP_MaxDataListLength)
+HID_FWD(HidP_MaxUsageListLength)
+HID_FWD(HidP_SetData)
+HID_FWD(HidP_SetScaledUsageValue)
+HID_FWD(HidP_SetUsageValue)
+HID_FWD(HidP_SetUsageValueArray)
+HID_FWD(HidP_SetUsages)
+HID_FWD(HidP_TranslateUsagesToI8042ScanCodes)
+HID_FWD(HidP_UnsetUsages)
+HID_FWD(HidP_UsageListDifference)
 
 /* ---------------- mono 调用 ---------------- */
 
-/* 把本 DLL 的文件名从 version.dll 改成 .ver.dat（同目录）。
+/* 把本 DLL 的文件名从 hid.dll 改成 .hid.dat（同目录）。
    GetModuleFileNameW(self) 给出的是这一份的完整路径，改完游戏目录里就没有
-   「exe 旁边多出来的 version.dll」这个特征了。失败不影响运行，只记一行日志。 */
+   「exe 旁边多出来的 hid.dll」这个特征了。失败不影响运行，只记一行日志。 */
 static int hide_self(HMODULE self)
 {
     /* 返回：1=本次改名成功；0=已经被别的进程改过（错误码 2）；<0 = 失败（绝对值带 GetLastError） */
-    /* 注意：不能用 GetModuleFileNameW —— DllMain 里已把 LDR 里的路径伪装成系统 version.dll，
+    /* 注意：不能用 GetModuleFileNameW —— DllMain 里已把 LDR 里的路径伪装成系统 hid.dll，
        那个 API 读的就是这条路径，会去改名 System32 下的文件（必然失败）。用 g_real_path。 */
     u16 path[520];
     u32 n = 0;
@@ -399,14 +390,35 @@ static int hide_self(HMODULE self)
     for (k = 0; k < (int)n; k++) if (path[k] == '\\') cut = k;
     if (cut < 0) return -2;
 
-    /* 依次尝试 .ver.dat / .ver1.dat ... .ver9.dat：上一局留下的 .ver.dat 可能被别的进程
+    /* 先清理历史槽位：残留的 .hid.dat / .hid1~9.dat 会把 10 个名字占满，
+       导致这次改名直接 -1999（其它机器上就是「过检测失效、之后一直进不去」的成因之一）。
+       删不掉的（还被上一局进程映射着）跳过即可，DeleteFileW 失败不影响后面。 */
+    {
+        int ci;
+        for (ci = 0; ci < 10; ci++) {
+            u16 tmp[520];
+            int kk;
+            for (kk = 0; kk <= cut; kk++) tmp[kk] = path[kk];
+            const char *p2 = ".hid";
+            int t2 = 0;
+            while (p2[t2]) { tmp[cut + 1 + t2] = (u16)(unsigned char)p2[t2]; t2++; }
+            if (ci > 0) tmp[cut + 1 + t2++] = (u16)('0' + ci);
+            const char *s2 = ".dat";
+            int u2 = 0;
+            while (s2[u2]) { tmp[cut + 1 + t2] = (u16)(unsigned char)s2[u2]; u2++; t2++; }
+            tmp[cut + 1 + t2] = 0;
+            DeleteFileW(tmp);
+        }
+    }
+
+    /* 依次尝试 .hid.dat / .hid1.dat ... .hid9.dat：上一局留下的 .hid.dat 可能被别的进程
        锁着（实测 MoveFileEx REPLACE_EXISTING 也报 1005 Access denied），换个名字绕开。 */
     int idx;
     for (idx = 0; idx < 10; idx++)
     {
         u16 dst[520];
         for (k = 0; k <= cut; k++) dst[k] = path[k];
-        const char *pre = ".ver";
+        const char *pre = ".hid";
         int t = 0;
         while (pre[t]) { dst[cut + 1 + t] = (u16)(unsigned char)pre[t]; t++; }
         if (idx > 0) dst[cut + 1 + t++] = (u16)('0' + idx);
@@ -427,17 +439,46 @@ static int hide_self(HMODULE self)
 
 typedef void *(*fn_root)(void);
 typedef void *(*fn_attach)(void *);
+typedef void (*fn_detach)(void *);
 typedef void *(*fn_open)(char *, u32, int, int *, int, const char *);
 typedef void *(*fn_loadfull)(void *, const char *, int *, int);
 typedef void *(*fn_class)(void *, const char *, const char *);
 typedef void *(*fn_method)(void *, const char *, int);
 typedef void *(*fn_invoke)(void *, void *, void **, void **);
 
+static void diag_num(char *buf, int *pos, u32 value)
+{
+    char digits[16];
+    int count = 0;
+    if (!value) digits[count++] = '0';
+    while (value) { digits[count++] = (char)('0' + value % 10); value /= 10; }
+    while (count) buf[(*pos)++] = digits[--count];
+}
+
+static void diag_stage(const char *stage)
+{
+    char buf[512];
+    int n = 0;
+    const char *p = "[proxy-diag] pid=";
+    while (*p) buf[n++] = *p++;
+    diag_num(buf, &n, GetCurrentProcessId());
+    p = " tid="; while (*p) buf[n++] = *p++;
+    diag_num(buf, &n, GetCurrentThreadId());
+    p = " tick_ms="; while (*p) buf[n++] = *p++;
+    diag_num(buf, &n, GetTickCount());
+    buf[n++] = ' ';
+    while (*stage && n < (int)sizeof(buf) - 1) buf[n++] = *stage++;
+    buf[n] = 0;
+    plog(buf);
+}
+
 /* 真正干活的那一段：mono 就位后把载荷灌进 AppDomain 并调 Loader.Load()。 */
 static void run_payload(HMODULE mono)
 {
+    diag_stage("解析 Mono 导出 开始");
     fn_root p_root = (fn_root)GetProcAddress(mono, "mono_get_root_domain");
     fn_attach p_attach = (fn_attach)GetProcAddress(mono, "mono_thread_attach");
+    fn_detach p_detach = (fn_detach)GetProcAddress(mono, "mono_thread_detach");
     fn_open p_open = (fn_open)GetProcAddress(mono, "mono_image_open_from_data_with_name");
     fn_loadfull p_load = (fn_loadfull)GetProcAddress(mono, "mono_assembly_load_from_full");
     fn_class p_class = (fn_class)GetProcAddress(mono, "mono_class_from_name");
@@ -449,29 +490,69 @@ static void run_payload(HMODULE mono)
         return;
     }
 
+    diag_stage("解析 Mono 导出 完成；获取 root domain 开始");
     void *domain = p_root();
     if (!domain) { plog("[proxy] root domain 为空"); return; }
-    p_attach(domain);
+    diag_stage("获取 root domain 完成；线程附加 开始");
+    void *mthread = p_attach(domain);
+    diag_stage(mthread ? "线程附加 返回非空" : "线程附加 返回空");
 
     int status = 0;
-    void *image = p_open((char *)payload_dll, payload_dll_len, 1, &status, 0, PAYLOAD_NAME);
-    if (!image) { plog("[proxy] mono_image_open 失败"); return; }
+    diag_stage("打开托管映像 开始");
+    /* 载荷是异或加密进代理的（见 build_proxy.py gen_header）：在进程内解到私有缓冲，
+       交给 mono（need_copy=1，mono 自己复制一份）后立刻抹零 —— 文件里没有明文 PE，
+       内存里也不留整块明文程序集。 */
+    static u8 payload_plain[512 * 1024];
+    u32 pi;
+    if (payload_dll_len > sizeof(payload_plain)) { plog("[proxy] 载荷过大，放弃"); return; }
+    for (pi = 0; pi < payload_dll_len; pi++) payload_plain[pi] = (u8)(payload_dll[pi] ^ payload_key[pi % 32]);
+    plog("[proxy] 载荷已解密到进程内缓冲");
+    void *image = p_open((char *)payload_plain, payload_dll_len, 1, &status, 0, PAYLOAD_NAME);
+    for (pi = 0; pi < payload_dll_len; pi++) payload_plain[pi] = 0;
+    plog_n("[proxy-diag] 打开托管映像 status=", (u32)status);
+    if (!image) {
+        plog("[proxy] mono_image_open 失败");
+        if (p_detach && mthread) p_detach(mthread);
+        return;
+    }
 
     status = 0;
+    diag_stage("加载托管程序集 开始");
     void *asm_ = p_load(image, PAYLOAD_NAME, &status, 0);
-    if (!asm_) { plog("[proxy] mono_assembly_load_from_full 失败"); return; }
+    plog_n("[proxy-diag] 加载托管程序集 status=", (u32)status);
+    if (!asm_) {
+        plog("[proxy] mono_assembly_load_from_full 失败");
+        if (p_detach && mthread) p_detach(mthread);
+        return;
+    }
 
+    diag_stage("查找托管入口类 开始");
     void *klass = p_class(image, "SsjjRisk", "Loader");
-    if (!klass) { plog("[proxy] 找不到 SsjjRisk.Loader"); return; }
+    if (!klass) {
+        plog("[proxy] 找不到 SsjjRisk.Loader");
+        if (p_detach && mthread) p_detach(mthread);
+        return;
+    }
 
+    diag_stage("查找托管入口方法 开始");
     void *method = p_method(klass, "Load", 0);
-    if (!method) { plog("[proxy] 找不到 Loader.Load()"); return; }
+    if (!method) {
+        plog("[proxy] 找不到 Loader.Load()");
+        if (p_detach && mthread) p_detach(mthread);
+        return;
+    }
 
+    diag_stage("调用托管入口 开始");
     plog("[proxy] 调用 SsjjRisk.Loader.Load()");
     void *exc = 0;
     p_invoke(method, 0, 0, &exc);
-    if (exc) plog("[proxy] Loader.Load 抛异常（详见 risk_inject.log）");
-    else plog("[proxy] Loader.Load 返回");
+    if (exc) { diag_stage("调用托管入口 返回异常"); plog("[proxy] Loader.Load 抛异常（详见 risk_inject.log）"); }
+    else { diag_stage("调用托管入口 正常返回"); plog("[proxy] Loader.Load 返回"); }
+    if (p_detach && mthread) {
+        diag_stage("线程分离 开始");
+        p_detach(mthread);
+        diag_stage("线程分离 完成");
+    }
 }
 
 /* ---------------- 定时器驱动（不创建任何线程） ----------------
@@ -485,13 +566,23 @@ typedef u64(__stdcall *fn_settimer)(void *, u64, u32, void *);
 typedef ibool(__stdcall *fn_killtimer)(void *, u64);
 
 static int g_step;
-static int g_done;
-static int g_renamed;
+static volatile long g_done;
+static volatile long g_renamed;
 static fn_killtimer g_killtimer;
+static u64 g_timer_id;          /* SetTimer(hWnd=0) 的真实返回值，KillTimer 必须用它 */
 
 static void stop_timer(void)
 {
-    if (g_killtimer) g_killtimer(0, 1);
+    if (g_killtimer && g_timer_id) { g_killtimer(0, g_timer_id); g_timer_id = 0; }
+}
+
+/* 第 3 条链（InInitializationOrder）只能靠 DllMain 记下的条目指针去摘 */
+static void unlink_init_chain(void)
+{
+    if (!g_entry) { plog("[proxy] 没记录 LDR 条目，跳过第 3 条链"); return; }
+    LDR_ENTRY *e = (LDR_ENTRY *)g_entry;
+    unlink_entry(&e->InInitializationOrderLinks);
+    plog("[proxy] 已摘 InInitializationOrder 链（三条链全部摘除）");
 }
 
 static void __stdcall on_timer(void *wnd, u32 msg, u64 id, u32 tick)
@@ -504,55 +595,164 @@ static void __stdcall on_timer(void *wnd, u32 msg, u64 id, u32 tick)
           正常情况下第 1~2 次就能改掉；杀软刚扫过新拷进来的 DLL 时会占几百毫秒，靠重试兜住。 */
     if (!g_renamed && g_step <= 80) {
         int hr = hide_self(g_self);
-        if (hr == 1) { g_renamed = 1; open_log(); plog("[proxy] 已把自身文件改名为 .ver.dat（躲开目录扫描）"); }
-        else if (hr == 0) { g_renamed = 1; open_log(); plog("[proxy] 自身文件已是 .ver.dat（别的进程改的）"); }
+        if (hr == 1) { g_renamed = 1; open_log(); plog("[proxy] 已把自身文件改名为 .hid.dat（躲开目录扫描）"); }
+        else if (hr == 0) { g_renamed = 1; open_log(); plog("[proxy] 自身文件已是 .hid.dat（别的进程改的）"); }
         else {
             if (g_step <= 3 || g_step % 20 == 0) { open_log(); plog_n("[proxy] 改名失败 hr=", (u32)(-hr)); }
-            if (g_step == 80) { open_log(); plog("[proxy] 自身文件改名始终失败（目录里仍是 version.dll）"); }
+            if (g_step == 80) { open_log(); plog("[proxy] 自身文件改名始终失败（目录里仍是 hid.dll）"); }
         }
     }
 
-    /* 2) 摘 PEB 链：等加载器把初始化走完再做（大约在 100ms 之后），否则会打断 LdrpInitializeThread */
+    /* 2) 保留 PEB LDR 链完整（仅在 DllMain 用 spoof_names 伪装为 System32\hid.dll）：
+          摘除全 PEB 链会导致 x64 RtlLookupFunctionEntry / RtlRaiseException 在
+          npggNT64.des 在场时发生 0xc0000005 (ntdll+0x512ee) 访问冲突。 */
     if (g_step == 1) {
         open_log();
         plog("[proxy] 定时器回调已进入（没有创建线程）");
         plog_n("[proxy] DllMain 路径伪装=", (u32)(g_spoof < 0 ? 90 : g_spoof));
         plog_n("[proxy] DllMain 摘链条数=", (u32)g_cloak_boot);
-        plog_n("[proxy] 系统 version.dll 句柄=", (u32)(g_sys_pinned != 0));
-        int n = cloak_module(g_self, 1);      /* 补摘 InInitializationOrder 链 */
-        if (n > 0) plog("[proxy] 已从 PEB 模块链表中摘除自身（枚举看不到 VERSION.dll）");
-        else plog("[proxy] PEB 摘链未命中（模块枚举仍能看到 VERSION.dll）");
+        plog_n("[proxy] 系统 hid.dll 句柄=", (u32)(g_sys_pinned != 0));
     }
 
-    /* 3) 等 mono 起来，把载荷灌进去 */
+    /* 3) 等 mono 起来并稳定 350ms 后再把载荷灌进去 */
     HMODULE mono = GetModuleHandleA("mono-2.0-bdwgc.dll");
     if (!mono) {
         if (g_step > 2400) { open_log(); plog("[proxy] 等不到 mono-2.0-bdwgc.dll，放弃"); stop_timer(); }
         return;
     }
-    if (g_step < 1) return;
+    if (g_step < 14) return;
+    if (_InterlockedCompareExchange(&g_done, 1, 0) != 0) { stop_timer(); return; }
     open_log();
-    plog("[proxy] mono 模块已就位");
-    g_done = 1;
+    plog("[proxy] mono 模块已就位（定时器路径）");
     stop_timer();
     run_payload(mono);
 }
 
 /* SetTimer 拿不到时的兜底（会创建线程，只在上面的路走不通时用） */
+/* 兜底线程：始终创建。实测有机器在 -window-mode exclusive 下主线程跑了近 3 秒
+   也没派发过一次 WM_TIMER，只靠定时器会「改名没做、载荷没加载、proxy.log 0 行」。
+   这里只做两件事：抢改名、等 mono root_domain 就绪并稳定 20ms 后灌载荷
+   （保持 PEB 链完整，与定时器路径用 g_done 原子互斥）。 */
 static u32 __stdcall worker(void *arg)
 {
     (void)arg;
     open_log();
-    plog("[proxy] 兜底线程启动（SetTimer 不可用）");
-    hide_self(g_self);
+    plog("[proxy] 后台线程启动（定时器之外的兜底路径）");
     int i;
+    for (i = 0; i < 200 && !g_renamed; i++) {
+        int hr = hide_self(g_self);
+        if (hr == 1) { g_renamed = 1; plog("[proxy] 已把自身文件改名为 .hid.dat（线程路径）"); break; }
+        if (hr == 0) { g_renamed = 1; plog("[proxy] 自身文件已是 .hid.dat（别的进程改的）"); break; }
+        Sleep(25);
+    }
+    if (!g_renamed) plog("[proxy] 线程路径改名未成功（目录里可能仍是 hid.dll）");
     for (i = 0; i < 2400; i++) {
+        if (g_done) return 0;
         HMODULE mono = GetModuleHandleA("mono-2.0-bdwgc.dll");
-        if (mono) { plog("[proxy] mono 模块已就位"); run_payload(mono); return 0; }
+        if (mono) {
+            /* 等待 Mono 完成 root_domain 初始化，并短暂等待 20ms 让 root_domain 稳定，
+               同时尽量抢在 npggNT64.des 激活之前完成 mono_runtime_invoke。 */
+            fn_root p_root = (fn_root)GetProcAddress(mono, "mono_get_root_domain");
+            if (!p_root) {
+                plog("[proxy] 找不到 mono_get_root_domain（线程路径），放弃");
+                return 0;
+            }
+            int j;
+            void *dom = 0;
+            for (j = 0; j < 1500; j++) {
+                if (g_done) return 0;
+                dom = p_root();
+                if (dom) break;
+                Sleep(10);
+            }
+            if (!dom) {
+                plog("[proxy] 等待 mono root_domain 超时（线程路径），放弃");
+                return 0;
+            }
+            for (j = 0; j < 2; j++) {
+                if (g_done) return 0;
+                Sleep(10);
+            }
+            if (_InterlockedCompareExchange(&g_done, 1, 0) == 0) {
+                plog("[proxy] mono root_domain 已稳定就位，立即执行注入（线程路径）");
+                run_payload(mono);
+            }
+            return 0;
+        }
         Sleep(25);
     }
     plog("[proxy] 等不到 mono-2.0-bdwgc.dll，放弃");
     return 0;
+}
+
+static u16 to_lower_ascii(u16 c)
+{
+    return (c >= 'A' && c <= 'Z') ? (u16)(c + ('a' - 'A')) : c;
+}
+
+/* 仅允许在战斗端主进程 SSJJ_BattleClient_Unity.exe 中激活代理逻辑。
+   同目录的 UnityCrashHandler64.exe 等辅助进程也会加载本地 version.dll；
+   若不过滤宿主进程，它们会抢先执行 hide_self() 把 version.dll 改名为 .ver.dat，
+   导致真正的战斗端随后找不到本地 DLL 而回退系统 System32\version.dll，换肤彻底失效。 */
+static int is_battle_client_host(void)
+{
+    u16 exe[520];
+    u32 n = GetModuleFileNameW(0, exe, 520);
+    if (n == 0 || n >= 520) return 0;
+    int start = 0, i;
+    for (i = 0; i < (int)n; i++) {
+        if (exe[i] == '\\' || exe[i] == '/') start = i + 1;
+    }
+    const char *want = "ssjj_battleclient_unity.exe";
+    int j = 0;
+    while (want[j] && exe[start + j]) {
+        if (to_lower_ascii(exe[start + j]) != (u16)(unsigned char)want[j]) return 0;
+        j++;
+    }
+    return want[j] == 0 && exe[start + j] == 0;
+}
+
+static int get_host_basename_utf8(char *out, int cap)
+{
+    u16 exe[520];
+    u32 n = GetModuleFileNameW(0, exe, 520);
+    if (n == 0 || n >= 520) {
+        if (cap > 0) out[0] = 0;
+        return 0;
+    }
+    int start = 0, i;
+    for (i = 0; i < (int)n; i++) {
+        if (exe[i] == '\\' || exe[i] == '/') start = i + 1;
+    }
+    int j = 0;
+    while (exe[start + j] && j < cap - 1) {
+        u16 c = exe[start + j];
+        out[j] = (c < 128) ? (char)c : '?';
+        j++;
+    }
+    out[j] = 0;
+    return j;
+}
+
+static void log_attach(u32 pid, int match, const char *host)
+{
+    char buf[256];
+    int n = 0, k = 0;
+    const char *p1 = "[proxy] ATTACH pid=";
+    while (p1[k] && n < 240) buf[n++] = p1[k++];
+    char tmp[16];
+    int tk = 0;
+    if (pid == 0) tmp[tk++] = '0';
+    while (pid > 0) { tmp[tk++] = (char)('0' + (pid % 10)); pid /= 10; }
+    while (tk > 0 && n < 240) buf[n++] = tmp[--tk];
+    const char *p2 = match ? " match=1 host=" : " match=0 host=";
+    k = 0;
+    while (p2[k] && n < 240) buf[n++] = p2[k++];
+    k = 0;
+    while (host && host[k] && n < 254) buf[n++] = host[k++];
+    buf[n] = 0;
+    open_log();
+    plog(buf);
 }
 
 ibool __stdcall DllMain(HANDLE mod, u32 reason, void *reserved)
@@ -560,6 +760,18 @@ ibool __stdcall DllMain(HANDLE mod, u32 reason, void *reserved)
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = (HMODULE)mod;
+        int is_battle = is_battle_client_host();
+        {
+            char host[128];
+            get_host_basename_utf8(host, (int)sizeof(host));
+            log_attach(GetCurrentProcessId(), is_battle, host[0] ? host : "?");
+        }
+        if (!is_battle) {
+            /* 非战斗端进程（如 UnityCrashHandler64.exe）：仅加载系统 hid.dll 做纯 API 转发透传，
+               严禁改名、严禁摘链、严禁挂定时器、严禁起后台线程。 */
+            g_sys_pinned = LoadLibraryA("C:\\Windows\\System32\\hid.dll");
+            return 1;
+        }
         /* 改名必须赶在游戏自己的自检扫描之前：它在启动 ~90ms 就枚举 exe 旁文件并上报
            「Suspicious proxy DLL exists beside game exe」。定时器第一次回调要 200ms，
            太晚；DllMain 里只做一次 MoveFile，代价是一次文件元数据操作，可以接受。 */
@@ -574,24 +786,34 @@ ibool __stdcall DllMain(HANDLE mod, u32 reason, void *reserved)
         {
             /* 顺序很关键：
                1) 先取真实路径（伪装之后就取不到了）；
-               2) 再 LoadLibrary 钉住系统 version.dll（伪装之后按路径查会命中自己）；
-               3) 伪装 LDR 里的路径；
-               4) 最后摘 InLoadOrder / InMemoryOrder 链。 */
+               2) 再 LoadLibrary 钉住系统 hid.dll（伪装之后按路径查会命中自己）；
+               3) 伪装 LDR 里的路径为 C:\Windows\System32\hid.dll；
+               4) 保留 PEB LDR 链完整，避免 x64 异常展开表 / RtlRaiseException 在 npggNT64.des 下访问冲突。 */
             u32 rn = GetModuleFileNameW((HMODULE)mod, g_real_path, 520);
             if (rn == 0 || rn >= 520) g_real_path[0] = 0;
-            g_sys_pinned = LoadLibraryA("C:\\Windows\\System32\\version.dll");
+            g_sys_pinned = LoadLibraryA("C:\\Windows\\System32\\hid.dll");
             g_spoof = spoof_names((HMODULE)mod);
-            g_cloak_boot = cloak_module((HMODULE)mod, 0);
+            g_cloak_boot = 0;
         }
+        /* DllMain 里就把第一行写进日志：以前的版本一旦定时器没派发，proxy.log 就是 0 行，
+           现场只能看到「游戏自己退出」，根本没法判断是改名失败还是根本没进来。 */
+        open_log();
+        plog_n("[proxy] DllMain 进入 pid=", GetCurrentProcessId());
+        plog_n("[proxy] 路径伪装=", (u32)(g_spoof < 0 ? 90 : g_spoof));
+
         HMODULE u = GetModuleHandleA("user32.dll");
         fn_settimer pset = u ? (fn_settimer)GetProcAddress(u, "SetTimer") : 0;
         g_killtimer = u ? (fn_killtimer)GetProcAddress(u, "KillTimer") : 0;
         if (pset) {
-            if (!pset(0, 1, 25, (void *)on_timer)) {
-                u32 tid = 0;
-                CreateThread(0, 0, worker, mod, 0, &tid);
-            }
+            u64 id = (u64)pset(0, 1, 25, (void *)on_timer);
+            g_timer_id = id;
+            if (!id) plog("[proxy] SetTimer 失败，只靠后台线程");
         } else {
+            plog("[proxy] 取不到 SetTimer，只靠后台线程");
+        }
+        /* 定时器与线程两条路都开：定时器没派发时线程顶上，线程被拦时定时器顶上，
+           两边用 g_done / g_renamed 互斥，不会重复加载载荷。 */
+        {
             u32 tid = 0;
             CreateThread(0, 0, worker, mod, 0, &tid);
         }

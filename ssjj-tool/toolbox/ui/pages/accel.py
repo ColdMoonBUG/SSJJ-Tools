@@ -1,13 +1,22 @@
 # -*- coding: utf-8 -*-
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout, QLabel,
-                               QPushButton, QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QFileDialog, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QPushButton, QVBoxLayout)
 
 import backend
-from ui.widgets import Badge, Card, LogBox, Page, StatTile, dim, page_header
+from ui.widgets import Badge, Card, LogBox, ScrollPage, StatTile, dim, page_header
 
 
-class AccelPage(Page):
+def _open_resources(page):
+    """资源下载页已合并进本页入口，这里只做跳转。"""
+    win = getattr(page, "win", None) or getattr(page, "parent", None)
+    try:
+        win.goto("res")
+    except Exception:
+        pass
+
+
+class AccelPage(ScrollPage):
     TITLE = "加速服务"
 
     def __init__(self, app):
@@ -15,8 +24,7 @@ class AccelPage(Page):
         self._busy = False
         self._refreshing = False
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 26)
+        root = self.root
         root.setSpacing(14)
 
         self.badge = Badge("检查中")
@@ -83,6 +91,25 @@ class AccelPage(Page):
         info.add_layout(btns)
         root.addWidget(info)
 
+        resources = Card("本地缓存与资源下载", "选择一个缓存文件夹：已有缓存会直接复用，新下载的大厅资源也会写入这里。")
+        cache_row = QHBoxLayout()
+        self.ed_cache_dir = QLineEdit(backend.lobby_cache_selected_dir())
+        self.ed_cache_dir.setPlaceholderText("选择已有 lobby_res_cache，或输入新目录")
+        self.btn_cache_browse = QPushButton("选择缓存路径")
+        cache_row.addWidget(self.ed_cache_dir, 1)
+        cache_row.addWidget(self.btn_cache_browse)
+        resources.add_layout(cache_row)
+        self.lb_cache_path = dim("当前大厅缓存：" + backend.lobby_cache_dir(), small=True)
+        self.lb_cache_path.setWordWrap(True)
+        resources.add(self.lb_cache_path)
+        self.btn_resources = QPushButton("下载全部资源到此文件夹")
+        self.btn_resources.setObjectName("Primary")
+        self.btn_resources.clicked.connect(lambda: self.app.goto("res"))
+        self.btn_cache_browse.clicked.connect(self._browse_cache)
+        self.ed_cache_dir.returnPressed.connect(self._apply_cache)
+        resources.add(self.btn_resources)
+        root.addWidget(resources)
+
         log_card = Card("运行日志")
         self.chk_auto = QCheckBox("自动刷新")
         self.chk_auto.setChecked(True)
@@ -91,6 +118,7 @@ class AccelPage(Page):
         open_btn.clicked.connect(lambda: backend.open_path(backend.C.LOG))
         log_card.add_header_widget(open_btn)
         self.log_view = LogBox()
+        self.log_view.setMinimumHeight(180)
         log_card.add(self.log_view, 1)
         root.addWidget(log_card, 1)
 
@@ -147,6 +175,12 @@ class AccelPage(Page):
         rate = up.get("rate")
         self.lb_up.setText("%s%s" % (ip, (" · %.0f KB/s" % (rate / 1024)) if rate else ""))
         self.lb_lib.setText("%s / %d 个文件" % (backend.human(d["b"]), d["n"]))
+        active = backend.lobby_cache_dir()
+        selected = backend.lobby_cache_selected_dir()
+        self.lb_cache_path.setText("当前大厅缓存：" + active +
+                                   ("\n待切换到：" + selected if selected != active else ""))
+        if not self.ed_cache_dir.hasFocus():
+            self.ed_cache_dir.setText(selected)
 
         s = d.get("stats") or {}
         hit, miss = s.get("hit", 0), s.get("miss", 0)
@@ -192,3 +226,15 @@ class AccelPage(Page):
 
     def _uninstall_ca(self):
         self._busy_op(backend.accel_uninstall_ca, "卸载根证书")
+
+    def _browse_cache(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择缓存路径文件夹", self.ed_cache_dir.text() or backend.lobby_cache_dir())
+        if chosen:
+            self.ed_cache_dir.setText(chosen)
+            self._apply_cache()
+
+    def _apply_cache(self):
+        ok, message = backend.lobby_set_cache_dir(self.ed_cache_dir.text())
+        self.log_view.line(("[OK] " if ok else "[!] ") + message)
+        self.refresh()

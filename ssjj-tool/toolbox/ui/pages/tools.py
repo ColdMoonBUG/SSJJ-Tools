@@ -1,82 +1,66 @@
 # -*- coding: utf-8 -*-
-from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                               QVBoxLayout)
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton
 
 import backend
+from lanzou_update import FOLDER_PASSWORD, FOLDER_URL
+from ui.diagnostic_export import choose_diagnostic_path
 from ui.widgets import Badge, Card, ScrollPage, dim, page_header
 
-VERSION = "1.1.0"
-
-
 class ToolsPage(ScrollPage):
-    TITLE = "工具"
+    TITLE = "设置"
 
     def __init__(self, app):
         super().__init__(app)
         self._busy = False
+        self._latest_info = None
 
         self.root.addWidget(page_header(
-            "工具与设置", "系统集成和常用入口。所有写系统位置的操作都需要管理员权限。"))
+            "设置", "软件更新、诊断日志导出与常用目录。服务与 hosts 已全部整合至「本地加速」页。"))
 
-        row = QHBoxLayout()
-        row.setSpacing(14)
+        # ---------------- 软件更新
+        upd = Card("软件更新", "更新统一在蓝奏云发布，检查后可直接打开最新文件", glyph="\uE895")
+        self.badge_upd = Badge("当前 v%s" % backend.app_version())
+        upd.add_header_widget(self.badge_upd)
 
-        svc = Card("服务", "守护进程与开机自启", glyph="\uE768")
-        self.badge_svc = Badge("检查中")
-        svc.add_header_widget(self.badge_svc)
-        r1 = QHBoxLayout()
-        r1.setSpacing(8)
-        b_start = QPushButton("启动加速服务")
-        b_start.clicked.connect(self._start)
-        b_stop = QPushButton("停止并还原 hosts")
-        b_stop.setObjectName("Danger")
-        b_stop.clicked.connect(self._stop)
-        b_restart = QPushButton("重启服务")
-        b_restart.clicked.connect(self._restart)
-        for b in (b_start, b_stop, b_restart):
-            r1.addWidget(b)
-        r1.addStretch(1)
-        svc.add_layout(r1)
-        self.badge_auto = Badge("开机自启：检查中")
-        svc.add(self.badge_auto)
-        r2 = QHBoxLayout()
-        r2.setSpacing(8)
-        b_auto_on = QPushButton("启用开机自启")
-        b_auto_on.clicked.connect(lambda: self._auto(True))
-        b_auto_off = QPushButton("取消开机自启")
-        b_auto_off.clicked.connect(lambda: self._auto(False))
-        r2.addWidget(b_auto_on)
-        r2.addWidget(b_auto_off)
-        r2.addStretch(1)
-        svc.add_layout(r2)
-        svc.add(dim("开机自启用登录计划任务（最高权限），登录后静默拉起加速服务，不弹 UAC。",
-                    small=True))
-        row.addWidget(svc, 1)
+        r_upd = QHBoxLayout()
+        r_upd.setSpacing(8)
+        self.btn_check_upd = QPushButton("检查更新")
+        self.btn_check_upd.clicked.connect(self._check_update)
+        self.btn_open_upd = QPushButton("打开更新")
+        self.btn_open_upd.setObjectName("Primary")
+        self.btn_open_upd.clicked.connect(self._open_update)
+        r_upd.addWidget(self.btn_check_upd)
+        r_upd.addWidget(self.btn_open_upd)
+        r_upd.addStretch(1)
+        upd.add_layout(r_upd)
 
-        hostcard = Card("hosts 与权限", "只维护带标记的那一行", glyph="\uE774")
-        self.badge_hosts = Badge("hosts：检查中")
-        hostcard.add_header_widget(self.badge_hosts)
-        r3 = QHBoxLayout()
-        r3.setSpacing(8)
-        b_h_on = QPushButton("写入 hosts 标记")
-        b_h_on.clicked.connect(lambda: self._hosts(True))
-        b_h_off = QPushButton("移除 hosts 标记")
-        b_h_off.clicked.connect(lambda: self._hosts(False))
-        r3.addWidget(b_h_on)
-        r3.addWidget(b_h_off)
-        r3.addStretch(1)
-        hostcard.add_layout(r3)
-        self.badge_admin = Badge("权限：检查中")
-        hostcard.add(self.badge_admin)
-        self.btn_elevate = QPushButton("以管理员身份重启工具箱")
-        self.btn_elevate.clicked.connect(self._elevate)
-        hostcard.add(self.btn_elevate)
-        hostcard.add(dim("hosts 只加一行：127.0.0.1 cdn.4399ssjj.com # ssjj-local-cdn，"
-                         "其余行不动。", small=True))
-        row.addWidget(hostcard, 1)
-        self.root.addLayout(row)
+        self.lb_upd_msg = dim("更新请前往蓝奏云；点击「检查更新」或「打开更新」。如需提取码：%s。" % FOLDER_PASSWORD, small=True)
+        self.lb_upd_msg.setWordWrap(True)
+        self.lb_upd_msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        upd.add(self.lb_upd_msg)
+        self.root.addWidget(upd)
 
-        dirs = Card("目录", "一键直达")
+        # ---------------- 诊断日志导出
+        diag = Card("诊断日志", "遇到进游戏卡住或闪退时，导出脱敏日志发到反馈群排查", glyph="\uE9F9")
+        r_diag = QHBoxLayout()
+        r_diag.setSpacing(8)
+        self.btn_export = QPushButton("导出本次诊断日志")
+        self.btn_export.setToolTip("选择保存位置，导出游戏、工具箱与 Windows 崩溃日志（自动脱敏）")
+        self.btn_export.clicked.connect(self._export_diagnostics)
+        r_diag.addWidget(self.btn_export)
+        r_diag.addStretch(1)
+        diag.add_layout(r_diag)
+
+        self.lb_export_msg = dim("导出文件不含账号密码等私密信息，可放心发给开发者排查。", small=True)
+        self.lb_export_msg.setWordWrap(True)
+        self.lb_export_msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        diag.add(self.lb_export_msg)
+        self.root.addWidget(diag)
+
+        # ---------------- 常用目录
+        dirs = Card("目录", "一键直达", glyph="\uE8B7")
         r4 = QHBoxLayout()
         r4.setSpacing(8)
         for label, path in (
@@ -92,24 +76,29 @@ class ToolsPage(ScrollPage):
         dirs.add_layout(r4)
         self.lb_data = QLabel("数据目录：%s" % backend.DATA)
         self.lb_data.setObjectName("DimSmall")
+        self.lb_data.setTextInteractionFlags(Qt.TextSelectableByMouse)
         dirs.add(self.lb_data)
         self.root.addWidget(dirs)
 
-        about = Card("关于")
+        # ---------------- 关于
+        about = Card("关于", glyph="\uE946")
         g = QGridLayout()
         g.setHorizontalSpacing(24)
         g.setVerticalSpacing(8)
         for i, (k, v) in enumerate((
             ("名称", "生死狙击工具箱"),
-            ("版本", VERSION),
-            ("打包模式", "单文件 exe" if backend.IS_FROZEN else "源码运行"),
-            ("说明", "本地资源加速与外观配置整合。不注入游戏进程，不含对战辅助功能。"),
+            ("版本", "v%s" % backend.app_version()),
+            ("打包模式", "单文件便携 exe" if backend.IS_FROZEN else "源码运行"),
+            ("BUG 反馈群", "QQ群：193808764"),
+            ("更新地址", FOLDER_URL),
+            ("源码仓库", "https://github.com/ColdMoonBUG/SSJJ-Tools"),
         )):
             lab = QLabel(k)
             lab.setObjectName("Dim")
             g.addWidget(lab, i, 0)
             val = QLabel(v)
             val.setWordWrap(True)
+            val.setTextInteractionFlags(Qt.TextSelectableByMouse)
             g.addWidget(val, i, 1)
         g.setColumnStretch(1, 1)
         about.add_layout(g)
@@ -121,59 +110,98 @@ class ToolsPage(ScrollPage):
         self.refresh()
 
     def refresh(self):
-        def job(_w):
-            return {"running": backend.accel_running(),
-                    "hosts": backend.hosts_marked(),
-                    "auto": backend.autostart_state(),
-                    "admin": backend.is_admin()}
+        if not self._busy and self._latest_info is None:
+            self.badge_upd.setText("当前 v%s" % backend.app_version())
 
-        self.run(job, on_done=self._apply)
-
-    def _apply(self, d):
-        if not d:
+    # ------------------------------------------------------------ 更新
+    def apply_update_info(self, info):
+        if not isinstance(info, dict):
+            self.badge_upd.setText("检查失败")
+            self.badge_upd.state("bad")
+            self.lb_upd_msg.setText("检查更新异常，可点击「打开更新」前往蓝奏云（提取码：%s）。" % FOLDER_PASSWORD)
             return
-        self.badge_svc.setText("服务：运行中" if d["running"] else "服务：未运行")
-        self.badge_svc.state("ok" if d["running"] else "bad")
-        self.badge_auto.setText("开机自启：已启用" if d["auto"] else "开机自启：未启用")
-        self.badge_auto.state("ok" if d["auto"] else "")
-        self.badge_hosts.setText("hosts：已写入" if d["hosts"] else "hosts：未写入")
-        self.badge_hosts.state("ok" if d["hosts"] else "warn")
-        self.badge_admin.setText("权限：管理员" if d["admin"] else "权限：普通用户")
-        self.badge_admin.state("ok" if d["admin"] else "warn")
-        self.btn_elevate.setEnabled(not d["admin"])
+        self._latest_info = info
+        if not info.get("ok"):
+            self.badge_upd.setText("检查失败")
+            self.badge_upd.state("bad")
+            self.lb_upd_msg.setText("%s；可点击「打开更新」前往蓝奏云（提取码：%s）。" %
+                                    (info.get("error") or "无法连接蓝奏云", FOLDER_PASSWORD))
+            return
+        if info.get("has_update"):
+            latest = info.get("latest") or info.get("tag")
+            asset = info.get("asset_name") or ""
+            sz_mb = (info.get("asset_size") or 0) / 1048576.0
+            self.badge_upd.setText("发现新版本 v%s" % latest)
+            self.badge_upd.state("ok")
+            self.lb_upd_msg.setText("蓝奏云有 v%s（%s，约 %.1f MB），点击「打开更新」前往下载。" %
+                                    (latest, asset, sz_mb))
+        else:
+            self.badge_upd.setText("已是最新 v%s" % backend.app_version())
+            self.badge_upd.state("ok")
+            self.lb_upd_msg.setText("当前已是最新版本（v%s）；点击「打开更新」可查看蓝奏云文件。" % backend.app_version())
 
-    # ------------------------------------------------------------ 动作
-    def _op(self, fn):
+    def _check_update(self):
         if self._busy:
             return
         self._busy = True
+        self.btn_check_upd.setEnabled(False)
+        self.badge_upd.setText("检查中…")
+        self.badge_upd.state("")
+        self.lb_upd_msg.setText("正在检查蓝奏云更新目录…")
 
-        def done(_r):
+        def job(_w):
+            return backend.check_update()
+
+        def done(info):
             self._busy = False
-            self.refresh()
+            self.btn_check_upd.setEnabled(True)
+            self.apply_update_info(info)
 
-        self.run(lambda _w: fn(), on_done=done)
+        self.run(job, on_done=done)
 
-    def _start(self):
-        self._op(backend.accel_start)
+    def _open_update(self):
+        if self._busy:
+            return
+        self._busy = True
+        self.btn_check_upd.setEnabled(False)
+        self.btn_open_upd.setEnabled(False)
+        self.lb_upd_msg.setText("正在解析蓝奏云最新文件链接…")
 
-    def _stop(self):
-        self._op(backend.accel_stop)
+        def job(_worker):
+            return backend.update_open_url(self._latest_info)
 
-    def _restart(self):
-        self._op(backend.accel_restart)
+        def done(result):
+            self._busy = False
+            self.btn_check_upd.setEnabled(True)
+            self.btn_open_upd.setEnabled(True)
+            url, detail = result or (FOLDER_URL, "直链解析失败，已打开蓝奏云目录")
+            if QDesktopServices.openUrl(QUrl(url)):
+                self.lb_upd_msg.setText(detail)
+            elif url != FOLDER_URL and QDesktopServices.openUrl(QUrl(FOLDER_URL)):
+                self.lb_upd_msg.setText("直链无法打开，已打开蓝奏云目录（提取码：%s）。" % FOLDER_PASSWORD)
+            else:
+                self.lb_upd_msg.setText("浏览器未能打开蓝奏云，请复制更新地址：%s（提取码：%s）。" %
+                                        (FOLDER_URL, FOLDER_PASSWORD))
 
-    def _auto(self, add):
-        ok, msg = backend.autostart(add)
-        self.refresh()
+        self.run(job, on_done=done)
 
-    def _hosts(self, add):
-        def fn():
-            backend.C.hosts_set(add)
-            return add
+    # ------------------------------------------------------------ 诊断日志导出
+    def _export_diagnostics(self):
+        destination = choose_diagnostic_path(self)
+        if not destination:
+            return
+        self.btn_export.setEnabled(False)
+        self.lb_export_msg.setText("正在导出本次会话诊断日志…")
 
-        self._op(fn)
+        def job(_w):
+            try:
+                return True, backend.export_diagnostics(destination)
+            except Exception as exc:
+                return False, repr(exc)
 
-    def _elevate(self):
-        backend.elevate()
-        self.app.close()
+        def done(result):
+            self.btn_export.setEnabled(True)
+            ok, msg = result or (False, "导出未完成")
+            self.lb_export_msg.setText(("诊断文件已保存：" if ok else "导出失败：") + str(msg))
+
+        self.run(job, on_done=done)

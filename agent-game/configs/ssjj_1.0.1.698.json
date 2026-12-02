@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "1.0",
+  "notes": "SSJJ-4399 战斗端 1.0.1.698 (Unity 2019.4.14f1 + D3D11 + Mono x64) 版本化配置。主模块与版本哈希已由子代理 A 静态核验；动态偏移均保持 null，待活体对局实测后填充，严禁编造假偏移。",
+  "targetBuild": {
+    "gameName": "SSJJ-4399 (生死狙击)",
+    "processName": "SSJJ_BattleClient_Unity.exe",
+    "windowClassName": "UnityWndClass",
+    "mainModuleName": "SSJJ_BattleClient_Unity.exe",
+    "mainModuleSha256": "60643AB829D7FA7BE17C1569269F1DEE0DB276F23AD1E8E94B952E959DD5892E",
+    "architecture": "x64",
+    "buildVersion": "1.0.1.698 (Unity 2019.4.14f1)"
+  },
+  "offsets": {
+    "matrixLayout": "RowMajor",
+    "entityListRva": null,
+    "entityListPointerChain": null,
+    "entityCountOffset": null,
+    "cameraMatrixRva": null,
+    "cameraMatrixPointerChain": null,
+    "localPlayerRva": null,
+    "localPlayerPointerChain": null,
+    "entityFields": {
+      "team": null,
+      "health": null,
+      "maxHealth": null,
+      "worldPosition": null,
+      "headPosition": null,
+      "viewAngles": null
+    }
+  },
+  "esp": {
+    "enabledByDefault": false,
+    "showBoxes": true,
+    "showHealthBar": true,
+    "showDistance": true,
+    "showTeammates": false,
+    "maxDistanceMeters": 150.0,
+    "targetFps": 60
+  },
+  "aimbot": {
+    "enabledByDefault": false,
+    "fovPixels": 120.0,
+    "smoothFactor": 0.25,
+    "targetHead": true,
+    "ignoreTeammates": true,
+    "maxDeltaPerTick": 25.0
+  },
+  "hotkeys": {
+    "toggleEspVk": 117,
+    "toggleAimbotVk": 118,
+    "aimHoldVk": 2,
+    "safeExitVk": 35
+  }
+}

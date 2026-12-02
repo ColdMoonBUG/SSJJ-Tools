@@ -29,7 +29,8 @@ def data_dir():
             return Path(d["data_root"])
     except Exception:
         pass
-    for cand in (app_dir(), app_dir().parent):
+    cands = (app_dir(),) if getattr(sys, "frozen", False) else (app_dir(), app_dir().parent)
+    for cand in cands:
         if (cand / "lobby_res_cache").is_dir():
             return cand
     # 免安装分发：exe 放在只读位置（U 盘只读、Program Files、压缩包内直接双击）时，
@@ -61,10 +62,11 @@ def bootstrap():
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
     data = data_dir()
+    import ssjj_paths as P
+    import cache_location
+    P.CACHE_DIR = cache_location.selected_dir(data / "lobby_res_cache")
+    P.MANIFEST_DIR = os.path.join(P.CACHE_DIR, "config")
     if getattr(sys, "frozen", False):
-        import ssjj_paths as P
         P.HERE = str(data)
-        P.CACHE_DIR = os.path.join(str(data), "lobby_res_cache")
-        P.MANIFEST_DIR = os.path.join(P.CACHE_DIR, "config")
         P.UPSTREAM_FILE = os.path.join(str(data), "upstream.json")
     return data

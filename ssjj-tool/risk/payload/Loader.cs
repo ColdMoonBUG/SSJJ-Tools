@@ -88,8 +88,63 @@ namespace SsjjRisk
             return Path.Combine(Path.GetTempPath(), "ssjj_risk.log");
         }
 
+        static int _verboseFlag = -1; // -1=未检测, 0=静默, 1=开启日志
+
+        /// <summary>
+        /// 默认写日志：只认「显式关闭」。旧实现是「文件存在才写」，结果默认全静默，
+        /// 用户那边表现成「注入成功但 risk_inject.log 一行不涨」，诊断包拿不到现场。
+        /// 想要干净就写 off/0/false/no 到 risk_verbose.txt。
+        /// </summary>
+        static bool IsVerbose()
+        {
+            if (_verboseFlag >= 0) return _verboseFlag == 1;
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ssjj-toolbox");
+                string f = Path.Combine(dir, "risk_verbose.txt");
+                if (!File.Exists(f)) { _verboseFlag = 1; return true; }
+                string v = "";
+                try { v = File.ReadAllText(f).Trim().ToLowerInvariant(); } catch { }
+                _verboseFlag = (v == "off" || v == "0" || v == "false" || v == "no") ? 0 : 1;
+            }
+            catch { _verboseFlag = 1; }
+            return _verboseFlag == 1;
+        }
+
+        static int _hardFlag = -1;
+
+        /// <summary>
+        /// 强杀模式（Hard Mode）：拦截 GG 的原生检测与结束进程通道。
+        /// 由 %LOCALAPPDATA%\ssjj-toolbox\risk_hard.txt 控制，内容 on/1/true/yes 才开；
+        /// 文件不存在 = 关 —— 普通版本的原有行为一行都不变。
+        /// 另可用环境变量 SSJJ_HARD_MODE=1 强制开（方便裸起调试）。
+        /// </summary>
+        public static bool HardMode()
+        {
+            if (_hardFlag >= 0) return _hardFlag == 1;
+            try
+            {
+                if (string.Equals(Environment.GetEnvironmentVariable("SSJJ_HARD_MODE"), "1",
+                                  StringComparison.Ordinal))
+                { _hardFlag = 1; return true; }
+                string p = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ssjj-toolbox", "risk_hard.txt");
+                // 普通版与界面一致：只有显式写 on 才启用强杀。
+                if (!File.Exists(p)) { _hardFlag = 0; return false; }
+                string v = "";
+                try { v = File.ReadAllText(p).Trim().ToLowerInvariant(); } catch { }
+                _hardFlag = (v == "on" || v == "1" || v == "true" || v == "yes") ? 1 : 0;
+            }
+            catch { _hardFlag = 0; }
+            return _hardFlag == 1;
+        }
+
         public static void Log(string msg)
         {
+            if (!IsVerbose()) return;
             lock (_lock)
             {
                 string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + msg + Environment.NewLine;
@@ -117,19 +172,24 @@ namespace SsjjRisk
         [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
         static extern IntPtr GetModuleHandleA(string name);
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
-        static extern IntPtr LoadLibraryA(string name);
-
         /// <summary>GameGuard 的用户态模块在不在本进程里。
         /// 真会话里它比我们早加载；我们裸起测试时它要 3 秒才出现——
-        /// 这条日志用来区分两种环境，别再拿裸起的结果当准。</summary>
+        /// 这条日志用来区分两种环境，别再拿裸起的结果当准。
+        ///
+        /// 这里**绝对不能 LoadLibrary**：以前第 186 行会主动 LoadLibraryA("npggNT64.des")，
+        /// 等于在 GG 没准备好时替它把模块拉起来，还多一份引用计数；
+        /// 收尾时 GG 自己 FreeLibrary，模块处于「半死」状态，残留线程再进就 0xC0000005。
+        /// 探测只用 GetModuleHandle，不改变模块引用计数。</summary>
         static string NpggState()
         {
             try
             {
+                // 只探测，不加载，也不 PIN。
+                // PIN 会让 npgg 永远卸不掉，而 npgg 收尾时要卸载自己；
+                // 卸不掉很可能被它判成被篡改（检测提示）。
+                // 崩溃那条只靠「不主动 LoadLibrary」就够了。
                 if (GetModuleHandleA("npggNT64.des") != IntPtr.Zero) return "npggNT64.des=已加载";
                 if (GetModuleHandleA("npggNT.des") != IntPtr.Zero) return "npggNT.des=已加载";
-                if (LoadLibraryA("npggNT64.des") != IntPtr.Zero) return "npggNT64.des=延迟加载成功";
                 return "npgg=未加载（当前是裸起环境，测不出真会话的问题）";
             }
             catch { return "npgg=未知"; }
@@ -158,18 +218,33 @@ namespace SsjjRisk
                                            BindingFlags.Static | BindingFlags.Instance |
                                            BindingFlags.FlattenHierarchy;
 
-        static bool _done;
+        static int _loadStarted;
         static bool _guardPatched;
         static bool _acePatched;
+        static bool _exitGuarded;
         static volatile bool _retryQuiet;
 
-        static void LogQ(string msg) { if (!_retryQuiet) Log(msg); }
+        internal static void LogQ(string msg) { if (!_retryQuiet) Log(msg); }
 
         /// <summary>注入入口：无参静态方法，由 mono_runtime_invoke 调用。</summary>
         public static void Load()
         {
-            if (_done) return;
-            _done = true;
+            Log("[load-diag] 已进入 Loader.Load，线程=" + Thread.CurrentThread.ManagedThreadId);
+            if (Interlocked.Exchange(ref _loadStarted, 1) != 0) return;
+            if (HardMode())
+            {
+                // 强杀模式第一件事：先把异常/退出/模块枚举三条通道堵上，
+                // 之后无论 GG 什么时候醒过来，都拿不到结论、也杀不掉进程。
+                try
+                {
+                    Shield.Install();
+                    Log("[*] 强杀模式：HardMode() = true");
+                }
+                catch (Exception ex)
+                {
+                    Log("[!] 强杀模式安装失败: " + ex.GetType().Name + " " + ex.Message);
+                }
+            }
             try
             {
                 Log("=== 风险模式载荷载入 pid=" + System.Diagnostics.Process.GetCurrentProcess().Id +
@@ -190,16 +265,28 @@ namespace SsjjRisk
                     st.Start();
                     return;
                 }
+                Log("[load-diag] 初始化步骤 1 开始");
                 _guardPatched = KillGuard();
                 Log("[*] KillGuard 返回 " + _guardPatched);
+                Log("[load-diag] 初始化步骤 2 开始");
                 _acePatched = DowngradeAce();
                 Log("[*] DowngradeAce 返回 " + _acePatched);
                 // 退出保护要在补丁之后立刻挂上：抢在 GameGuard 收尾扫描之前把字节还原。
-                try { ExitGuard.Install(); }
+                Log("[load-diag] 退出处理安装 开始");
+                try { _exitGuarded = ExitGuard.Install(false); }
                 catch (Exception ex) { Log("[exit] 安装失败: " + ex.GetType().Name + " " + ex.Message); }
+                Log("[load-diag] 退出处理安装 完成；皮肤组件启动 开始");
                 WeaponSwapper.Start();
+                Log("[load-diag] 皮肤组件启动 完成；播报组件安装 开始");
+                KillFeedSimulator.Install();
+                Log("[load-diag] 播报组件安装 完成；直播组件安装 开始");
+                StreamerMode.Install();
+                VisualCleanse.Start();
+                Log("[load-diag] 直播组件安装 完成；后台初始化 开始");
                 StartPatchRetry();
-                Log("=== 载荷收工（guard=" + _guardPatched + " ace=" + _acePatched + "） ===");
+                Log("[load-diag] 后台初始化 完成");
+                Log("=== 载荷收工（guard=" + _guardPatched + " ace=" + _acePatched + " exit=" + _exitGuarded + "） ===");
+                if (HardMode()) Log("[shield] 拦截统计: " + Shield.Stats());
             }
             catch (Exception ex)
             {
@@ -229,12 +316,15 @@ namespace SsjjRisk
                 Thread.Sleep(sec * 1000);
 
                 Log("[stage] 3/4 开始：挂退出保护");
-                try { ExitGuard.Install(); Log("[stage] 3/4 完成"); }
+                try { _exitGuarded = ExitGuard.Install(true); Log("[stage] 3/4 完成 exit=" + _exitGuarded); }
                 catch (Exception ex) { Log("[stage] 3/4 失败: " + ex.Message); }
                 Thread.Sleep(sec * 1000);
 
                 Log("[stage] 4/4 开始：装换肤 IL Hook");
                 WeaponSwapper.Start();
+                KillFeedSimulator.Install();
+                StreamerMode.Install();
+                VisualCleanse.Start();
                 Log("[stage] 4/4 完成");
                 StartPatchRetry();
                 Log("[stage] 分阶段全部完成（本局没被杀，说明这些改动都能过检测）");
@@ -253,16 +343,16 @@ namespace SsjjRisk
         /// </summary>
         static void StartPatchRetry()
         {
-            if (_guardPatched && _acePatched) return;
+            if (_guardPatched && _acePatched && _exitGuarded) return;
             Thread t = new Thread(delegate()
             {
                 try
                 {
                     // 前 3 秒用 60ms 高频轮询：RuntimeCheatGuard 的自检在启动后 1 秒内就跑，
-                    // 慢一拍就会被它先报「exe 旁边有可疑代理 DLL」。之后退回 500ms。
+                    // 慢一拍就会被它先报「exe 旁边有可疑代理 DLL」。之后退回 300ms。
                     for (int i = 0; i < 900; i++)
                     {
-                        if (_guardPatched && _acePatched) break;
+                        if (_guardPatched && _acePatched && _exitGuarded) break;
                         Thread.Sleep(i < 50 ? 60 : 300);
                         _retryQuiet = true;
                         try
@@ -279,12 +369,23 @@ namespace SsjjRisk
                                 if (ok) Log("[retry] ACE 补丁完成（第 " + (i + 1) + " 次重试）");
                                 _acePatched = ok;
                             }
+                            if (!_exitGuarded)
+                            {
+                                bool ok = ExitGuard.Install(false);
+                                if (ok) Log("[retry] 退出保护安装完成（第 " + (i + 1) + " 次重试）");
+                                _exitGuarded = ok;
+                            }
                         }
                         catch (Exception e) { Log("[retry] 异常: " + e.Message); }
                         finally { _retryQuiet = false; }
                     }
-                    if (_guardPatched && _acePatched) Log("=== 自检/ACE 已全部切断 ===");
-                    else Log("[!] 补丁重试结束仍未完成：guard=" + _guardPatched + " ace=" + _acePatched);
+                    if (!_exitGuarded)
+                    {
+                        try { _exitGuarded = ExitGuard.Install(true); }
+                        catch (Exception e) { Log("[exit] 兜底安装失败: " + e.Message); }
+                    }
+                    if (_guardPatched && _acePatched && _exitGuarded) Log("=== 自检/ACE/退出保护已全部就位 ===");
+                    else Log("[!] 补丁重试结束仍未完成：guard=" + _guardPatched + " ace=" + _acePatched + " exit=" + _exitGuarded);
                 }
                 catch (Exception e) { Log("[retry] 线程异常: " + e); }
             });
@@ -480,11 +581,12 @@ namespace SsjjRisk
         /// <summary>ACE 策略：none / teardown / full，来自 risk_ace_full.txt，缺省 none。</summary>
         static string AceMode()
         {
-            // 2026-11-25 改成缺省 none：
+            // 2026-11-25 改成缺省 none，2026-11-27 收紧历史残留兜底：
             // teardown 会打掉 AceClientManager.Exit/Close，等于不让 nProtect 正常收尾，
             // 实测「对局结束 → 进程退出」时多次崩在 npggNT64.des 自己的卸载流程里
             // （事件日志：npggNT64.des_unloaded + 0xc0000005）。
-            // none = 一点都不碰 ACE，登录/心跳/退出全走官方原样，客户端痕迹也最少。
+            // 仅当显式设置调试开关（SSJJ_ALLOW_ACE_PATCH=1 或文件内容以 debug:/force: 开头）
+            // 时才允许 teardown/full；历史残留的 bare teardown/full 一律兜底为 none。
             try
             {
                 string p = System.IO.Path.Combine(
@@ -492,9 +594,12 @@ namespace SsjjRisk
                     "ssjj-toolbox", "risk_ace_full.txt");
                 if (!System.IO.File.Exists(p)) return "none";
                 string s = System.IO.File.ReadAllText(p).Trim().ToLowerInvariant();
+                bool allowOverride = string.Equals(
+                    Environment.GetEnvironmentVariable("SSJJ_ALLOW_ACE_PATCH"), "1", StringComparison.Ordinal) ||
+                    s.StartsWith("debug:") || s.StartsWith("force:");
+                if (!allowOverride) return "none";
                 if (s.Contains("teardown")) return "teardown";
                 if (s.Contains("full")) return "full";
-                if (s.Length == 0 || s.Contains("none")) return "none";
                 return "none";
             }
             catch { return "none"; }
@@ -699,9 +804,18 @@ namespace SsjjRisk
             int hooks = 0;
             try { hooks = WeaponSwapper.UninstallHooks(); }
             catch (Exception e) { Log("[restore] 撤销 detour 失败: " + e.GetType().Name + " " + e.Message); }
+            int kf = 0;
+            try { kf = KillFeedSimulator.Restore(); }
+            catch (Exception e) { Log("[restore] 撤销击杀播报 Hook 失败: " + e.GetType().Name + " " + e.Message); }
+            int sm = 0;
+            try { sm = StreamerMode.Restore(); }
+            catch (Exception e) { Log("[restore] 撤销直播模式 Hook 失败: " + e.GetType().Name + " " + e.Message); }
+            int cleanse = 0;
+            try { cleanse = VisualCleanse.Restore(); }
+            catch (Exception e) { Log("[restore] 撤销画面净化 Hook 失败: " + e.GetType().Name + " " + e.Message); }
             int bytes = RestoreAll();
-            Log("[restore] 全部还原完成：detour " + hooks + " 个 / 首字节 " + bytes + " 处");
-            return hooks + bytes;
+            Log("[restore] 全部还原完成：detour " + (hooks + kf + sm + cleanse) + " 个 / 首字节 " + bytes + " 处");
+            return hooks + kf + sm + cleanse + bytes;
         }
 
         static string name(MethodInfo m) { return m == null ? "?" : m.DeclaringType.Name + "." + m.Name; }

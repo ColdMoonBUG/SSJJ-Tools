@@ -13,7 +13,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "numpy", "PIL", "matplotlib"],
+    excludes=["tkinter", "numpy", "matplotlib"],
     noarchive=False,
 )
 

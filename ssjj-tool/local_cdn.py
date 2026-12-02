@@ -857,6 +857,15 @@ def handle_http(conn, addr):
                             return
                         except Exception as _e:
                             log("[ov] 读取覆盖包失败 %r" % (_e,))
+            if method in ("GET", "HEAD") and path.split("?", 1)[0] == "/__ssjj_streamer_config__.json":
+                from risk import lobby_streamer
+                cfg_path = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                                        "ssjj-toolbox", "streamer_mode.json")
+                payload = lobby_streamer.read_config_payload(cfg_path)
+                conn.sendall(build_response(200, payload, "application/json; charset=utf-8",
+                                            head_only=(method == "HEAD"), keep_alive=False,
+                                            cache_control="no-cache, no-store, max-age=0"))
+                return
             # 动态接口（版本检查 / 服务器列表）先看本地短缓存：
             # 启动时这几个接口串行打，每个上游 0.5~2.4 秒，是「开游戏干等」的主因。
             dyn = dyn_get(path) if method in ("GET", "HEAD", "POST") else None

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -14,13 +15,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import boot
+import cache_location
 
 DATA = boot.bootstrap()
+
+
+def export_diagnostics(destination):
+    import diagnostics
+    return diagnostics.export(destination)
 
 import ssjj_paths as P
 import local_cdn as C
 import swf_fps
 import core
+import preload_location
 import ssjj_boost
 import exhaustive_fetch as EF
 
@@ -92,8 +100,8 @@ def accel_daemon_main():
 
 
 # ---------------------------------------------------------------- 加速服务
-def accel_running():
-    return C._ping()
+def accel_running(timeout=2):
+    return C._ping(timeout=timeout)
 
 
 def accel_stats():
@@ -269,6 +277,31 @@ def accel_stop():
 _cache_info = {"ts": 0.0, "val": None}
 
 
+def lobby_cache_dir():
+    """The directory currently used for CDN cache reads and new downloads."""
+    return str(P.CACHE_DIR)
+
+
+def lobby_cache_selected_dir():
+    """The saved directory, which can take effect after the daemon restarts."""
+    return cache_location.selected_dir(P.CACHE_DIR)
+
+
+def lobby_set_cache_dir(path):
+    ok, result = cache_location.set_dir(path)
+    if not ok:
+        return False, result
+    if accel_running():
+        return True, "已选择大厅缓存：%s；关闭并重新开启本地加速后生效。" % result
+    P.CACHE_DIR = result
+    P.MANIFEST_DIR = os.path.join(result, "config")
+    C.CACHE = result
+    C.DYN_DIR = os.path.join(result, "_dyn")
+    EF.CACHE = result
+    _cache_info.update(ts=0.0, val=None)
+    return True, "大厅资源缓存已切换为：%s；已有文件会直接复用，新资源也下载到这里。" % result
+
+
 def cache_stats(ttl=0):
     now = time.time()
     if ttl and _cache_info["val"] and now - _cache_info["ts"] < ttl:
@@ -369,7 +402,15 @@ def battle_manifest_counts(ttl=600):
 
 
 def battle_preload_dir():
-    return core.default_preload_dir()
+    return preload_location.selected_dir()
+
+
+def battle_set_preload_dir(path):
+    return preload_location.set_dir(path)
+
+
+def battle_official_preload_dir():
+    return str(preload_location.official_dir())
 
 
 def battle_cache_stats():
@@ -453,6 +494,44 @@ def fps_off():
 WOODUAN_KEY = r"Software\Wooduan"
 BATTLE_EXE = "SSJJ_BattleClient_Unity.exe"
 
+# GameSetting.xml 的索引：QualityLevel 1/2/4 = 低/中/极高；
+# TextureQuality 0/1/2 = 高/中/低，EffectParticleLevel 0..4 = 极低..极高。
+# “最低”进一步降低贴图、特效和显示距离；不触碰分辨率/帧率/音量。
+GAME_QUALITY_PRESETS = {
+    "极高": {
+        "QualityLevel": 4, "TextureQuality": 0, "EffectParticleLevel": 4,
+        "EffectParticleDistance": 100, "AntiAliasLevel": 3, "PlayerShadow": 3,
+        "OpenSkyboxEffect": 1, "ShowThirdWeapon": 1,
+    },
+    "中等": {
+        "QualityLevel": 2, "TextureQuality": 1, "EffectParticleLevel": 2,
+        "EffectParticleDistance": 50, "AntiAliasLevel": 0, "PlayerShadow": 0,
+        "OpenSkyboxEffect": 1, "ShowThirdWeapon": 1,
+    },
+    "最低": {
+        "QualityLevel": 1, "TextureQuality": 2, "EffectParticleLevel": 0,
+        "EffectParticleDistance": 0, "AntiAliasLevel": 0, "PlayerShadow": 0,
+        "OpenSkyboxEffect": 0, "ShowThirdWeapon": 0,
+    },
+}
+_QUALITY_FIELDS = tuple(GAME_QUALITY_PRESETS["极高"])
+
+
+def _quality_values(key):
+    """只接受现有的、唯一的 REG_DWORD PlayerPrefs 项，不误写 Version 项。"""
+    found = {}
+    for name in _enum_names(key):
+        match = re.fullmatch(r"([A-Za-z]+)_h\d+", name)
+        if match and match.group(1) in _QUALITY_FIELDS:
+            field = match.group(1)
+            if field in found:
+                raise ValueError("重复的游戏设置项：" + field)
+            value, typ = winreg.QueryValueEx(key, name)
+            if typ != winreg.REG_DWORD:
+                raise ValueError("游戏设置项类型不符：" + field)
+            found[field] = (name, value)
+    return found
+
 
 def _enum_names(key):
     names, i = [], 0
@@ -467,7 +546,7 @@ def _enum_names(key):
 
 
 def _pref_subs():
-    """Wooduan 下含 Unity PlayerPrefs 帧率项的注册表子键。"""
+    """Find the battle client's PlayerPrefs key, including a fresh install."""
     out = []
     try:
         root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, WOODUAN_KEY)
@@ -486,9 +565,19 @@ def _pref_subs():
                     names = _enum_names(k)
             except OSError:
                 continue
-            if any(re.match(r"^FrameLimit_h\d+$", n) for n in names):
+            if (_pref_hash_name("FrameLimitVersion") in names or
+                    _pref_hash_name("FrameLimit") in names):
                 out.append(sub)
     return out
+
+
+def _pref_hash_name(name):
+    # Unity Windows PlayerPrefs uses djb2 with XOR (confirmed against the
+    # client's FrameLimitVersion_h648307543 and VSyncVersion_h2511563662).
+    value = 5381
+    for byte in name.encode("utf-8"):
+        value = ((value * 33) ^ byte) & 0xffffffff
+    return "%s_h%d" % (name, value)
 
 
 def _pref_name(sub, pattern):
@@ -524,7 +613,7 @@ def game_fps_state():
     sub = subs[0]
     fname, limit = _pref_name(sub, r"^FrameLimit_h\d+$")
     vname, vsync = _pref_name(sub, r"^VSync_h\d+$")
-    st.update(found=fname is not None, key="HKCU\\%s\\%s" % (WOODUAN_KEY, sub),
+    st.update(found=True, key="HKCU\\%s\\%s" % (WOODUAN_KEY, sub),
               limit=int(limit) if fname else None,
               vsync=(int(vsync) != 0) if vname else None)
     return st
@@ -536,27 +625,87 @@ def game_fps_set(limit=None, vsync_off=None):
         return False, "战斗客户端正在运行：先退出游戏再写，否则退出时会被游戏覆盖。"
     subs = _pref_subs()
     if not subs:
-        return False, "没有找到游戏设置项。先启动一次战斗客户端，让它生成 FrameLimit 后再回来。"
+        return False, "没有找到战斗端设置目录。请先进入一次战斗客户端。"
     sub = subs[0]
     path = WOODUAN_KEY + "\\" + sub
     done = []
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
                             winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
-            fname, _old = _pref_name(sub, r"^FrameLimit_h\d+$")
-            if limit is not None and fname:
-                winreg.SetValueEx(k, fname, 0, winreg.REG_DWORD, int(limit))
+            if limit is not None:
+                winreg.SetValueEx(k, _pref_hash_name("FrameLimit"), 0,
+                                  winreg.REG_DWORD, int(limit))
                 done.append("帧率上限 %d fps" % int(limit))
-            vname, _v = _pref_name(sub, r"^VSync_h\d+$")
-            if vsync_off is not None and vname:
-                winreg.SetValueEx(k, vname, 0, winreg.REG_DWORD,
+            if vsync_off is not None:
+                winreg.SetValueEx(k, _pref_hash_name("VSync"), 0, winreg.REG_DWORD,
                                   0 if vsync_off else 1)
                 done.append("垂直同步" + ("关闭" if vsync_off else "开启"))
     except OSError as e:
         return False, "写注册表失败：%r" % (e,)
-    if not done:
-        return False, "游戏还没生成对应设置项，先启动一次战斗客户端。"
     return True, "已写入游戏设置：" + "，".join(done) + "。启动战斗端后生效。"
+
+
+def game_quality_state():
+    st = {"found": False, "preset": None, "missing": list(_QUALITY_FIELDS),
+          "error": None, "running": battle_running()}
+    subs = _pref_subs()
+    if not subs:
+        return st
+    st["found"] = True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WOODUAN_KEY + "\\" + subs[0]) as key:
+            values = _quality_values(key)
+    except (OSError, ValueError) as exc:
+        st["error"] = str(exc)
+        return st
+    st["missing"] = [field for field in _QUALITY_FIELDS if field not in values]
+    if not st["missing"]:
+        current = {field: value for field, (_name, value) in values.items()}
+        st["preset"] = next((label for label, preset in GAME_QUALITY_PRESETS.items()
+                             if current == preset), None)
+    return st
+
+
+def game_quality_set(preset):
+    """Write quality PlayerPrefs, including values not yet saved by the game."""
+    if preset not in GAME_QUALITY_PRESETS:
+        return False, "未知画质档位：" + str(preset)
+    if battle_running():
+        return False, "战斗客户端正在运行：先退出游戏再写，否则退出时会被游戏覆盖。"
+    subs = _pref_subs()
+    if not subs:
+        return False, "没有找到游戏设置项。先启动一次战斗客户端生成设置。"
+    path = WOODUAN_KEY + "\\" + subs[0]
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
+                            winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            values = _quality_values(key)
+            written = []
+            try:
+                for field, value in GAME_QUALITY_PRESETS[preset].items():
+                    name = _pref_hash_name(field)
+                    old = values.get(field, (name, None))[1]
+                    winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value)
+                    written.append((name, old))
+            except OSError as exc:
+                failed = []
+                for name, old in reversed(written):
+                    try:
+                        if old is None:
+                            winreg.DeleteValue(key, name)
+                        else:
+                            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, old)
+                    except OSError:
+                        failed.append(name)
+                msg = "写画质设置失败：%s" % exc
+                if failed:
+                    msg += "；以下设置恢复失败：" + "、".join(failed)
+                else:
+                    msg += "；已恢复原值"
+                return False, msg
+    except (OSError, ValueError) as exc:
+        return False, "读取画质设置失败：" + str(exc)
+    return True, "已写入画质：%s。下次启动战斗端生效。" % preset
 
 
 # ---------------------------------------------------------------- 游戏与系统
@@ -590,18 +739,7 @@ def autostart_state():
 
 def autostart(add):
     if add:
-        tr = " ".join('"%s"' % a for a in _self_cmd(["--accel-daemon"]))
-        try:
-            r = subprocess.run(["schtasks", "/Create", "/F", "/TN", TASK_NAME,
-                                "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", tr],
-                               capture_output=True, text=True, encoding="gbk",
-                               errors="replace", timeout=20,
-                               creationflags=0x08000000)
-        except Exception as e:
-            return False, "创建计划任务失败：%r" % (e,)
-        if r.returncode != 0:
-            return False, (r.stderr or r.stdout or "schtasks 返回 %d" % r.returncode).strip()
-        return True, "已创建登录时自动启动的计划任务（最高权限，无弹窗）"
+        return False, "开机自启已永久关闭"
     try:
         subprocess.run(["schtasks", "/Delete", "/F", "/TN", TASK_NAME],
                        capture_output=True, timeout=15,
@@ -709,6 +847,12 @@ def set_background(mod_dir, src, fit=0, enable=True):
     if not mod_dir:
         return False, "没有找到已部署的 SingleSkinMod 目录"
     dst_dir = mod_dir if os.path.basename(mod_dir) == "SingleSkinMod" else _mod_root_of(mod_dir)
+    battle_dir = os.path.dirname(dst_dir)
+    plugin = os.path.join(battle_dir, "BepInEx", "plugins", "SingleSkinMod.dll")
+    if not os.path.isfile(plugin):
+        return False, "当前战斗端没有 SingleSkinMod.dll；请先部署插件，图片尚未替换。"
+    if not os.path.isfile(src):
+        return False, "图片不存在：" + str(src)
     os.makedirs(dst_dir, exist_ok=True)
     ext = os.path.splitext(src)[1].lower() or ".jpg"
     dst = os.path.join(dst_dir, "users_background" + ext)
@@ -818,6 +962,12 @@ def shutdown_all(emit=None):
             note("已关闭 %s" % label)
         except Exception as e:
             note("关闭 %s 失败：%r" % (label, e))
+    # 退出时自动清理 battle\*_64\ 下属于本工具的代理残留，避免关闭工具箱后仍被游戏拦截
+    try:
+        ok_p, msg_p = _risk_mod("proxy").uninstall(emit=lambda s: note("[proxy] " + str(s)))
+        note("退出清理代理（%s）：%s" % ("完成" if ok_p else "部分失败", msg_p))
+    except Exception as e:
+        note("退出清理代理失败：%r" % (e,))
     # hosts 兜底还原：accel_stop 里那一步万一没跑成，绝不能让用户网络留在劫持状态
     try:
         if C._hosts_has_mark():
@@ -871,9 +1021,9 @@ def risk_elevate(reinject=False):
     return guard.elevate(reinject=reinject)
 
 
-# --------------------------------------------------- 代理 DLL 模式（version.dll）
+# --------------------------------------------------- 代理 DLL 模式（hid.dll）
 def risk_proxy_state():
-    """version.dll 代理的部署状态。"""
+    """hid.dll 代理的部署状态。"""
     try:
         proxy = _risk_mod('proxy')
         return proxy.status()
@@ -887,6 +1037,13 @@ def risk_proxy_install(all_dirs=True, emit=None):
 
 
 def risk_proxy_uninstall(emit=None):
+    # 避免移除时守护线程马上 heal()，或下次启动按旧设置重新部署。
+    risk_inject_stop()
+    save_app_setting("risk_enabled", False)
+    try:
+        _risk_mod("guard").disable()
+    except Exception:
+        pass
     proxy = _risk_mod('proxy')
     return proxy.uninstall(emit=emit)
 
@@ -927,12 +1084,37 @@ def _payload_flag(name, text):
             pass
 
 
+def _local_flag_path(name):
+    """载荷读取的标志文件位置：%LOCALAPPDATA%\\ssjj-toolbox\\<name>。"""
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    return os.path.join(base, 'ssjj-toolbox', name)
+
+
+def hard_mode_enabled():
+    """强杀模式是否已开（risk_hard.txt 内容 on/1/true/yes）。"""
+    try:
+        path = _local_flag_path('risk_hard.txt')
+        if not os.path.isfile(path):
+            return False
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            return f.read().strip().lower() in ('on', '1', 'true', 'yes')
+    except Exception:
+        return False
+
+
 def risk_inject_option(key, value=None):
     """读/写 inject.* 下的冷加载、ACE 策略、自动提权开关。
 
     载荷在游戏进程里读不到这里的 json，所以两个「策略」类开关会同步成
     %LOCALAPPDATA%\\ssjj-toolbox 下的标志文件：文件存在 == 打开。
     """
+    if key == 'hard':
+        # 强杀模式不是 inject.* 里的配置，只是一个载荷侧标志文件；
+        # 读的时候直接看文件，写的时候两边都落一份（与其它策略开关一致）。
+        if value is None:
+            return hard_mode_enabled()
+        _payload_flag('risk_hard.txt', 'on' if value else 'off')
+        return bool(value)
     cfg = _risk_mod('config')
     if value is None:
         return cfg.get('inject.' + key)
@@ -1104,6 +1286,10 @@ def quick_login_launch(username, password, server_name, with_accel=True, emit=No
     return QL.launch_official(emit=emit)
 
 
+def launch_local_client(*_args, **_kwargs):
+    """Compatibility shim for old callers; the independent lobby is retired."""
+    return False, "本地客户端已停用，请使用官方客户端"
+
 # ---------------------------------------------------------------- 武器皮肤与建模替换
 def skin_catalog(force=False):
     import skin_swap as SS
@@ -1118,14 +1304,72 @@ def skin_rebuild_catalog():
     return ok, msg
 
 
+def _read_skin_swap_raw(cfg_path):
+    try:
+        if cfg_path.is_file():
+            d = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+
 def skin_load_rules():
     import skin_swap as SS
-    return SS.load_rules()
+    res = SS.load_rules()
+    raw = _read_skin_swap_raw(SS.SWAP_CONFIG)
+    res["self_only"] = bool(raw.get("self_only", True))
+    res["killfeed_sim"] = bool(raw.get("killfeed_sim", True))
+    return res
 
 
-def skin_save_rules(data):
+def skin_save_rules(data, allow_empty=False):
     import skin_swap as SS
-    return SS.save_rules(data)
+    raw_prev = _read_skin_swap_raw(SS.SWAP_CONFIG)
+    prev_self_only = bool(raw_prev.get("self_only", True))
+    prev_killfeed_sim = bool(raw_prev.get("killfeed_sim", True))
+    d = data if isinstance(data, dict) else {}
+    self_only = bool(d.get("self_only", prev_self_only))
+    killfeed_sim = bool(d.get("killfeed_sim", prev_killfeed_sim))
+    ok, msg = SS.save_rules(d, allow_empty=allow_empty)
+    if ok:
+        try:
+            saved = _read_skin_swap_raw(SS.SWAP_CONFIG)
+            if not saved:
+                saved = {"enabled": bool(d.get("enabled", True)), "rules": []}
+            saved["self_only"] = self_only
+            saved["killfeed_sim"] = killfeed_sim
+            tmp = str(SS.SWAP_CONFIG) + ".tmp"
+            Path(tmp).write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, str(SS.SWAP_CONFIG))
+        except Exception as e:
+            return False, "写入换肤开关失败：%r" % (e,)
+    return ok, msg
+
+
+def skin_set_options(self_only=None, killfeed_sim=None):
+    """单独读写 skin_swap.json 中的 self_only 与 killfeed_sim 布尔开关。"""
+    import skin_swap as SS
+    SS.SWAP_DIR.mkdir(parents=True, exist_ok=True)
+    saved = _read_skin_swap_raw(SS.SWAP_CONFIG)
+    if not saved:
+        saved = {"enabled": True, "rules": []}
+    if self_only is not None:
+        saved["self_only"] = bool(self_only)
+    elif "self_only" not in saved:
+        saved["self_only"] = True
+    if killfeed_sim is not None:
+        saved["killfeed_sim"] = bool(killfeed_sim)
+    elif "killfeed_sim" not in saved:
+        saved["killfeed_sim"] = True
+    try:
+        tmp = str(SS.SWAP_CONFIG) + ".tmp"
+        Path(tmp).write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, str(SS.SWAP_CONFIG))
+        return True, saved
+    except Exception as e:
+        return False, "写入换肤选项失败：%r" % (e,)
 
 
 def skin_ensure_bundles(codes, emit=None):
@@ -1133,12 +1377,53 @@ def skin_ensure_bundles(codes, emit=None):
     return SS.ensure_bundles_cached(codes, emit=emit)
 
 
+# ---------------------------------------------------------------- 第三方自定义 Mod
+def custom_mods_list():
+    import custom_mods as CM
+    return CM.list_mods()
+
+
+def custom_mods_export_textures(weapon_code, out_dir):
+    import custom_mods as CM
+    return CM.export_weapon_textures(weapon_code, out_dir)
+
+
+def custom_mods_import(src_path, target_bundle="", mod_name=""):
+    import custom_mods as CM
+    return CM.import_mod(src_path, target_bundle=target_bundle, mod_name=mod_name)
+
+
+def custom_mods_toggle(mod_id, enabled):
+    import custom_mods as CM
+    return CM.set_mod_enabled(mod_id, enabled)
+
+
+def custom_mods_delete(mod_id):
+    import custom_mods as CM
+    return CM.delete_mod(mod_id)
+
+
 # ---------------------------------------------------------------- 全局设置持久化与启动自动恢复
+def visual_cleanse_state():
+    import visual_cleanse
+    return visual_cleanse.load()
+
+
+def visual_cleanse_set(key, enabled):
+    import visual_cleanse
+    return visual_cleanse.save_option(key, enabled)
+
+
 SETTINGS_PATH = Path(DATA) / "toolbox_settings.json"
 
 
 def load_app_settings():
-    default = {"accel_enabled": False, "risk_enabled": None}
+    default = {
+        "accel_enabled": False,
+        "accel_autostart": False,
+        "risk_enabled": None,
+        "auto_check_update": True,
+    }
     if not SETTINGS_PATH.is_file():
         return default
     try:
@@ -1147,7 +1432,42 @@ def load_app_settings():
             default.update(d)
     except Exception:
         pass
+    # 开机自启默认关闭且永远不启用
+    default["accel_autostart"] = False
     return default
+
+
+def app_version():
+    import updater as U
+    return U.APP_VERSION
+
+
+def check_update():
+    import updater as U
+    return U.check_update()
+
+
+def update_open_url(info=None):
+    import updater as U
+    return U.update_open_url(info)
+
+
+def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
+                    cancel_event=None, status_cb=None, expected_sha256=""):
+    import updater as U
+    return U.download_update(
+        download_url, asset_name,
+        expected_size=expected_size,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        status_cb=status_cb,
+        expected_sha256=expected_sha256,
+    )
+
+
+def launch_update_script(bat_path):
+    import updater as U
+    return U.launch_update_script(bat_path)
 
 
 def save_app_setting(key, value):
@@ -1204,21 +1524,34 @@ def restore_on_startup():
     except Exception:
         pass
 
+    # 默认随已开启的直播模式准备大厅文件。不会中断正在运行的大厅。
+    try:
+        streamer = streamer_load_config()
+        if streamer.get("enabled") and streamer.get("lobby_overlay"):
+            prepared = streamer_lobby_experiment(True)
+            logs.append("大厅显示等待登录时准备" if prepared.get("pending")
+                        else "大厅显示已准备；登录时会检查入口")
+    except Exception as e:
+        logs.append("大厅昵称实验准备失败: %s" % e)
+    try:
+        import diagnostics
+        for line in logs:
+            if line.startswith("大厅昵称实验"):
+                diagnostics.record(line)
+    except Exception:
+        pass
+
     return logs
 
 
 def startup_housekeeping():
-    """启动时后台自动清理：过期崩溃转储(.dmp)、无窗口残留 MicroClient 与废弃缓存碎片。
-
-    - 只在没有可见官方大厅窗口时清理无界面的残留 MicroClient.exe，避免锁死 CEF 缓存。
-    - 绝不碰私服进程；对用户态无法终止的内核态僵尸句柄仅记录提示。
-    """
+    """启动时清理旧缓存碎片并检查代理残留，不终止官方客户端。"""
     summary = {"dumps_removed": 0, "dumps_mb": 0.0, "mc_killed": 0,
                "cache_removed": 0, "zombies": []}
     local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     tb_dir = os.path.join(local_app, "ssjj-toolbox")
 
-    # 1. 清理 hangdumps 里的超大 .dmp 崩溃转储（保留 .txt 诊断日志）
+    # 1. 只清理超过 14 天的崩溃转储，保留近期故障证据。
     dump_dir = os.path.join(tb_dir, "hangdumps")
     if os.path.isdir(dump_dir):
         freed = 0
@@ -1227,6 +1560,8 @@ def startup_housekeeping():
                 continue
             fp = os.path.join(dump_dir, name)
             try:
+                if time.time() - os.path.getmtime(fp) < 14 * 86400:
+                    continue
                 sz = os.path.getsize(fp)
                 os.remove(fp)
                 summary["dumps_removed"] += 1
@@ -1235,7 +1570,8 @@ def startup_housekeeping():
                 pass
         summary["dumps_mb"] = round(freed / 1048576.0, 1)
 
-    # 2. 如果当前没有可见的官方大厅主窗口，清理后台无窗口残留的 MicroClient.exe
+    # 2. MicroClient 是官方大厅的多进程宿主。即使没有可见大厅窗口，
+    #    它也可能仍持有对局连接；仅记录其存在，不在工具箱启动时终止。
     try:
         import psutil
         import quick_login as QL
@@ -1244,19 +1580,7 @@ def startup_housekeeping():
         for proc in psutil.process_iter(["pid", "name"]):
             pname = (proc.info.get("name") or "").lower()
             if pname == "microclient.exe":
-                if not has_lobby:
-                    try:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2.0)
-                        except Exception:
-                            proc.kill()
-                        summary["mc_killed"] += 1
-                    except Exception:
-                        summary["zombies"].append("MicroClient.exe(%d)" % proc.info["pid"])
-                        mc_alive.append(proc.info["pid"])
-                else:
-                    mc_alive.append(proc.info["pid"])
+                mc_alive.append(proc.info["pid"])
             elif pname == "ssjj_battleclient_unity.exe":
                 try:
                     if proc.num_threads() == 0:
@@ -1268,10 +1592,14 @@ def startup_housekeeping():
         if not has_lobby and not mc_alive:
             wd_dir = os.path.join(local_app, "Wooduan")
             if os.path.isdir(wd_dir):
+                wd_root = Path(wd_dir).resolve()
                 for name in os.listdir(wd_dir):
                     if name.lower().startswith("old_microclient"):
-                        fp = os.path.join(wd_dir, name)
+                        fp = wd_root / name
                         try:
+                            # 不跟随目录联接或符号链接删除 Wooduan 目录外的内容。
+                            if fp.is_symlink() or fp.resolve().parent != wd_root:
+                                continue
                             shutil.rmtree(fp, ignore_errors=True)
                             if not os.path.exists(fp):
                                 summary["cache_removed"] += 1
@@ -1280,14 +1608,31 @@ def startup_housekeeping():
     except Exception:
         pass
 
+    # 3.5 代理残留自愈：异常崩溃未走 shutdown_all() 时，清理未锁定的 .bak-* 与孤立 .hid*.dat/.ver*.dat；
+    # 若注入开关未开启，顺便清理残留的我方 hid.dll（及旧版 version.dll），避免“关着工具箱进不去游戏”。
+    proxy_cleaned = {"bak": 0, "alt": 0, "dll": 0}
+    try:
+        cfg = _risk_mod("config").load(reload=True)
+        inject_on = bool((cfg.get("inject") or {}).get("enabled"))
+        active_dirs = _risk_mod("guard").active_battle_dirs()
+        proxy_cleaned = _risk_mod("proxy").cleanup_stale(
+            remove_dll=(not inject_on),
+            skip_dirs=active_dirs,
+        )
+    except Exception:
+        pass
+    summary["proxy_cleaned"] = proxy_cleaned
+
     # 4. 写一行简洁记录到 housekeeping.log
     try:
         os.makedirs(tb_dir, exist_ok=True)
         line = (
-            "%s  dumps=%d(%.1fMB) mc_killed=%d cache_removed=%d zombies=%s\n"
+            "%s  dumps=%d(%.1fMB) mc_killed=%d cache_removed=%d "
+            "proxy_bak=%d proxy_alt=%d proxy_dll=%d zombies=%s\n"
             % (time.strftime("%Y-%m-%d %H:%M:%S"),
                summary["dumps_removed"], summary["dumps_mb"],
                summary["mc_killed"], summary["cache_removed"],
+               proxy_cleaned["bak"], proxy_cleaned["alt"], proxy_cleaned["dll"],
                ",".join(summary["zombies"]) if summary["zombies"] else "none")
         )
         with open(os.path.join(tb_dir, "housekeeping.log"), "a", encoding="utf-8") as f:
@@ -1296,3 +1641,127 @@ def startup_housekeeping():
         pass
 
     return summary
+
+
+# ---------------------------------------------------------------- 直播模式配置
+_STREAMER_DEFAULTS = {
+    "enabled": False,
+    "fake_name": "神秘玩家",
+    "fake_server": "",
+    "fake_team": "",
+    "vip_level": -1,
+    "lobby_overlay": True,
+}
+
+
+def streamer_full_server(name: str) -> str:
+    """Accept the game's two-character region shorthand as a full display name."""
+    server = str(name or "").strip().strip("[]")
+    if len(server) >= 2 and server[0] in "联电双" and server[1:] in tuple(str(i) for i in range(1, 11)):
+        server = server[0] + "一二三四五六七八九十"[int(server[1:]) - 1]
+    if len(server) == 2 and server[0] in "联电双" and server[1] in "一二三四五六七八九十":
+        return {"联": "联通", "电": "电信", "双": "双线"}[server[0]] + server[1] + "区"
+    return server
+
+
+def streamer_config_path() -> Path:
+    """返回 %LOCALAPPDATA%\\ssjj-toolbox\\streamer_mode.json 路径。"""
+    local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return Path(local_app) / "ssjj-toolbox" / "streamer_mode.json"
+
+
+def streamer_load_config() -> dict:
+    """读取直播模式配置，缺失或损坏时安全返回默认值。"""
+    cfg = dict(_STREAMER_DEFAULTS)
+    path = streamer_config_path()
+    try:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg["enabled"] = bool(raw.get("enabled", False))
+                name = str(raw.get("fake_name") or "").strip()
+                cfg["fake_name"] = name or _STREAMER_DEFAULTS["fake_name"]
+                cfg["fake_server"] = streamer_full_server(raw.get("fake_server"))[:32]
+                cfg["fake_team"] = str(raw.get("fake_team") or "").strip()[:32]
+                level = int(raw.get("vip_level", -1))
+                cfg["vip_level"] = level if -1 <= level <= 18 else -1
+                cfg["lobby_overlay"] = bool(raw.get("lobby_overlay", True))
+    except Exception:
+        pass
+    return cfg
+
+
+def streamer_save_config(enabled: bool, fake_name: str, lobby_overlay: bool = True,
+                         fake_server: str = "", vip_level: int = -1,
+                         fake_team: str = ""):
+    """原子写入直播模式配置（.tmp + os.replace，UTF-8 无 BOM）。
+
+    返回 (True, cfg) 或 (False, err_msg)。
+    """
+    name = str(fake_name or "").strip() or _STREAMER_DEFAULTS["fake_name"]
+    server = streamer_full_server(fake_server)
+    team = str(fake_team or "").strip()
+    if len(server) > 32:
+        return False, "显示区服最多 32 个字符。"
+    if len(team) > 32:
+        return False, "显示战队名最多 32 个字符。"
+    try:
+        level = int(vip_level)
+    except (TypeError, ValueError):
+        return False, "VIP 展示等级必须在 0 到 18 之间，或选择保持原等级。"
+    if level < -1 or level > 18:
+        return False, "VIP 展示等级必须在 0 到 18 之间，或选择保持原等级。"
+    cfg = {
+        "enabled": bool(enabled),
+        "fake_name": name,
+        "fake_server": server,
+        "fake_team": team,
+        "vip_level": level,
+        "lobby_overlay": bool(lobby_overlay),
+    }
+    path = streamer_config_path()
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(cfg, ensure_ascii=False, indent=2)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+        os.replace(str(tmp), str(path))
+        return True, cfg
+    except Exception as e:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        return False, "保存直播模式配置失败：%r" % (e,)
+
+
+def streamer_lobby_experiment(install=True):
+    """准备或恢复大厅资源和微端窗口的本机显示。"""
+    from risk import lobby_streamer, microclient_streamer
+    from risk.paths import DATA_ROOT
+
+    record = Path(DATA_ROOT) / "streamer_lobby_experiment.json"
+    caption_record = streamer_config_path().with_name("microclient_streamer.json")
+    if install:
+        try:
+            result = lobby_streamer.install(P.PARAS, P.CACHE_DIR, record,
+                                            streamer_config_path())
+        except FileNotFoundError:
+            # 新安装目录的大厅缓存常在登录后才落盘。登录页回源时会按
+            # lobbyFileName 即时生成变体；微端标题栏仍可先行准备。
+            current = P.read_paras().get("lobbyFileName")
+            if not current or Path(P.CACHE_DIR, current).is_file():
+                raise
+            result = {"original": current, "variant": "", "pending": True}
+        cfg = streamer_load_config()
+        if cfg["enabled"] and cfg["lobby_overlay"]:
+            microclient_streamer.install(P.GAME_DIR, caption_record,
+                                         cfg["fake_name"], cfg["fake_server"])
+        else:
+            microclient_streamer.restore(P.GAME_DIR, caption_record)
+        return result
+    caption_restored = microclient_streamer.restore(P.GAME_DIR, caption_record)
+    lobby_restored = lobby_streamer.restore(P.PARAS, record)
+    return caption_restored or lobby_restored

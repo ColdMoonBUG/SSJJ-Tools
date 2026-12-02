@@ -19,7 +19,6 @@ TILES = (
 QUICK = (
     ("武器皮肤与建模替换（重点功能）", "look", "1274 把官方武器建模 + 475 款涂装自由替换，支持双阵营自动适配", "\uE790"),
     ("大厅与战斗帧率调校", "fps", "大厅 SWF 与战斗端 Unity 帧率上限分开设置", "\uE7FC"),
-    ("本地资源库（效果一般，不推荐下载）", "res", "可选功能：本地缓存提速有限且占空间，一般无需下载", "\uE896"),
 )
 
 
@@ -212,16 +211,16 @@ class HomePage(ScrollPage):
         form.addWidget(self.btn_save)
         hl.addLayout(form)
 
-        # ---------------- 主操作按钮组
+        # ---------------- 官方客户端启动与工具
         actions = QHBoxLayout()
         actions.setSpacing(10)
-        self.btn_quick = QPushButton("  官方启动并开启换肤")
+        self.btn_quick = QPushButton("  启动官方客户端（含换肤）")
         self.btn_quick.setObjectName("Primary")
         self.btn_quick.setIcon(glyph_icon("\uE768", "#ffffff", 14))
         self.btn_quick.setIconSize(QSize(14, 14))
         self.btn_quick.setCursor(Qt.PointingHandCursor)
         self.btn_quick.setMinimumHeight(42)
-        self.btn_quick.setMinimumWidth(190)
+        self.btn_quick.setMinimumWidth(205)
         self.btn_quick.clicked.connect(self._quick_login_play)
         actions.addWidget(self.btn_quick)
 

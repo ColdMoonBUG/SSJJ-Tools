@@ -11,6 +11,20 @@ from . import guard, injector
 
 
 class InjectionDiagnosticsTests(unittest.TestCase):
+    def test_release_prefers_bundled_payload_over_stale_external_copy(self):
+        from . import paths
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(injector, "PAYLOAD_DLL", "bundled.dll"), \
+                mock.patch.object(paths, "PAYLOAD_DIR", "external"), \
+                mock.patch.dict(os.environ, {"SSJJ_PAYLOAD_OVERRIDE": "0"}):
+            self.assertEqual(injector.payload_candidates()[0], "bundled.dll")
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(injector, "PAYLOAD_DLL", "bundled.dll"), \
+                mock.patch.object(paths, "PAYLOAD_DIR", "external"), \
+                mock.patch.dict(os.environ, {"SSJJ_PAYLOAD_OVERRIDE": "1"}):
+            self.assertEqual(injector.payload_candidates()[0],
+                             os.path.join("external", injector.ASM_NAME))
+
     def test_trace_is_durable_and_correlates_attempt(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "injection_trace.jsonl")

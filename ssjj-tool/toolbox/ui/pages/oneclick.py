@@ -5,12 +5,17 @@
 换肤只走注入：规则写进 skin_swap.json，战斗端里的载荷冷加载一次改材质，
 不在进程里留常驻线程，退出时把改过的代码首字节还原。
 """
+import os
+
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
-                               QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QPushButton, QSpinBox, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout)
+                               QFileDialog, QGridLayout, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QMenu,
+                               QPushButton, QSpinBox, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 import backend
+from catalog_order import new_arrival_codes, ordered_catalog
 import oneclick
 import quick_login
 import skin_pack
@@ -35,9 +40,11 @@ class OneclickPage(ScrollPage):
         super().__init__(app)
         self._busy = False
         self._catalog = {"weapons": [], "skins": []}
+        self._new_arrivals = set()
         self._skin_names = {}      # 皮肤包 code -> 中文名
         self._skins = []           # 当前武器的 [(短名, 显示名)]
         self._rules = []           # 与「武器皮肤」页共用的规则表
+        self._mods = []            # 已导入的第三方自定义 Mod 列表
 
         self.root.addWidget(page_header(
             "一键启动",
@@ -128,6 +135,22 @@ class OneclickPage(ScrollPage):
         r3.addWidget(self.btn_add_rule)
         look.add_layout(r3)
 
+        # 第 4 行：本地独占与击杀播报模拟开关（写入 skin_swap.json 的 self_only / killfeed_sim）
+        r_opts = QHBoxLayout()
+        r_opts.setSpacing(16)
+        self.chk_self_only = QCheckBox("仅替换自己（不影响其他玩家）")
+        self.chk_self_only.setChecked(True)
+        self.chk_self_only.setToolTip(
+            "勾上：换肤按本地玩家实体过滤、换模使用本地独立 WeaponInfo 副本，不影响场景内其他玩家。")
+        self.chk_killfeed_sim = QCheckBox("本地模拟击杀播报 / 专属徽标 / 三杀通报")
+        self.chk_killfeed_sim.setChecked(True)
+        self.chk_killfeed_sim.setToolTip(
+            "勾上：纯客户端下行模拟右上角击杀播报武器/专属徽标与三杀通报，绝不伪造上行网络包。")
+        r_opts.addWidget(self.chk_self_only)
+        r_opts.addWidget(self.chk_killfeed_sim)
+        r_opts.addStretch(1)
+        look.add_layout(r_opts)
+
         row = QHBoxLayout()
         row.setSpacing(8)
         self.lb_look = dim("", small=True)
@@ -171,8 +194,8 @@ class OneclickPage(ScrollPage):
         self.root.addWidget(rules_card)
 
         # ------------------------------------------------ 账号
-        acc = Card("① 账号配置（可选）",
-                   "官方启动后请在游戏窗口登录并选区；这里的账号不会传给启动器。",
+        acc = Card("① 账号配置",
+                   "填写 4399 账号和区服并保存；启动游戏时使用官方启动器登录。",
                    glyph="\uE77B")
         g2 = QGridLayout()
         g2.setHorizontalSpacing(14)
@@ -196,14 +219,15 @@ class OneclickPage(ScrollPage):
         acc.add_layout(g2)
         self.root.addWidget(acc)
 
-        # ------------------------------------------------ 启动
-        run = Card("② 一键启动", "写外观 → 开注入 → 官方启动器；在游戏窗口登录。", glyph="\uE768")
+        # ------------------------------------------------ 官方启动器
+        run = Card("② 启动游戏", "选择换肤启动或仅打开官方启动器。", glyph="\uE768")
         row2 = QHBoxLayout()
         row2.setSpacing(10)
-        self.btn_go = QPushButton("一键启动")
+        self.btn_go = QPushButton("启动官方客户端（含换肤）")
         self.btn_go.setObjectName("Primary")
         self.btn_go.setMinimumHeight(46)
         self.btn_plain = QPushButton("只打开官方启动器")
+        self.btn_plain.setMinimumHeight(46)
         row2.addWidget(self.btn_go, 2)
         row2.addWidget(self.btn_plain, 1)
         run.add_layout(row2)
@@ -213,6 +237,128 @@ class OneclickPage(ScrollPage):
         run.add(self.log)
         self.root.addWidget(run)
 
+        # ------------------------------------------------ 直播模式（防窥 / 自定义显示 ID）
+        streamer_card = Card(
+            "直播模式（防窥 / 自定义显示 ID）",
+            "替换本机对局、大厅和房间的显示昵称、区服、战队名与 VIP 图标。",
+            glyph="\uE714",
+        )
+        self.badge_streamer = Badge("未开启")
+        streamer_card.add_header_widget(self.badge_streamer)
+
+        sr1 = QHBoxLayout()
+        sr1.setSpacing(12)
+        self.chk_streamer_mode = QCheckBox("开启直播模式（对局中实时生效）")
+        self.chk_streamer_mode.setToolTip(
+            "开启后战斗端会实时把本机玩家昵称替换为下方自定义昵称，可随时开启或关闭。")
+        self.chk_streamer_lobby = QCheckBox("启用大厅显示替换")
+        self.chk_streamer_lobby.setChecked(True)
+        self.chk_streamer_lobby.setToolTip(
+            "开启后替换本机大厅和房间内的昵称、区服、战队名及 VIP 图标，需要开启本地加速并重新登录微端。")
+        sr1.addWidget(self.chk_streamer_mode)
+        sr1.addWidget(self.chk_streamer_lobby)
+        sr1.addStretch(1)
+        streamer_card.add_layout(sr1)
+
+        sr2 = QHBoxLayout()
+        sr2.setSpacing(8)
+        lb_sn = QLabel("显示昵称")
+        lb_sn.setFixedWidth(56)
+        lb_sn.setObjectName("Dim")
+        sr2.addWidget(lb_sn)
+        self.ed_streamer_name = QLineEdit()
+        self.ed_streamer_name.setPlaceholderText("输入本机显示的自定义昵称（如：神秘玩家）")
+        sr2.addWidget(self.ed_streamer_name, 1)
+        self.btn_streamer_apply = QPushButton("保存并生效")
+        self.btn_streamer_apply.setVisible(False)   # 改为填写即自动生效
+        self.btn_streamer_apply.setMinimumHeight(34)
+        sr2.addWidget(self.btn_streamer_apply)
+        streamer_card.add_layout(sr2)
+
+        sr_display = QHBoxLayout()
+        sr_display.setSpacing(8)
+        sr_display.addWidget(QLabel("显示区服"))
+        self.cmb_streamer_server = QComboBox()
+        self.cmb_streamer_server.addItem("保持真实区服", "")
+        for server_name, _sid in quick_login.SERVERS:
+            self.cmb_streamer_server.addItem(server_name, server_name)
+        self.cmb_streamer_server.setToolTip("与登录选服列表一致；对局内显示两字符缩写，微端左上角显示完整区服名。")
+        sr_display.addWidget(self.cmb_streamer_server, 1)
+        sr_display.addWidget(QLabel("VIP 图标"))
+        self.cmb_streamer_vip = QComboBox()
+        self.cmb_streamer_vip.addItem("保持原等级", -1)
+        self.cmb_streamer_vip.addItem("隐藏", 0)
+        for level in range(1, 19):
+            self.cmb_streamer_vip.addItem("VIP %d" % level, level)
+        self.cmb_streamer_vip.setToolTip("只改变本机展示的图标，不改变账号权益。")
+        sr_display.addWidget(self.cmb_streamer_vip)
+        streamer_card.add_layout(sr_display)
+
+        sr_team = QHBoxLayout()
+        sr_team.setSpacing(8)
+        sr_team.addWidget(QLabel("显示战队名"))
+        self.ed_streamer_team = QLineEdit()
+        self.ed_streamer_team.setPlaceholderText("留空则显示真实战队名；只替换本机显示")
+        sr_team.addWidget(self.ed_streamer_team, 1)
+        streamer_card.add_layout(sr_team)
+
+        sr3 = QHBoxLayout()
+        self.btn_streamer_lobby_test = QPushButton("准备大厅显示")
+        self.btn_streamer_lobby_test.setVisible(False)
+        self.btn_streamer_lobby_restore = QPushButton("恢复原大厅")
+        sr3.addWidget(self.btn_streamer_lobby_test)
+        sr3.addWidget(self.btn_streamer_lobby_restore)
+        sr3.addStretch(1)
+        streamer_card.add_layout(sr3)
+
+        self.lb_streamer_hint = dim(
+            "大厅显示替换需要本地加速，并重新登录微端后生效。"
+            "房间聊天和系统消息可能仍显示真实昵称。",
+            small=True,
+        )
+        self.lb_streamer_hint.setWordWrap(True)
+        streamer_card.add(self.lb_streamer_hint)
+        self.root.addWidget(streamer_card)
+
+        # ------------------------------------------------ 第三方自定义 Mod（贴图 / 模型）
+        mods_card = Card("⑥ 第三方自定义 Mod（贴图 / 模型）",
+                         "零注入资源覆盖（走本地加速清单改写）：可导出原枪贴图(PNG)自制涂装，"
+                         "或导入自定义贴图包 / Unity 2019.4 AssetBundle。", glyph="\uE74C")
+        self.badge_mods = Badge("")
+        mods_card.add_header_widget(self.badge_mods)
+        mrow = QHBoxLayout()
+        mrow.setSpacing(8)
+        self.btn_export_uv = QPushButton("导出原枪贴图(PNG)")
+        self.btn_export_uv.setToolTip("按当前选中的武器，导出可编辑 PNG 贴图与 mod.json 模板到指定目录")
+        self.btn_import_mod = QPushButton("导入自定义 Mod（zip/目录/bundle）")
+        self.btn_import_mod.setToolTip("导入自定义贴图包(.zip / 目录)或 Unity 2019.4 AssetBundle(.bundle)")
+        self.btn_refresh_mods = QPushButton("刷新列表")
+        mrow.addWidget(self.btn_export_uv)
+        mrow.addWidget(self.btn_import_mod)
+        mrow.addWidget(self.btn_refresh_mods)
+        mrow.addStretch(1)
+        mods_card.add_layout(mrow)
+
+        self.tbl_mods = QTableWidget(0, 5)
+        self.tbl_mods.setHorizontalHeaderLabels(["名称", "目标包", "类型", "启用", "操作"])
+        self.tbl_mods.verticalHeader().setVisible(False)
+        self.tbl_mods.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_mods.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_mods.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tbl_mods.setAlternatingRowColors(True)
+        self.tbl_mods.setMinimumHeight(110)
+        mhh = self.tbl_mods.horizontalHeader()
+        mhh.setSectionResizeMode(0, QHeaderView.Stretch)
+        mhh.setSectionResizeMode(1, QHeaderView.Stretch)
+        mhh.setSectionResizeMode(2, QHeaderView.Fixed)
+        mhh.setSectionResizeMode(3, QHeaderView.Fixed)
+        mhh.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.tbl_mods.setColumnWidth(2, 86)
+        self.tbl_mods.setColumnWidth(3, 64)
+        self.tbl_mods.setColumnWidth(4, 72)
+        mods_card.add(self.tbl_mods)
+        self.root.addWidget(mods_card)
+
         # ------------------------------------------------ 高级开关
         adv = Card("⑤ 高级开关（默认已调好，不懂别动）",
                    "冷加载＝进场应用一次、进程里不留线程；热加载＝每 500ms 重读配置，"
@@ -220,11 +366,12 @@ class OneclickPage(ScrollPage):
         ar0 = QHBoxLayout()
         ar0.setSpacing(10)
         self.cmb_method = QComboBox()
-        self.cmb_method.addItem("加载方式：代理 DLL（version.dll · 游戏启动时自加载，最隐蔽）", "proxy")
-        self.cmb_method.addItem("加载方式：远程线程注入（会被 GameGuard 当场杀，仅调试用）", "thread")
+        self.cmb_method.addItem("加载方式：代理 DLL（hid.dll · 游戏启动时自加载，最隐蔽）", "proxy")
+        if str(os.environ.get("SSJJ_ALLOW_THREAD_INJECT") or "").strip() == "1":
+            self.cmb_method.addItem("加载方式：远程线程注入（会被 GameGuard 当场杀，仅调试用）", "thread")
         self.cmb_method.setMinimumWidth(430)
         self.cmb_method.setToolTip(
-            "代理 DLL：往 battle\\*_64\\ 放一个 version.dll，战斗端加载器会先加载它，"
+            "代理 DLL：往 battle\\*_64\\ 放一个 hid.dll，战斗端加载器会先加载它，"
             "载荷在进程内自己进 mono。全程不 OpenProcess / 不建远程线程 / 不留匿名可执行页。")
         self.btn_proxy_deploy = QPushButton("部署代理")
         self.btn_proxy_remove = QPushButton("移除代理")
@@ -269,6 +416,20 @@ class OneclickPage(ScrollPage):
         ar1b.addWidget(self.spin_exit)
         ar1b.addStretch(1)
         adv.add_layout(ar1b)
+        ar1c = QHBoxLayout()
+        ar1c.setSpacing(10)
+        self.chk_hard = QCheckBox("强杀模式（拦下所有检测：VEH 吞单步/断点 + 14 个 API detour + 隐藏自身模块）")
+        self.chk_hard.setToolTip(
+            "勾上后战斗端里会额外装一层硬拦截：\n"
+            "· VEH 吞 STATUS_SINGLE_STEP / ALIGNMENT / BREAKPOINT，清掉线程 TF 单步标志\n"
+            "· TerminateProcess / ExitProcess / RtlExitUserProcess / NtTerminateProcess 的自杀调用直接忽略\n"
+            "· EnumProcessModules(Ex) / K32EnumProcessModules(Ex) / Module32FirstW/NextW 的返回里摘掉 hid.dll\n"
+            "· IsDebuggerPresent / CheckRemoteDebuggerPresent 恒为「没调试器」\n"
+            "默认关闭；关掉后就是原来的温和行为，代码一行没删。")
+        ar1c.addWidget(self.chk_hard)
+        ar1c.addStretch(1)
+        adv.add_layout(ar1c)
+
         ar2 = QHBoxLayout()
         ar2.setSpacing(8)
         self.btn_inj_on = QPushButton("启动注入守护")
@@ -281,11 +442,11 @@ class OneclickPage(ScrollPage):
         self.root.addWidget(adv)
         self.root.addStretch(1)
 
-        # 顺序：启动游戏 → 选外观 → 当前规则 → 高级（原来的构建顺序是 外观在最前）
+        # 顺序：启动游戏 → 直播模式 → 选外观 → 当前规则 → 第三方自定义 Mod → 高级
         _tail = self.root.takeAt(self.root.count() - 1)
-        for _w in (acc, run, look, rules_card, adv):
+        for _w in (acc, run, streamer_card, look, rules_card, mods_card, adv):
             self.root.removeWidget(_w)
-        for _w in (acc, run, look, rules_card, adv):
+        for _w in (acc, run, streamer_card, look, rules_card, mods_card, adv):
             self.root.addWidget(_w)
         if _tail is not None:
             self.root.addItem(_tail)
@@ -293,14 +454,61 @@ class OneclickPage(ScrollPage):
         # ------------------------------------------------ 连接
         self.btn_go.clicked.connect(lambda: self._go(swap=True))
         self.btn_plain.clicked.connect(lambda: self._go(swap=False))
+        self.chk_streamer_mode.toggled.connect(lambda _on: self._save_streamer_config(source="toggle"))
+        self.chk_streamer_lobby.toggled.connect(lambda _on: self._save_streamer_config(source="lobby"))
+        self.btn_streamer_apply.clicked.connect(lambda: self._save_streamer_config(source="apply"))
+        # 填写即生效：隐藏「保存并生效」按钮后，任何字段变动都会自动保存；
+        # 只要填了内容就自动勾上「开启直播模式」。
+        self._streamer_auto = QTimer(self)
+        self._streamer_auto.setSingleShot(True)
+        self._streamer_auto.setInterval(600)
+        self._streamer_auto.timeout.connect(lambda: self._save_streamer_config(source="auto"))
+
+        def _streamer_touch(*_a):
+            if getattr(self, "_streamer_syncing", False):
+                return
+            for _n in ("ed_streamer_name", "ed_streamer_nick", "ed_streamer_team"):
+                _w = getattr(self, _n, None)
+                if _w is not None and _w.text().strip():
+                    if not self.chk_streamer_mode.isChecked():
+                        self.chk_streamer_mode.blockSignals(True)
+                        self.chk_streamer_mode.setChecked(True)
+                        self.chk_streamer_mode.blockSignals(False)
+                    break
+            self._streamer_auto.start()
+
+        for _n in ("ed_streamer_name", "ed_streamer_nick", "ed_streamer_team"):
+            _w = getattr(self, _n, None)
+            if _w is not None:
+                try:
+                    _w.textChanged.connect(_streamer_touch)
+                except Exception:
+                    pass
+        for _n in ("cmb_streamer_server", "cmb_streamer_vip"):
+            _w = getattr(self, _n, None)
+            if _w is not None:
+                try:
+                    _w.currentIndexChanged.connect(_streamer_touch)
+                except Exception:
+                    pass
+        self.ed_streamer_name.returnPressed.connect(lambda: self._save_streamer_config(source="apply"))
+        self.ed_streamer_team.returnPressed.connect(lambda: self._save_streamer_config(source="apply"))
+        self.btn_streamer_lobby_test.clicked.connect(lambda: self._streamer_lobby_experiment(True))
+        self.btn_streamer_lobby_restore.clicked.connect(lambda: self._streamer_lobby_experiment(False))
         self.btn_add_rule.clicked.connect(self._add_rule)
+        self.chk_self_only.toggled.connect(lambda on: self._skin_opt_toggled("self_only", on))
+        self.chk_killfeed_sim.toggled.connect(lambda on: self._skin_opt_toggled("killfeed_sim", on))
         self.btn_del_rule.clicked.connect(self._del_rule)
         self.btn_reset_files.clicked.connect(self._restore)
         self.btn_clear_rules.clicked.connect(self._clear_rules)
+        self.btn_export_uv.clicked.connect(self._export_weapon_uv)
+        self.btn_import_mod.clicked.connect(self._import_mod_menu)
+        self.btn_refresh_mods.clicked.connect(self._refresh_mods)
         self.chk_cold.toggled.connect(self._cold_toggled)
         self.cmb_ace.currentIndexChanged.connect(self._ace_changed)
         self.chk_auto.toggled.connect(self._auto_toggled)
         self.chk_exit.toggled.connect(self._exit_toggled)
+        self.chk_hard.toggled.connect(self._hard_toggled)
         self.spin_exit.valueChanged.connect(self._exit_delay_changed)
         self.btn_inj_on.clicked.connect(self._inj_on)
         self.btn_inj_off.clicked.connect(self._inj_off)
@@ -314,11 +522,48 @@ class OneclickPage(ScrollPage):
         self._load_profile()
 
     # ------------------------------------------------------------ 数据
+    @staticmethod
+    def _call_mod_api(backend_names, mod_fn_name, *args, **kwargs):
+        for name in backend_names:
+            fn = getattr(backend, name, None)
+            if callable(fn):
+                return fn(*args, **kwargs)
+        try:
+            import custom_mods as CM
+            fn = getattr(CM, mod_fn_name, None)
+            if callable(fn):
+                return fn(*args, **kwargs)
+        except Exception:
+            pass
+        return None
+
     def refresh(self):
         def job(*_a):
             try:
-                return {"cat": backend.skin_catalog(), "st": oneclick.status(),
-                        "admin": backend.is_admin()}
+                skin_cfg = {}
+                try:
+                    skin_cfg = backend.skin_load_rules() or {}
+                except Exception:
+                    skin_cfg = {}
+                streamer_cfg = {}
+                try:
+                    fn_st = getattr(backend, "streamer_load_config", None)
+                    if callable(fn_st):
+                        streamer_cfg = fn_st() or {}
+                except Exception:
+                    streamer_cfg = {}
+                mods = self._call_mod_api(
+                    ("custom_mods_list", "custom_mod_list", "list_custom_mods"),
+                    "list_mods",
+                )
+                return {
+                    "cat": backend.skin_catalog(),
+                    "st": oneclick.status(),
+                    "admin": backend.is_admin(),
+                    "skin_cfg": skin_cfg,
+                    "streamer_cfg": streamer_cfg,
+                    "mods": mods if isinstance(mods, list) else [],
+                }
             except Exception:
                 import traceback
                 self._dbg("refresh FAIL\n" + traceback.format_exc())
@@ -362,7 +607,8 @@ class OneclickPage(ScrollPage):
         self.badge_admin.state("ok" if d.get("admin") else "warn")
 
         cat = d.get("cat") or {}
-        self._catalog = cat
+        self._catalog = ordered_catalog(cat)
+        self._new_arrivals = new_arrival_codes(self._catalog)
         self._skin_names = {}
         for s in cat.get("skins") or []:
             code = (s.get("code") or "")
@@ -370,16 +616,17 @@ class OneclickPage(ScrollPage):
                 self._skin_names[code] = s.get("name") or code
 
         # 分类下拉（原武器 + 目标建模共用同一套分类列表）
-        cats = []
-        for w in cat.get("weapons") or []:
-            c = w.get("cat") or ""
-            if c and c not in cats:
-                cats.append(c)
+        present = {w.get("cat") for w in self._catalog["weapons"] if w.get("cat")}
+        preferred = ("步枪", "狙击枪", "手枪", "近战", "冲锋枪", "机枪", "霰弹枪", "投掷", "特殊")
+        cats = [name for name in preferred if name in present]
+        cats.extend(sorted(present.difference(preferred)))
         for cmb in (self.cmb_cat, self.cmb_model_cat):
             cur_cat = cmb.currentText()
             cmb.blockSignals(True)
             cmb.clear()
             cmb.addItem("全部分类")
+            cmb.addItem("新上架")
+            cmb.setToolTip("新上架按官方物品编号取最近 80 把；列表按编号从新到旧排列。")
             for c in cats:
                 cmb.addItem(c)
             if cur_cat:
@@ -411,9 +658,21 @@ class OneclickPage(ScrollPage):
         self._refill_models()
         self._weapon_changed()
         self._render_rules()
+        skin_cfg = d.get("skin_cfg") or {}
+        for _w, _k in ((self.chk_self_only, "self_only"),
+                       (self.chk_killfeed_sim, "killfeed_sim")):
+            _v = skin_cfg.get(_k, True)
+            _w.blockSignals(True)
+            _w.setChecked(True if _v is None else bool(_v))
+            _w.blockSignals(False)
+        self._mods = list(d.get("mods") or [])
+        self._render_mods()
+        if "streamer_cfg" in d:
+            self._sync_streamer_ui(d.get("streamer_cfg") or {})
         # 高级开关同步
         for _w, _v in ((self.chk_cold, st.get("cold_swap", True)),
                        (self.chk_auto, st.get("auto_elevate", False)),
+                       (self.chk_hard, st.get("hard_mode", False)),
         (self.chk_exit, st.get("exit_hold", True))):
             _w.blockSignals(True)
             _w.setChecked(bool(_v))
@@ -462,7 +721,9 @@ class OneclickPage(ScrollPage):
             code = (w.get("code") or "")
             if not code:
                 continue
-            if cat and cat != "全部分类" and (w.get("cat") or "") != cat:
+            if cat == "新上架" and code not in self._new_arrivals:
+                continue
+            if cat and cat not in ("全部分类", "新上架") and (w.get("cat") or "") != cat:
                 continue
             name = w.get("name") or code
             hay = ("%s %s %s" % (name, code, w.get("search") or "")).lower()
@@ -495,7 +756,9 @@ class OneclickPage(ScrollPage):
             code = (w.get("code") or "")
             if not code:
                 continue
-            if cat and cat != "全部分类" and (w.get("cat") or "") != cat:
+            if cat == "新上架" and code not in self._new_arrivals:
+                continue
+            if cat and cat not in ("全部分类", "新上架") and (w.get("cat") or "") != cat:
                 continue
             name = w.get("name") or code
             hay = ("%s %s %s" % (name, code, w.get("search") or "")).lower()
@@ -637,6 +900,14 @@ class OneclickPage(ScrollPage):
         except Exception:
             pass
 
+    def _hard_toggled(self, on):
+        try:
+            oneclick.set_hard_mode(bool(on))
+            self.log.line("[OK] 强杀模式 %s（下一局生效；逆操作就是把勾去掉）" % (
+                "已开：VEH + API detour 全装" if on else "已关：回到原温和模式"))
+        except Exception as exc:
+            self.log.line("[!] 切换失败：%r" % (exc,))
+
     def _exit_toggled(self, on):
         try:
             backend.risk_inject_option("exit_hold", bool(on))
@@ -656,7 +927,7 @@ class OneclickPage(ScrollPage):
         try:
             backend.risk_inject_option("method", mode)
             if mode == "proxy":
-                self.log.line("[OK] 加载方式 = 代理 DLL（version.dll）")
+                self.log.line("[OK] 加载方式 = 代理 DLL（hid.dll）")
             else:
                 self.log.line("[!] 加载方式 = 远程线程注入：GameGuard 会在 CreateRemoteThread "
                               "那一刻用 0x80000004 杀掉战斗端，只在没有反作弊的环境里用")
@@ -856,17 +1127,381 @@ class OneclickPage(ScrollPage):
 
         self.run(job, on_done=done, log=self._emit)
 
+    def _sync_streamer_ui(self, cfg):
+        """把 streamer_mode.json 配置回填到直播模式卡片。"""
+        self._streamer_syncing = True
+        try:
+            self._sync_streamer_ui_values(cfg)
+        finally:
+            self._streamer_syncing = False
+
+    def _sync_streamer_ui_values(self, cfg):
+        cfg = cfg if isinstance(cfg, dict) else {}
+        enabled = bool(cfg.get("enabled", False))
+        fake_name = str(cfg.get("fake_name") or cfg.get("custom_name") or "").strip()
+        lobby_overlay = bool(cfg.get("lobby_overlay", cfg.get("lobby_mask", True)))
+        fake_server = str(cfg.get("fake_server") or "")
+        fake_team = str(cfg.get("fake_team") or "")
+        vip_level = int(cfg.get("vip_level", -1))
+
+        self.chk_streamer_mode.blockSignals(True)
+        self.chk_streamer_mode.setChecked(enabled)
+        self.chk_streamer_mode.blockSignals(False)
+
+        self.chk_streamer_lobby.blockSignals(True)
+        self.chk_streamer_lobby.setChecked(lobby_overlay)
+        self.chk_streamer_lobby.blockSignals(False)
+
+        if not self.ed_streamer_name.hasFocus():
+            self.ed_streamer_name.blockSignals(True)
+            self.ed_streamer_name.setText(fake_name)
+            self.ed_streamer_name.blockSignals(False)
+        if not self.cmb_streamer_server.hasFocus():
+            index = self.cmb_streamer_server.findData(fake_server)
+            self.cmb_streamer_server.setCurrentIndex(max(0, index))
+        if not self.ed_streamer_team.hasFocus():
+            self.ed_streamer_team.setText(fake_team)
+        vip_index = self.cmb_streamer_vip.findData(vip_level)
+        self.cmb_streamer_vip.setCurrentIndex(max(0, vip_index))
+
+        self.badge_streamer.setText("已开启" if enabled else "未开启")
+        self.badge_streamer.state("ok" if enabled else "")
+
+    def _save_streamer_config(self, source="apply"):
+        enabled = bool(self.chk_streamer_mode.isChecked())
+        fake_name = (self.ed_streamer_name.text() or "").strip()
+        fake_server = str(self.cmb_streamer_server.currentData() or "").strip()
+        fake_team = (self.ed_streamer_team.text() or "").strip()
+        vip_level = int(self.cmb_streamer_vip.currentData())
+        lobby_overlay = bool(self.chk_streamer_lobby.isChecked())
+        try:
+            fn = getattr(backend, "streamer_save_config", None)
+            if not callable(fn):
+                self.log.line("[!] 后端未提供直播模式保存接口")
+                return
+            ok, res = fn(enabled=enabled, fake_name=fake_name,
+                         lobby_overlay=lobby_overlay, fake_server=fake_server,
+                         vip_level=vip_level, fake_team=fake_team)
+            if not ok:
+                self.log.line("[!] 保存直播模式失败：%s" % res)
+                return
+            cfg = res if isinstance(res, dict) else {
+                "enabled": enabled,
+                "fake_name": fake_name or "神秘玩家",
+                "fake_server": fake_server,
+                "fake_team": fake_team,
+                "vip_level": vip_level,
+                "lobby_overlay": lobby_overlay,
+            }
+            cur_enabled = bool(cfg.get("enabled", enabled))
+            cur_name = str(cfg.get("fake_name") or fake_name or "神秘玩家").strip() or "神秘玩家"
+            cur_lobby = bool(cfg.get("lobby_overlay", lobby_overlay))
+
+            if not fake_name and cur_name and not self.ed_streamer_name.hasFocus():
+                self.ed_streamer_name.blockSignals(True)
+                self.ed_streamer_name.setText(cur_name)
+                self.ed_streamer_name.blockSignals(False)
+
+            self.badge_streamer.setText("已开启" if cur_enabled else "未开启")
+            self.badge_streamer.state("ok" if cur_enabled else "")
+
+            if cur_enabled:
+                self.log.line(
+                    "[OK] 直播模式：已开启（显示昵称：%s · 显示区服：%s · 战队：%s · VIP：%s · 大厅：%s）"
+                    % (cur_name, cfg.get("fake_server") or "保持原样", cfg.get("fake_team") or "保持原样",
+                       "保持原样" if int(cfg.get("vip_level", -1)) < 0 else
+                       ("隐藏" if int(cfg.get("vip_level", -1)) == 0 else
+                        "VIP %d" % int(cfg.get("vip_level", -1))),
+                       "开" if cur_lobby else "关")
+                )
+                if cur_lobby and self.btn_streamer_lobby_test.isEnabled():
+                    self._streamer_lobby_experiment(True)
+            else:
+                self.log.line("[OK] 直播模式：已关闭（已恢复本机原始显示）")
+            if (not cur_enabled or not cur_lobby) and self.btn_streamer_lobby_restore.isEnabled():
+                self._streamer_lobby_experiment(False)
+        except Exception as exc:
+            self.log.line("[!] 保存直播模式失败：%r" % (exc,))
+
+    def _streamer_lobby_experiment(self, install):
+        self.btn_streamer_lobby_test.setEnabled(False)
+        self.btn_streamer_lobby_restore.setEnabled(False)
+        self.log.line("[*] %s大厅显示实验…" % ("准备" if install else "恢复"))
+
+        def job(_worker):
+            try:
+                return (True, backend.streamer_lobby_experiment(install))
+            except Exception as exc:
+                return (False, str(exc))
+
+        def done(result):
+            self.btn_streamer_lobby_test.setEnabled(True)
+            self.btn_streamer_lobby_restore.setEnabled(True)
+            ok, detail = result or (False, "后台任务未完成")
+            if not ok:
+                self.log.line("[!] 大厅显示实验失败：%s" % detail)
+            elif install:
+                if isinstance(detail, dict) and detail.get("pending"):
+                    self.log.line("[*] 微端标题栏已准备；大厅资源将在下次登录时自动准备并替换。")
+                else:
+                    self.log.line("[*] 已准备大厅与微端标题栏显示替换；重新登录微端后生效。")
+            elif detail:
+                self.log.line("[OK] 已恢复原大厅设置，重开大厅后生效。")
+            else:
+                self.log.line("[*] 当前没有需要恢复的大厅实验。")
+
+        self.run(job, on_done=done, log=self._emit)
+
+    def _skin_opt_toggled(self, key, on):
+        label = "仅替换自己" if key == "self_only" else "本地击杀播报模拟"
+        try:
+            setter_multi = getattr(backend, "skin_set_options", None)
+            setter = getattr(backend, "skin_set_option", None) or getattr(backend, "skin_option", None)
+            if callable(setter_multi):
+                res = setter_multi(**{key: bool(on)})
+                if isinstance(res, tuple) and not res[0]:
+                    self.log.line("[!] 保存 %s 失败：%s" % (label, res[1]))
+                    return
+            elif callable(setter):
+                res = setter(key, bool(on))
+                if isinstance(res, tuple) and not res[0]:
+                    self.log.line("[!] 保存 %s 失败：%s" % (label, res[1]))
+                    return
+            else:
+                data = backend.skin_load_rules() or {}
+                data[key] = bool(on)
+                try:
+                    import skin_swap as SS
+                    SS.save_rules(data, allow_empty=True)
+                except TypeError:
+                    backend.skin_save_rules(data)
+            self.log.line("[OK] %s：%s（下一局生效）" % (label, "已开启" if on else "已关闭"))
+        except Exception as exc:
+            self.log.line("[!] 保存 %s 失败：%r" % (label, exc))
+
+    # ------------------------------------------------------------ 第三方自定义 Mod
+    def _render_mods(self):
+        mods = list(self._mods or [])
+        self.tbl_mods.setRowCount(len(mods))
+        type_labels = {"texture_pack": "贴图包", "assetbundle": "模型包(AB)"}
+        enabled_n = 0
+        for i, m in enumerate(mods):
+            mod_id = str(m.get("id") or "")
+            name = str(m.get("name") or mod_id or "(未命名)")
+            target = str(m.get("target_bundle") or m.get("target") or m.get("weapon") or "")
+            mtype = str(m.get("type") or "")
+            enabled = bool(m.get("enabled", True))
+            if enabled:
+                enabled_n += 1
+            self.tbl_mods.setItem(i, 0, QTableWidgetItem(name))
+            self.tbl_mods.setItem(i, 1, QTableWidgetItem(target))
+            self.tbl_mods.setItem(i, 2, QTableWidgetItem(type_labels.get(mtype, mtype or "未知")))
+
+            chk_wrap = QWidget()
+            cl = QHBoxLayout(chk_wrap)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setAlignment(Qt.AlignCenter)
+            chk = QCheckBox()
+            chk.setChecked(enabled)
+            chk.toggled.connect(lambda state, mid=mod_id: self._toggle_mod(mid, state))
+            cl.addWidget(chk)
+            self.tbl_mods.setCellWidget(i, 3, chk_wrap)
+
+            btn_del = QPushButton("删除")
+            btn_del.setObjectName("Danger")
+            btn_del.clicked.connect(lambda _checked=False, mid=mod_id: self._delete_mod(mid))
+            self.tbl_mods.setCellWidget(i, 4, btn_del)
+
+        if mods:
+            self.badge_mods.setText("共 %d 个 · 已启用 %d" % (len(mods), enabled_n))
+            self.badge_mods.state("ok" if enabled_n else "")
+        else:
+            self.badge_mods.setText("暂无自定义 Mod")
+            self.badge_mods.state("")
+
+    def _refresh_mods(self):
+        def job(*_a):
+            mods = self._call_mod_api(
+                ("custom_mods_list", "custom_mod_list", "list_custom_mods"),
+                "list_mods",
+            )
+            return mods if isinstance(mods, list) else []
+
+        def done(mods):
+            self._mods = list(mods or [])
+            self._render_mods()
+
+        self.run(job, on_done=done)
+
+    @staticmethod
+    def _parse_mod_result(res, ok_fallback="操作完成", err_fallback="操作失败"):
+        if isinstance(res, dict):
+            ok = bool(res.get("ok"))
+            if ok:
+                msg = res.get("msg") or res.get("message") or ok_fallback
+                warn = res.get("warning")
+                if warn:
+                    msg = "%s（提示：%s）" % (msg, warn)
+                return True, str(msg)
+            return False, str(res.get("error") or res.get("msg") or err_fallback)
+        if isinstance(res, tuple) and len(res) >= 2:
+            return bool(res[0]), str(res[1])
+        return bool(res), str(res or (ok_fallback if res else err_fallback))
+
+    def _export_weapon_uv(self):
+        if self._busy:
+            return
+        weapon = self.cmb_weapon.currentData() or ""
+        if not weapon:
+            self.log.line("[!] 请先在上方选择一把武器，再导出原枪贴图")
+            return
+        out_dir = QFileDialog.getExistingDirectory(self, "选择导出原枪贴图(PNG)与模板的目录")
+        if not out_dir:
+            return
+        self._set_busy(True)
+
+        def job(*_a):
+            res = self._call_mod_api(
+                ("custom_mod_export_textures", "custom_mods_export_textures",
+                 "export_weapon_textures"),
+                "export_weapon_textures",
+                weapon, out_dir,
+            )
+            if res is None:
+                return {"ok": False, "error": "当前后端未提供自定义 Mod 导出接口"}
+            return res
+
+        def done(res):
+            self._set_busy(False)
+            ok_txt = ("已导出 %d 张原枪贴图与 mod.json 模板到 %s" % (res.get("count", 0), res.get("out_dir", out_dir))
+                      if isinstance(res, dict) else "导出完成")
+            ok, msg = self._parse_mod_result(res, ok_fallback=ok_txt, err_fallback="导出失败")
+            self.log.line(("[OK] " if ok else "[!] ") + msg)
+
+        self.run(job, on_done=done)
+
+    def _import_mod_menu(self):
+        if self._busy:
+            return
+        menu = QMenu(self)
+        act_file = menu.addAction("导入 Mod 文件（.zip / .bundle）")
+        act_dir = menu.addAction("导入 Mod 文件夹（含 mod.json）")
+        picked = menu.exec(self.btn_import_mod.mapToGlobal(self.btn_import_mod.rect().bottomLeft()))
+        if picked == act_file:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择自定义 Mod 文件", "",
+                "自定义 Mod (*.zip *.bundle);;所有文件 (*.*)")
+            if path:
+                self._import_mod_from_path(path)
+        elif picked == act_dir:
+            path = QFileDialog.getExistingDirectory(self, "选择自定义 Mod 文件夹")
+            if path:
+                self._import_mod_from_path(path)
+
+    def _import_mod_from_path(self, src_path):
+        if self._busy or not src_path:
+            return
+        weapon = self.cmb_weapon.currentData() or ""
+        self._set_busy(True)
+
+        def job(*_a):
+            for name in ("custom_mod_import", "custom_mods_import", "import_custom_mod"):
+                fn = getattr(backend, name, None)
+                if callable(fn):
+                    try:
+                        return fn(src_path, target_bundle=weapon)
+                    except TypeError:
+                        return fn(src_path)
+            try:
+                import custom_mods as CM
+                return CM.import_mod(src_path, target_bundle=weapon)
+            except Exception as exc:
+                return {"ok": False, "error": "导入接口不可用：%r" % (exc,)}
+
+        def done(res):
+            self._set_busy(False)
+            mod_name = ((res.get("mod") or {}).get("name") or "") if isinstance(res, dict) else ""
+            ok_txt = "已导入自定义 Mod：%s" % mod_name if mod_name else "已导入自定义 Mod"
+            ok, msg = self._parse_mod_result(res, ok_fallback=ok_txt, err_fallback="导入失败")
+            self.log.line(("[OK] " if ok else "[!] ") + msg)
+            self._refresh_mods()
+
+        self.run(job, on_done=done)
+
+    def _toggle_mod(self, mod_id, enabled):
+        if not mod_id:
+            return
+
+        def job(*_a):
+            res = self._call_mod_api(
+                ("custom_mods_toggle", "custom_mod_toggle", "custom_mod_set_enabled",
+                 "custom_mods_set_enabled", "set_custom_mod_enabled"),
+                "set_mod_enabled",
+                mod_id, bool(enabled),
+            )
+            return res if res is not None else {"ok": False, "error": "切换接口不可用"}
+
+        def done(res):
+            ok_txt = "已%s Mod：%s" % ("启用" if enabled else "禁用", mod_id)
+            ok, msg = self._parse_mod_result(res, ok_fallback=ok_txt, err_fallback="切换失败")
+            self.log.line(("[OK] " if ok else "[!] ") + msg)
+            self._refresh_mods()
+
+        self.run(job, on_done=done)
+
+    def _delete_mod(self, mod_id):
+        if not mod_id or self._busy:
+            return
+        self._set_busy(True)
+
+        def job(*_a):
+            res = self._call_mod_api(
+                ("custom_mod_delete", "custom_mods_delete", "delete_custom_mod"),
+                "delete_mod",
+                mod_id,
+            )
+            return res if res is not None else {"ok": False, "error": "删除接口不可用"}
+
+        def done(res):
+            self._set_busy(False)
+            ok, msg = self._parse_mod_result(res, ok_fallback="已删除 Mod：%s" % mod_id, err_fallback="删除失败")
+            self.log.line(("[OK] " if ok else "[!] ") + msg)
+            self._refresh_mods()
+
+        self.run(job, on_done=done)
+
     # ------------------------------------------------------------ 动作
     def _set_busy(self, busy):
         self._busy = busy
         for b in (self.btn_go, self.btn_plain, self.btn_add_rule,
                   self.btn_del_rule, self.btn_reset_files, self.btn_clear_rules,
+                  self.btn_export_uv, self.btn_import_mod, self.btn_refresh_mods,
                   self.btn_inj_on, self.btn_inj_off,
                   self.btn_proxy_deploy, self.btn_proxy_remove):
             b.setEnabled(not busy)
 
     def _emit(self, text):
         self.log.line(text)
+
+    def _export_diagnostics(self):
+        destination = choose_diagnostic_path(self)
+        if not destination:
+            return
+        self.btn_export.setEnabled(False)
+        self.log.line("正在导出本次会话诊断日志…")
+
+        def job(_w):
+            try:
+                return True, backend.export_diagnostics(destination)
+            except Exception as exc:
+                return False, repr(exc)
+
+        def done(result):
+            self.btn_export.setEnabled(True)
+            ok, msg = result or (False, "导出未完成")
+            self.log.line(("诊断文件已保存：" if ok else "导出失败：") + str(msg))
+
+        self.run(job, on_done=done)
 
     def _go(self, swap=True):
         if self._busy:
@@ -885,6 +1520,12 @@ class OneclickPage(ScrollPage):
         if swap and not has_sel and not self._rules:
             self.log.line("[!] 请先选武器并选择一款皮肤或目标建模（或点「只启动游戏」）")
             return
+        try:
+            import diagnostics
+            diagnostics.record("一键启动请求 swap=%s weapon=%s skin=%s model=%s" %
+                               (swap, weapon, skin, model))
+        except Exception:
+            pass
         if user and pwd and self.chk_remember.isChecked():
             try:
                 quick_login.save_profile(user, pwd, server)
@@ -905,6 +1546,11 @@ class OneclickPage(ScrollPage):
         def done(res):
             self._set_busy(False)
             ok, msg = res if isinstance(res, tuple) else (False, "未知结果")
+            try:
+                import diagnostics
+                diagnostics.record("一键启动结束 success=%s" % ok)
+            except Exception:
+                pass
             self.log.line(("[OK] " if ok else "[!] ") + str(msg))
             self.badge_mode.state("ok" if ok else "bad")
             self.badge_mode.setText("完成" if ok else "失败")

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame,
 import backend
 from ui.pages.accel import AccelPage
 from ui.pages.appearance import AppearancePage
+from ui.pages.cleanse import CleansePage
 from ui.pages.fps import FpsPage
 from ui.pages.home import HomePage
 from ui.pages.oneclick import OneclickPage
@@ -22,11 +23,13 @@ from ui.pages.tools import ToolsPage
 from ui.theme import ACCENT
 from ui.widgets import glyph_icon, icon_badge
 
+# 合并后只保留必要入口：换肤注入/武器皮肤与加载图已缝合进「一键启动」，
+# 本地加速与资源下载合并为「加速与资源」。
 NAV = [("一键启动", "one", "\uE768"),
-       ("换肤注入", "risk", "\uE7BA"),
+       ("画面净化", "cleanse", "\uE790"),
        ("大厅帧率", "fps", "\uE7FC"),
-       ("本地加速", "accel", "\uE896"),
-       ("工具", "tools", "\uE713")]
+       ("加速与资源", "accel", "\uE896"),
+       ("设置", "tools", "\uE713")]
 
 
 def _draw_logo_pixmap(size=64):
@@ -115,7 +118,7 @@ class TitleBar(QWidget):
         title.setObjectName("AppTitle")
         lay.addWidget(title)
 
-        ver = QLabel("v1.1.0")
+        ver = QLabel("v" + backend.app_version())
         ver.setObjectName("VersionTag")
         ver.setFixedHeight(22)
         lay.addWidget(ver, 0, Qt.AlignVCenter)
@@ -244,10 +247,11 @@ class MainWindow(QWidget):
         sl.addWidget(card)
 
         sl.addSpacing(6)
-        foot = QLabel("本地资源优先 · 随时一键还原")
+        foot = QLabel("BUG反馈QQ群：193808764")
         foot.setObjectName("DimSmall")
         foot.setAlignment(Qt.AlignCenter)
         foot.setWordWrap(True)
+        foot.setTextInteractionFlags(Qt.TextSelectableByMouse)
         sl.addWidget(foot)
         body.addWidget(side)
 
@@ -264,6 +268,7 @@ class MainWindow(QWidget):
             "res": ResourcesPage(self),
             "fps": FpsPage(self),
             "look": AppearancePage(self),
+            "cleanse": CleansePage(self),
             "risk": RiskPage(self),
             "tools": ToolsPage(self),
         }
@@ -287,6 +292,35 @@ class MainWindow(QWidget):
         self._poll()
         # 启动后自动恢复上次开启的加速服务、风险注入守护与武器皮肤配置
         QTimer.singleShot(300, self._auto_restore)
+        # 启动后延迟 1.5s 检查蓝奏云目录（不阻塞启动）
+        QTimer.singleShot(1500, self._auto_check_update)
+
+    def _auto_check_update(self):
+        def job(_w):
+            return backend.check_update()
+
+        def done(info):
+            if not isinstance(info, dict) or not info.get("ok") or not info.get("has_update"):
+                return
+            tools_page = self.pages.get("tools")
+            if tools_page and hasattr(tools_page, "apply_update_info"):
+                tools_page.apply_update_info(info)
+            from PySide6.QtWidgets import QMessageBox
+            latest = info.get("latest") or info.get("tag") or "新版本"
+            box = QMessageBox(self)
+            box.setWindowTitle("发现新版本 v%s" % latest)
+            box.setText("蓝奏云已有 v%s（当前 v%s）。是否打开更新？"
+                        % (latest, backend.app_version()))
+            open_button = box.addButton("打开更新", QMessageBox.AcceptRole)
+            box.addButton("稍后", QMessageBox.RejectRole)
+            box.setDefaultButton(open_button)
+            box.exec()
+            if box.clickedButton() is open_button:
+                self.goto("tools")
+                if tools_page and hasattr(tools_page, "_open_update"):
+                    tools_page._open_update()
+
+        self.run(job, on_done=done)
 
     def _auto_restore(self):
         def job(_w):
@@ -356,12 +390,17 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------ 全局状态
     def _poll(self):
+        if getattr(self, "_polling", False):
+            return
+        self._polling = True
+
         def job(_w):
-            return {"running": backend.accel_running(),
+            return {"running": backend.accel_running(timeout=0.3),
                     "admin": backend.is_admin(),
                     "hosts": backend.hosts_marked()}
 
         def done(d):
+            self._polling = False
             if not d:
                 return
             running = d["running"]
@@ -372,13 +411,22 @@ class MainWindow(QWidget):
             self.lb_admin.setText("管理员模式" if d["admin"] else "普通权限（写 hosts 会失败）")
             self.lb_hosts.setText("hosts 已指向本机" if d["hosts"] else "hosts 未写入")
 
-        self.run(lambda w: job(w), on_done=done)
+        self.run(job, on_done=done, quiet=True)
 
-    def run(self, fn, on_done=None):
+    def run(self, fn, on_done=None, quiet=False):
         from ui.widgets import Worker
-        w = Worker(fn, self)
+        w = Worker(fn, self, quiet=quiet)
         if on_done is not None:
             w.done.connect(on_done)
+
+        def _cleanup(_res, _w=w):
+            try:
+                self._workers.remove(_w)
+            except ValueError:
+                pass
+            _w.deleteLater()
+
+        w.done.connect(_cleanup)
         self._workers.append(w)
         w.start()
         return w
@@ -393,6 +441,11 @@ class MainWindow(QWidget):
         if getattr(self, "_closing", False):
             ev.accept()
             return
+        try:
+            import diagnostics
+            diagnostics.record("窗口关闭，开始后台收尾")
+        except Exception:
+            pass
         self._closing = True
         self._shutdown_done = False
         self._shutdown_t0 = time.time()
@@ -411,13 +464,24 @@ class MainWindow(QWidget):
         def work():
             try:
                 backend.shutdown_all()
+            except Exception as exc:
+                try:
+                    import diagnostics
+                    diagnostics.record("后台收尾异常 %r" % exc)
+                except Exception:
+                    pass
+            self._shutdown_done = True
+            try:
+                import diagnostics
+                diagnostics.record("后台收尾完成")
             except Exception:
                 pass
-            self._shutdown_done = True
             try:
                 _a = QApplication.instance()
                 if _a is not None:
-                    _a.setProperty("ssjj_shutdown_done", True)
+                    done = getattr(_a, "ssjj_shutdown_event", None)
+                    if done is not None:
+                        done.set()
             except Exception:
                 pass
 
@@ -428,6 +492,12 @@ class MainWindow(QWidget):
 
     def _poll_shutdown(self):
         if self._shutdown_done or (time.time() - self._shutdown_t0) > 12.0:
+            if not self._shutdown_done:
+                try:
+                    import diagnostics
+                    diagnostics.record("后台收尾超时，准备退出")
+                except Exception:
+                    pass
             try:
                 self._close_timer.stop()
             except Exception:
