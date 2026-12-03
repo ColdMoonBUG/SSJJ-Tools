@@ -143,6 +143,9 @@ class StatTile(QFrame):
     def set(self, text):
         self.value.setText(str(text))
 
+    def set_value(self, text):
+        self.set(text)
+
 
 class Badge(QLabel):
     def __init__(self, text="--", parent=None):
@@ -156,6 +159,10 @@ class Badge(QLabel):
         self.style().unpolish(self)
         self.style().polish(self)
 
+    def set_state(self, text, state=""):
+        self.setText(str(text))
+        self.state(state)
+
 
 class LogBox(QPlainTextEdit):
     def __init__(self, parent=None):
@@ -167,6 +174,9 @@ class LogBox(QPlainTextEdit):
     def line(self, text):
         self.appendPlainText(str(text))
         self._to_end()
+
+    def append_line(self, text):
+        self.line(text)
 
     def set_text(self, text):
         self.setPlainText(text or "")

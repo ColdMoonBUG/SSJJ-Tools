@@ -51,8 +51,43 @@ def _normalize_game_dir(path):
     return None
 
 
+def _saved_game_dir_file():
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "ssjj-toolbox", "game_dir.json")
+
+
+def load_saved_game_dir():
+    try:
+        with open(_saved_game_dir_file(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        gd = _normalize_game_dir(data.get("game_dir") if isinstance(data, dict) else "")
+        if gd:
+            return gd
+    except Exception:
+        pass
+    return None
+
+
+def save_game_dir(path):
+    """保存用户指定的有效游戏根目录并即时刷新全局路径。"""
+    gd = _normalize_game_dir(path)
+    if not gd:
+        raise ValueError("未在所选目录中找到 WDlauncher.exe 或 MicroClient.exe")
+    fp = _saved_game_dir_file()
+    os.makedirs(os.path.dirname(fp), exist_ok=True)
+    tmp = fp + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"game_dir": gd}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, fp)
+    refresh_game_dir()
+    return gd
+
+
 def _detect_game_dir():
-    """自动探测官方 4399 生死狙击安装目录（默认 -> 注册表协议/卸载项 -> 桌面快捷方式 -> 常见盘符）。"""
+    """自动探测官方 4399 生死狙击安装目录（用户配置 -> 默认 -> 注册表 -> 运行中进程 -> 快捷方式 -> 常见盘符）。"""
+    saved = load_saved_game_dir()
+    if saved:
+        return saved
     default = r"C:\Program Files (x86)\Wooduan\SSJJ-4399"
     for d0 in (default, r"C:\Program Files\Wooduan\SSJJ-4399"):
         if _is_valid_game_dir(d0):

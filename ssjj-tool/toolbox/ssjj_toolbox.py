@@ -132,7 +132,7 @@ def _selfcheck():
         except Exception:
             import traceback
             lines.append("swap FAIL\n" + traceback.format_exc())
-        # 离屏建一次主窗口，确认默认落在「一键启动」页
+        # 离屏建一次主窗口，确认默认落在「快速启动」页且外观页可加载目录
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PySide6.QtWidgets import QApplication
         from ui.main_window import MainWindow
@@ -141,17 +141,19 @@ def _selfcheck():
         lines.append("current=%s widget=%s nav=%s" % (
             win._current, type(win.stack.currentWidget()).__name__,
             [k for k in win.nav_buttons]))
-        one = win.pages.get("one")
-        if one is not None:
-            lines.append("one combos weapons=%d skins=%d" % (one.cmb_weapon.count(), one.cmb_skin.count()))
+        skins_page = win.pages.get("skins")
+        if skins_page is not None:
             try:
                 import backend
-                d = {"cat": backend.skin_catalog(), "st": oneclick.status(), "admin": backend.is_admin()}
-                one._apply(d)
-                lines.append("after apply weapons=%d cur=%s skins=%d skin0=%s cat=%d cattop=%s" % (
-                    one.cmb_weapon.count(), one.cmb_weapon.currentData(),
-                    one.cmb_skin.count(), one.cmb_skin.itemText(0),
-                    one.cmb_cat.count(), one.cmb_cat.itemText(1) if one.cmb_cat.count() > 1 else ""))
+                d = {
+                    "cat": backend.skin_catalog(),
+                    "rules_cfg": backend.skin_load_rules(),
+                    "mods": backend.custom_mods_list(),
+                }
+                skins_page._apply(d)
+                lines.append("after apply weapons=%d cur=%s skins=%d" % (
+                    skins_page.cmb_weapon.count(), skins_page.cmb_weapon.currentData(),
+                    skins_page.cmb_skin.count()))
             except Exception:
                 import traceback
                 lines.append("apply FAIL\n" + traceback.format_exc())
@@ -224,8 +226,11 @@ Get-CimInstance Win32_Process | Where-Object {
         ($_.ExecutablePath -and [IO.Path]::GetDirectoryName($_.ExecutablePath).TrimEnd('\') -ieq $folder)
     ) -and
     $_.Name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -and
-    # 只放过常驻加速守护；清理旧版本留下的独立大厅窗口。
-    (-not $_.CommandLine -or $_.CommandLine -notmatch '--accel-daemon|--risk-inject')
+    # 连旧版本的常驻加速守护（--accel-daemon）和一次性注入助手一起清掉：
+    # 以前特意放过 --accel-daemon，结果每装一个版本就多一个永久驻留的守护，
+    # 各自往 battle\*_64 写自己那份 hid.dll —— 这就是"某个区服行为不一样"的根源。
+    # 本进程要用的守护会在清理之后由自己重新拉起。
+    $true
 } | ForEach-Object {
     try {
         if ($env:SSJJ_TOOLBOX_CLEANUP_DRY_RUN -ne '1') {
@@ -263,44 +268,52 @@ _FORCE_KILL_NAMES = (
 
 
 def _force_kill_all(emit=None):
-    """暴力全杀：不等、不确认、不留活口。返回被杀掉的 [(pid, name), ...]。"""
+    """清掉本机所有工具箱进程（任意版本、任意目录），返回 [(pid, name, path), ...]。
+
+    关键点：以前按**精确进程名**匹配，名单里只有 生死狙击工具箱.exe，
+    于是带版本号的名字（生死狙击工具箱1.2.26.exe）根本杀不到，
+    这些旧实例就一直在后台往 battle\\*_64 写自己那份 hid.dll ——
+    表现为「某个区服行为不一样 / 突然被检测」。现在改成前缀匹配。
+    """
     import subprocess
     killed = []
     try:
-        names = ",".join("'%s'" % n for n in _FORCE_KILL_NAMES)
         ps = (
-            "$names=@(" + names + ");"
             "$me=[int]$env:SSJJ_KILL_ME;"
-            "Get-Process -ErrorAction SilentlyContinue | Where-Object {"
-            "  $names -contains ($_.ProcessName + '.exe') -or $names -contains $_.ProcessName"
-            "} | Where-Object { $_.Id -ne $me } | ForEach-Object {"
-            "  try { Stop-Process -Id $_.Id -Force -ErrorAction Stop;"
-            "        '{0}|{1}' -f $_.Id, $_.ProcessName } catch {}"
+            "$pa=[int]$env:SSJJ_KILL_PARENT;"
+            "Get-CimInstance Win32_Process | Where-Object {"
+            "  $_.ProcessId -ne $me -and $_.ProcessId -ne $pa -and"
+            "  ($_.Name -like '生死*' -or $_.Name -like 'SSJJ-Toolbox*')"
+            "} | ForEach-Object {"
+            "  $p=$_.ExecutablePath; if (-not $p) { $p='' };"
+            "  try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop;"
+            "        '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $p } catch {}"
             "}"
         )
         env = os.environ.copy()
         env["SSJJ_KILL_ME"] = str(os.getpid())
+        env["SSJJ_KILL_PARENT"] = str(os.getppid())
         out = subprocess.run(
             ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True, text=True, timeout=20, env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=25, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         for line in out.splitlines():
-            line = line.strip()
-            if "|" in line:
-                pid, name = line.split("|", 1)
-                if pid.isdigit():
-                    killed.append((int(pid), name))
+            parts = line.strip().split("|")
+            if len(parts) >= 2 and parts[0].isdigit():
+                killed.append((int(parts[0]), parts[1], parts[2] if len(parts) > 2 else ""))
     except Exception as exc:
         if emit:
-            emit("[!] 暴力清理异常: %s" % exc)
+            emit("[!] 清理旧实例异常: %s" % exc)
     if emit and killed:
-        emit("[*] 已强制结束 %d 个进程: %s" % (
-            len(killed), ", ".join("%s(%d)" % (n, p) for p, n in killed[:12])))
+        emit("[*] 已结束 %d 个工具箱进程：" % len(killed))
+        for pid, name, path in killed[:10]:
+            emit("      %s (pid=%d) %s" % (name, pid, path or "路径不可读"))
     return killed
 
 
 def _ensure_single_instance():
-    """取得单实例锁；已有实例时提示用户自行关闭。"""
+    """取得全局单实例锁；先尝试结束旧版本实例，再获取互斥锁。"""
     global _SINGLETON_MUTEX
     try:
         import ctypes
@@ -310,23 +323,96 @@ def _ensure_single_instance():
         k32.CreateMutexW.restype = wintypes.HANDLE
         k32.CloseHandle.argtypes = (wintypes.HANDLE,)
         k32.CloseHandle.restype = wintypes.BOOL
-        name = "Local\\ssjj_toolbox_gui_singleton"
-        # 旧版被终止后，PyInstaller 父进程可能需要片刻才释放句柄。
-        for _ in range(10):
-            h = k32.CreateMutexW(None, False, name)
-            err = ctypes.get_last_error()
-            if h and err != 183:
-                _SINGLETON_MUTEX = h
-                return True
-            if h:
-                k32.CloseHandle(h)
-            time.sleep(0.2)
+        names = ("Global\\SSJJ_Toolbox_v2_Singleton", "Local\\SSJJ_Toolbox_v2_Singleton")
+        for name in names:
+            for _ in range(12):
+                h = k32.CreateMutexW(None, False, name)
+                err = ctypes.get_last_error()
+                if h and err != 183:
+                    _SINGLETON_MUTEX = h
+                    return True
+                if h:
+                    k32.CloseHandle(h)
+                if err == 5:  # ERROR_ACCESS_DENIED on Global\ -> fallback to Local\
+                    break
+                time.sleep(0.2)
         from PySide6.QtWidgets import QMessageBox
         QMessageBox.warning(None, "工具箱已在运行",
-                            "旧实例未能退出，请检查任务管理器中的工具箱进程。")
+                            "另一个生死狙击工具箱实例正在运行，请先关闭后再启动。")
         return False
     except Exception:
         return False
+
+
+def _run_uninstall():
+    """响应控制面板「卸载程序」入口（生死狙击工具箱.exe --uninstall）。"""
+    import subprocess
+    from pathlib import Path
+    try:
+        import cleanup
+        cleanup.kill_other_toolbox_processes()
+    except Exception:
+        pass
+    try:
+        import backend
+        backend.shutdown_all()
+    except Exception:
+        pass
+    try:
+        import risk.proxy_sync as psync
+        psync.stop_watcher()
+        psync.remove_all()
+    except Exception:
+        pass
+    try:
+        import cleanup
+        cleanup.clean_local_abnormal_files()
+        cleanup.clean_battle_leftovers(remove_mismatched_hid=True, remove_all_hid=True)
+    except Exception:
+        pass
+    # 清理注册表卸载项与桌面/开始菜单快捷方式
+    try:
+        subprocess.run(
+            ["reg", "delete",
+             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SSJJ-Toolbox", "/f"],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        ps = (
+            "$ErrorActionPreference='SilentlyContinue';"
+            "$p=@("
+            "(Join-Path ([Environment]::GetFolderPath('Desktop')) '生死狙击工具箱.lnk'),"
+            "(Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\生死狙击工具箱.lnk')"
+            ");"
+            "foreach($f in $p){if(Test-Path $f){Remove-Item $f -Force}}"
+        )
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+    # 冻结版安排退出后自清理安装目录（仅当目录内有 install.json 标记时，防止误删用户开发目录）
+    if getattr(sys, "frozen", False):
+        try:
+            inst_dir = Path(sys.executable).resolve().parent
+            if (inst_dir / "install.json").is_file():
+                cmd = (
+                    'timeout /t 2 /nobreak >nul & '
+                    'rmdir /s /q "%s"' % str(inst_dir)
+                )
+                subprocess.Popen(
+                    ["cmd.exe", "/c", cmd],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+        except Exception:
+            pass
+    return 0
 
 
 def main():
@@ -335,6 +421,9 @@ def main():
 
     if "--local-client-ui" in argv:
         return 2  # The standalone lobby is no longer part of the toolbox.
+
+    if "--uninstall" in argv:
+        sys.exit(_run_uninstall())
 
     if "--selfcheck" in argv:
         sys.exit(_selfcheck())
@@ -386,9 +475,28 @@ def main():
         diagnostics.record("启动自检通过：主窗口已创建")
         diagnostics.finish()
         return 0
+
+    # 先清理旧版本残留进程，避免跨目录旧版抢占锁、端口与 battle\*_64\hid.dll
+    try:
+        import cleanup as _cleanup
+        killed = _cleanup.kill_other_toolbox_processes()
+        if killed:
+            time.sleep(0.5)
+    except Exception:
+        pass
+
     if not _ensure_single_instance():
         diagnostics.finish()
         sys.exit(0)
+
+    # 启动即清理旧版异常残留文件与冲突 DLL
+    try:
+        import cleanup as _cleanup
+        _cleanup.clean_local_abnormal_files()
+        _cleanup.clean_battle_leftovers(remove_mismatched_hid=True, remove_all_hid=False)
+    except Exception:
+        pass
+
     try:
         import backend as _bk
         threading.Thread(target=_bk.startup_housekeeping,
@@ -396,9 +504,23 @@ def main():
     except Exception:
         pass
     _install_quit_guard(app)
+
+    # 启动即收敛：把所有 battle 目录的代理拉回 v1.2.26 唯一基线，并用可安全终止的巡检线程防护
+    try:
+        import risk.proxy_sync as _psync
+        _psync.sync_all(emit=print)
+        _psync.start_watcher(interval=6.0, emit=print)
+    except Exception:
+        pass
+
     win = MainWindow()
     win.show()
     result = app.exec()
+    try:
+        import risk.proxy_sync as _psync
+        _psync.stop_watcher()
+    except Exception:
+        pass
     diagnostics.finish()
     sys.exit(result)
 

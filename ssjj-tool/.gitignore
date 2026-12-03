@@ -64,3 +64,13 @@ streamer_lobby_experiment.json
 *.dmp
 *.pyc
 .tmp/
+
+# ---- 安装器构建临时目录与素材二进制 ----
+installer/dist/
+installer/work*/
+installer/spec*/
+installer/assets/*.exe
+installer/assets/hid.dll
+captures/
+NP逆向包/
+tools/nuget/

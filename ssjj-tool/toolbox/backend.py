@@ -81,6 +81,43 @@ def _spawn(argv):
                      stderr=subprocess.DEVNULL, close_fds=True, env=env)
 
 
+def _gui_alive():
+    """是否还有工具箱 GUI 在跑（排除自己和 --accel-daemon 子进程）。
+
+    守护进程原本只靠 daemon.pid 判断退出，GUI 被强杀时该文件会残留，
+    于是每装一个版本就多一个永久驻留的守护，各自往战斗目录写自己的 hid.dll。
+    """
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    me = os.getpid()
+
+    class PE32(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return True
+    alive = False
+    try:
+        e = PE32()
+        e.dwSize = ctypes.sizeof(e)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            if e.th32ProcessID != me and e.szExeFile.lower().startswith(("生死狙击工具箱", "ssjj-toolbox")):
+                alive = True
+                break
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return alive
+
+
 def accel_daemon_main():
     """守护进程：在本进程里跑服务，挂了就重启；daemon.pid 被删就退出。"""
     C.hosts_set(True)
@@ -89,6 +126,13 @@ def accel_daemon_main():
     except Exception:
         pass
     while os.path.exists(C.DAEMON_PID):
+        # GUI 不在了就自己退：防止旧版本守护永久驻留、继续写战斗目录的 DLL
+        if not _gui_alive():
+            try:
+                Path(C.DAEMON_PID).unlink()
+            except Exception:
+                pass
+            break
         try:
             sys.argv = ["local_cdn.py", "run"]
             C.main()
@@ -737,6 +781,112 @@ def autostart_state():
     return os.path.isfile(C.STARTUP_VBS)
 
 
+def prepare_clean_launch(emit=None):
+    """「只打开官方启动器」前调用：真正做成纯净启动。
+
+    1) 暂停代理巡检（否则 5 秒后会把 hid.dll 又补回去）
+    2) 移除所有 battle 目录的 hid.dll / version.dll / 残留
+    3) 清掉已经卡死或僵尸的战斗进程
+    返回 (ok, 说明)。
+    """
+    msgs = []
+    try:
+        import risk.proxy_sync as psync
+        psync.set_suspended(True)
+        res = psync.remove_all()
+        msgs.append("已暂停代理巡检并移除 %d 个注入文件" % len(res.get("removed") or []))
+    except Exception as exc:
+        msgs.append("代理清理失败: %r" % (exc,))
+    killed = kill_stale_battles()
+    if killed:
+        msgs.append("已结束 %d 个僵尸战斗进程" % len(killed))
+    text = "；".join(msgs)
+    if emit:
+        emit("[*] 纯净启动准备: " + text)
+    return True, text
+
+
+def battle_processes():
+    """列出所有战斗端进程：pid / 存活秒数 / 响应 / 线程数。
+
+    线程数是判断"真僵尸"的关键：进程已退出但句柄残留时线程数为 0；
+    正常进程即使窗口初始化中短暂 Responding=False，线程数也不会是 0。
+    """
+    import subprocess
+    ps = (
+        "Get-Process -Name SSJJ_BattleClient_Unity -ErrorAction SilentlyContinue | "
+        "ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Id, "
+        "$(try { [int]((Get-Date) - $_.StartTime).TotalSeconds } catch { -1 }), "
+        "$_.Responding, $_.Threads.Count }"
+    )
+    out = []
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20,
+                           creationflags=0x08000000)
+        for line in (r.stdout or "").splitlines():
+            parts = line.strip().split("|")
+            if len(parts) >= 4 and parts[0].isdigit():
+                out.append({
+                    "pid": int(parts[0]),
+                    "alive_s": int(parts[1]) if parts[1].lstrip("-").isdigit() else -1,
+                    "responding": parts[2].strip().lower() == "true",
+                    "threads": int(parts[3]) if parts[3].isdigit() else -1,
+                })
+    except Exception:
+        pass
+    return out
+
+
+def stale_battles():
+    """僵尸/卡死判定（避免误杀刚启动的正常进程）：
+
+      · 线程数 == 0            → 真僵尸（进程已死、句柄残留）
+      · 线程数读不到(<=0)      → 同上看待
+      · 无响应且存活 ≥ 15 秒   → 卡死（刚拉起前几秒短时无响应不算）
+    """
+    res = []
+    for p in battle_processes():
+        if p["threads"] <= 0:
+            res.append(dict(p, reason="线程数为 0（僵尸残留）"))
+        elif (not p["responding"]) and p["alive_s"] >= 15:
+            res.append(dict(p, reason="无响应且存活 %ds" % p["alive_s"]))
+    return res
+
+
+def kill_stale_battles(emit=None):
+    """一键结束僵尸战斗进程。返回被结束的 pid 列表。
+
+    注意：战斗进程被 GameGuard 保护，非管理员调用 Stop-Process 会 Access denied；
+    工具箱本身带 UAC 提权，正常使用时没问题。
+    """
+    killed, failed = [], []
+    import subprocess
+    for p in stale_battles():
+        pid = p["pid"]
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "try { Stop-Process -Id %d -Force -ErrorAction Stop; 'OK' } "
+                 "catch { 'ERR:' + $_.Exception.Message }" % pid],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=20, creationflags=0x08000000)
+            out = (r.stdout or "").strip()
+            if out.startswith("OK"):
+                killed.append(pid)
+            else:
+                failed.append("%d(%s)" % (pid, out[4:60] or "未知原因"))
+        except Exception as exc:
+            failed.append("%d(%r)" % (pid, exc))
+    if emit:
+        if killed:
+            emit("[*] 已结束僵尸战斗进程: " + ", ".join(str(x) for x in killed))
+        if failed:
+            emit("[!] 以下进程结束失败（多为权限不足，需以管理员运行）: " + ", ".join(failed))
+    return killed
+
+
 def autostart(add):
     if add:
         return False, "开机自启已永久关闭"
@@ -953,6 +1103,13 @@ def shutdown_all(emit=None):
                 emit(text)
             except Exception:
                 pass
+
+    # 先停掉代理防篡改巡检线程，防止与退出卸载阶段发生竞态回写
+    try:
+        _risk_mod("proxy_sync").stop_watcher()
+        note("已停止代理巡检线程")
+    except Exception as e:
+        note("停止代理巡检失败：%r" % (e,))
 
     for label, fn in (("注入守护", risk_inject_stop),
                       ("风险模式", risk_disable),
@@ -1447,6 +1604,11 @@ def check_update():
     return U.check_update()
 
 
+def list_update_files():
+    import updater as U
+    return U.list_update_files()
+
+
 def update_open_url(info=None):
     import updater as U
     return U.update_open_url(info)
@@ -1544,8 +1706,29 @@ def restore_on_startup():
     return logs
 
 
+def accel_safety_restore(emit=None):
+    """启动兜底：hosts 还指向本机、但加速服务没在跑 → 立刻还原。
+
+    否则游戏下载大厅资源会打到本机无人应答的端口，表现为「一直卡在登录」。
+    这是实测踩过的坑：加速守护被强杀后 hosts 残留。
+    """
+    try:
+        import local_cdn as L
+        if not L._hosts_has_mark():
+            return False
+        if accel_running(timeout=1):
+            return False
+        ok = L.hosts_set(False)
+        if emit:
+            emit("[*] hosts 残留指向本机且加速未运行，已自动还原（%s）" % ok)
+        return ok
+    except Exception:
+        return False
+
+
 def startup_housekeeping():
     """启动时清理旧缓存碎片并检查代理残留，不终止官方客户端。"""
+    accel_safety_restore()
     summary = {"dumps_removed": 0, "dumps_mb": 0.0, "mc_killed": 0,
                "cache_removed": 0, "zombies": []}
     local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -1608,17 +1791,14 @@ def startup_housekeeping():
     except Exception:
         pass
 
-    # 3.5 代理残留自愈：异常崩溃未走 shutdown_all() 时，清理未锁定的 .bak-* 与孤立 .hid*.dat/.ver*.dat；
-    # 若注入开关未开启，顺便清理残留的我方 hid.dll（及旧版 version.dll），避免“关着工具箱进不去游戏”。
+    # 3.5 代理残留自愈：清理未锁定的 .bak-*、version.dll、孤立 .hid/.ver.dat 及非基线 hid.dll，
+    # 不主动删除正在使用的合法基线 hid.dll（由 proxy_sync 统一管理，消除竞态）。
     proxy_cleaned = {"bak": 0, "alt": 0, "dll": 0}
     try:
-        cfg = _risk_mod("config").load(reload=True)
-        inject_on = bool((cfg.get("inject") or {}).get("enabled"))
-        active_dirs = _risk_mod("guard").active_battle_dirs()
-        proxy_cleaned = _risk_mod("proxy").cleanup_stale(
-            remove_dll=(not inject_on),
-            skip_dirs=active_dirs,
-        )
+        import cleanup as _cleanup
+        _cleanup.clean_local_abnormal_files()
+        bres = _cleanup.clean_battle_leftovers(remove_mismatched_hid=True, remove_all_hid=False)
+        proxy_cleaned["dll"] = len(bres.get("removed") or [])
     except Exception:
         pass
     summary["proxy_cleaned"] = proxy_cleaned
@@ -1765,3 +1945,65 @@ def streamer_lobby_experiment(install=True):
     caption_restored = microclient_streamer.restore(P.GAME_DIR, caption_record)
     lobby_restored = lobby_streamer.restore(P.PARAS, record)
     return caption_restored or lobby_restored
+
+
+# ---------------------------------------------------------------- 环境维护与目录管理
+def game_dir():
+    return P.GAME_DIR
+
+
+def set_game_dir(path):
+    """手动指定游戏根目录并同步刷新 GAME_LAUNCHER / proxy 路径。"""
+    global GAME_LAUNCHER
+    gd = P.save_game_dir(path)
+    GAME_LAUNCHER = os.path.join(gd, "WDlauncher.exe")
+    return gd
+
+
+def refresh_game_dir():
+    global GAME_LAUNCHER
+    gd = P.refresh_game_dir()
+    GAME_LAUNCHER = os.path.join(gd, "WDlauncher.exe")
+    return gd
+
+
+def environment_scan():
+    import cleanup
+    return cleanup.scan_environment()
+
+
+def environment_deep_clean(emit=None, kill_others=False, resync_proxy=True):
+    import cleanup
+    return cleanup.deep_clean(emit=emit, kill_others=kill_others, resync_proxy=resync_proxy)
+
+
+def proxy_status_table():
+    try:
+        psync = _risk_mod("proxy_sync")
+        ok, detail = psync.canon_ok()
+        pok, pdetail = psync.payload_canon_ok()
+        return {
+            "canon_ok": ok,
+            "canon_detail": detail,
+            "payload_ok": pok,
+            "payload_detail": pdetail,
+            "suspended": psync.suspended(),
+            "rows": psync.status_table(),
+        }
+    except Exception as exc:
+        return {
+            "canon_ok": False,
+            "canon_detail": repr(exc),
+            "payload_ok": False,
+            "payload_detail": "",
+            "suspended": False,
+            "rows": [],
+        }
+
+
+def proxy_sync_now(emit=None):
+    return _risk_mod("proxy_sync").sync_all(emit=emit, force=True)
+
+
+def proxy_remove_all(emit=None):
+    return _risk_mod("proxy_sync").remove_all(emit=emit)

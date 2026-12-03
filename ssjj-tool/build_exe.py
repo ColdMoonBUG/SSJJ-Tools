@@ -51,8 +51,31 @@ def main(argv=None):
             print(line)
         if not payload:
             raise SystemExit("载荷编译失败，停止打包")
+        # Keep the release route identical to `python -m risk build --force`.
+        # The earlier direct csc route silently skipped the post-build check.
+        print(injector._harden(payload))
         subprocess.run([sys.executable, str(ROOT / "risk" / "proxy" / "build_proxy.py"),
                         "--payload", payload], cwd=str(ROOT), check=True)
+
+    # 构建期硬校验：代理与载荷必须是 v1.2.26 确认稳定版基线
+    try:
+        from risk import proxy_sync
+        _ok, _detail = proxy_sync.canon_ok()
+        if not _ok:
+            raise SystemExit("[FAIL] 代理基线校验未通过：%s\n"
+                             "（基线 = v1.2.26 的 hid.dll：%d 字节 / %s）"
+                             % (_detail, proxy_sync.CANON_SIZE, proxy_sync.CANON_MD5))
+        _pok, _pdetail = proxy_sync.payload_canon_ok()
+        if not _pok:
+            raise SystemExit("[FAIL] 载荷基线校验未通过：%s\n"
+                             "（基线 = v1.2.26 的 System.Configuration.Install.dll：%d 字节 / %s）"
+                             % (_pdetail, proxy_sync.CANON_PAYLOAD_SIZE, proxy_sync.CANON_PAYLOAD_MD5))
+        print("[OK] 代理基线校验通过：%s" % _detail)
+        print("[OK] 载荷基线校验通过：%s" % _pdetail)
+    except SystemExit:
+        raise
+    except Exception as _exc:
+        raise SystemExit("[FAIL] 代理基线校验异常：%r" % (_exc,))
 
     fmod_spec = find_spec("fmod_toolkit")
     fmod = (Path(fmod_spec.origin).parent / "libfmod" / "Windows" / "x64" / "fmod.dll"
@@ -99,11 +122,13 @@ def main(argv=None):
     # backend 里风险模式是 importlib.import_module("risk." + name) 动态导入的，
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
-    for mod in ("quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
+    for mod in ("cleanup", "quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
                 "updater", "cache_location", "diagnostics", "ui.diagnostic_export",
+                "ui.pages.dashboard", "ui.pages.skins", "ui.pages.streamer", "ui.pages.settings",
                 "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
                 "risk.lobby", "risk.injector", "risk.mitm", "risk.guard",
-                "risk.proxy", "risk.proxy.build_proxy", "risk.privilege",
+                "risk.proxy", "risk.proxy.build_proxy", "risk.privilege", "risk.driver",
+                "risk.proxy_sync",
                 "risk.selftest", "risk.livetest", "risk.__main__",
                 "cryptography", "cryptography.x509", "cryptography.hazmat.primitives.asymmetric.rsa"):
         cmd += ["--hidden-import", mod]
