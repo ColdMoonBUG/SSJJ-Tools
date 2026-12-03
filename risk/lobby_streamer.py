@@ -17,7 +17,7 @@ import swf_fps
 _BASE_SHA256 = "eccd118a33474dc495104d416493b21b42e8ab69c141d062b5097b60678adef3"
 _TEMPLATE_SHA256 = "4104bf3cc2ac51c64d75fb6c5e9256a4b1de94ab6319f1e2f3f80e44ccc9ee5b"
 _PLACEHOLDER = b"C:\\__SSJJ_STREAMER_CONFIG__|" + b"~" * 512
-CONFIG_ENDPOINT = "/__ssjj_streamer_config__.json"
+CONFIG_ENDPOINT = "http://cdn.4399ssjj.com/__ssjj_streamer_config__.json"
 _DELTA = Path(__file__).resolve().parent / "data" / "lobby_streamer_eccd118a_report.bsdiff"
 
 
@@ -160,12 +160,15 @@ def install(paras_path, cache_dir, manifest_path, config_path):
             original_name = manifest.get("original")
             if not isinstance(original_name, str) or original_name != os.path.basename(original_name):
                 raise ValueError("实验大厅原文件名无效")
-            if manifest.get("template_sha256") != _TEMPLATE_SHA256:
+            if (manifest.get("template_sha256") != _TEMPLATE_SHA256
+                    or manifest.get("config_endpoint") != CONFIG_ENDPOINT):
                 variant = prepare_variant(cache_dir / original_name, cache_dir, config_path)
                 if (_read_json(paras_path).get("lobbyFileName") != current
                         or _read_json(manifest_path) != manifest):
                     raise ValueError("构建期间大厅配置发生变化，请重试")
-                new_manifest = dict(manifest, variant=variant.name, template_sha256=_TEMPLATE_SHA256)
+                new_manifest = dict(manifest, variant=variant.name,
+                                    template_sha256=_TEMPLATE_SHA256,
+                                    config_endpoint=CONFIG_ENDPOINT)
                 if current != original_name:
                     new_manifest["previous_variant"] = current
                 _write_json(manifest_path, new_manifest)
@@ -184,7 +187,7 @@ def install(paras_path, cache_dir, manifest_path, config_path):
     if _read_json(paras_path).get("lobbyFileName") != current:
         raise ValueError("构建期间大厅配置发生变化，请重试")
     manifest = {"original": current, "variant": variant.name, "config_path": str(Path(config_path)),
-                "template_sha256": _TEMPLATE_SHA256}
+                "template_sha256": _TEMPLATE_SHA256, "config_endpoint": CONFIG_ENDPOINT}
     _write_json(manifest_path, manifest)
     return {"original": current, "variant": variant.name, "already_active": False}
 
@@ -218,7 +221,8 @@ def _prepare_bootstrap_variant(original, manifest_path, cache_dir, config_path,
     variant = prepare_variant(source, cache_dir, config_path)
     manifest = {"original": original, "variant": variant.name,
                 "config_path": str(Path(config_path)),
-                "template_sha256": _TEMPLATE_SHA256}
+                "template_sha256": _TEMPLATE_SHA256,
+                "config_endpoint": CONFIG_ENDPOINT}
     _write_json(manifest_path, manifest)
     return "prepared"
 
@@ -246,6 +250,7 @@ def rewrite_bootstrap(path, body, headers, manifest_path, cache_dir, config_path
         if (manifest.get("original") != advertised
                 or manifest.get("config_path") != str(Path(config_path))
                 or manifest.get("template_sha256") != _TEMPLATE_SHA256
+                or manifest.get("config_endpoint") != CONFIG_ENDPOINT
                 or not isinstance(manifest.get("variant"), str)
                 or not (Path(cache_dir) / manifest["variant"]).is_file()):
             state = _prepare_bootstrap_variant(

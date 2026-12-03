@@ -90,7 +90,8 @@ class LobbyStreamerDeltaTest(unittest.TestCase):
             config = root / "config.json"
             record.write_text(json.dumps({"original": "old.swf", "variant": variant,
                                           "config_path": str(config),
-                                          "template_sha256": lobby_streamer._TEMPLATE_SHA256}), encoding="utf8")
+                                          "template_sha256": lobby_streamer._TEMPLATE_SHA256,
+                                          "config_endpoint": lobby_streamer.CONFIG_ENDPOINT}), encoding="utf8")
             result = lobby_streamer.install(paras, root, record, config)
             self.assertTrue(result["already_active"])
             self.assertTrue(lobby_streamer.restore(paras, record))
@@ -170,7 +171,8 @@ class LobbyStreamerDeltaTest(unittest.TestCase):
             config.write_text('{"enabled":true,"lobby_overlay":true}', encoding="utf8")
             record.write_text(json.dumps({"original": original, "variant": variant,
                                           "config_path": str(config),
-                                          "template_sha256": lobby_streamer._TEMPLATE_SHA256}), encoding="utf8")
+                                          "template_sha256": lobby_streamer._TEMPLATE_SHA256,
+                                          "config_endpoint": lobby_streamer.CONFIG_ENDPOINT}), encoding="utf8")
             body = ('{"lobbyFileName":"%s","other":"%s"}' % (original, original)).encode()
             rewrite = lambda p, b, h=(): lobby_streamer.rewrite_bootstrap(p, b, h, record, root, config)
             result, state = rewrite("/s10/lobby_truly.php?v=test", body)

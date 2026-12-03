@@ -10,7 +10,7 @@
  *
  * 导出：hid.dll 全部 44 个导出原样转发到 C:\Windows\System32\hid.dll。
  * 载荷：risk/payload/bin/System.Configuration.Install.dll 以字节数组编进来，
- *       工作线程等 mono-2.0-bdwgc.dll 出现后调用 SsjjRisk.Loader.Load()。
+ *       工作线程等 mono-2.0-bdwgc.dll 出现后调用 System.Configuration.Internal.Loader.Load()。
  *
  * 编译：build_proxy.py（clang + lld-link，/nodefaultlib、/entry:DllMain）。
  */
@@ -527,9 +527,9 @@ static void run_payload(HMODULE mono)
     }
 
     diag_stage("查找托管入口类 开始");
-    void *klass = p_class(image, "SsjjRisk", "Loader");
+    void *klass = p_class(image, "System.Configuration.Internal", "Loader");
     if (!klass) {
-        plog("[proxy] 找不到 SsjjRisk.Loader");
+        plog("[proxy] 找不到 System.Configuration.Internal.Loader");
         if (p_detach && mthread) p_detach(mthread);
         return;
     }
@@ -543,7 +543,7 @@ static void run_payload(HMODULE mono)
     }
 
     diag_stage("调用托管入口 开始");
-    plog("[proxy] 调用 SsjjRisk.Loader.Load()");
+    plog("[proxy] 调用 System.Configuration.Internal.Loader.Load()");
     void *exc = 0;
     p_invoke(method, 0, 0, &exc);
     if (exc) { diag_stage("调用托管入口 返回异常"); plog("[proxy] Loader.Load 抛异常（详见 risk_inject.log）"); }

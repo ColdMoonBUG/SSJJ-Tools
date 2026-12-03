@@ -11,7 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     /// <summary>
     /// 战斗端纯本地「直播模式」隐私遮蔽引擎（零上行包、零常驻线程、500ms 热更新、退出 100% 还原）。

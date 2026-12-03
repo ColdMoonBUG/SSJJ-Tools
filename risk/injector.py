@@ -19,7 +19,7 @@
   mono_thread_attach(root)
   mono_image_open_from_data_with_name(data, len, 1, &status, 0, name)
   mono_assembly_load_from_full(image, name, &status, 0)
-  mono_class_from_name(image, "SsjjRisk", "Loader")
+  mono_class_from_name(image, "System.Configuration.Internal", "Loader")
   mono_class_get_method_from_name(klass, "Load", 0)
   mono_runtime_invoke(method, NULL, NULL, &exc)
 
@@ -541,7 +541,7 @@ L_DATA = 0x800
 
 
 def build_stub(base, exports, assembly_len, mono_base=0, name=ASM_NAME,
-               ns="SsjjRisk", cls="Loader", method="Load"):
+               ns="System.Configuration.Internal", cls="Loader", method="Load"):
     """生成远程载荷模板。
 
     返回 (payload, stub_len)。payload 是 0x2000+len(asm) 大小的模板，里面所有绝对地址
@@ -619,7 +619,7 @@ def build_stub(base, exports, assembly_len, mono_base=0, name=ASM_NAME,
     a.store_rax(base + L_MMETHOD)
     a.patch8(j_no_klass, len(a.b))
 
-    # 兜底：descriptor 路线 mono_method_desc_new("SsjjRisk.Loader:Load()", 1) +
+    # 兜底：descriptor 路线 mono_method_desc_new("System.Configuration.Internal.Loader:Load()", 1) +
     # mono_method_desc_search_in_image(desc, img2)。klass 路线拿不到就吃这条的结果。
     if desc_route:
         a.mov_reg("rcx", base + L_DESCSTR)
@@ -708,7 +708,7 @@ def _observe_process_exit(pid, attempt, horizon_seconds=15):
 
 
 def inject(pid, dll_path=None, target_name=DEFAULT_TARGET, timeout=30,
-           ns="SsjjRisk", cls="Loader", method="Load", asm_name=ASM_NAME):
+           ns="System.Configuration.Internal", cls="Loader", method="Load", asm_name=ASM_NAME):
     attempt = "%d-%d-%d" % (pid, os.getpid(), time.time_ns())
     trace_event(pid, attempt, "begin", target=target_name, trace_path=TRACE_PATH)
     guard_file = os.path.join(GAME_DIR, "MicroClient64", "GameGuard", "npggNT64.des")
@@ -1020,6 +1020,35 @@ def csc_build(out_path=None, publish=True):
     return out_path, outs
 
 
+def _harden(path):
+    """Rewrite build-time string constants; never publish an unprocessed DLL."""
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "harden", "bin", "Release", "net8.0", "Harden.dll")
+    project = os.path.join(HERE, "harden", "Harden.csproj")
+    result = subprocess.run(["dotnet", "build", project, "-c", "Release", "-v", "q"],
+                            capture_output=True, timeout=120)
+    if result.returncode != 0 or not os.path.isfile(tool):
+        detail = ((result.stdout or b"") + (result.stderr or b"")).decode(
+            "utf-8", "replace").strip().splitlines()
+        raise RuntimeError("harden 构建失败: " + (detail[-1] if detail else "无输出"))
+    tmp = path + ".harden"
+    try:
+        r = subprocess.run(["dotnet", tool, path, tmp, ASM_NAME],
+                           capture_output=True, timeout=120)
+        line = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+        if r.returncode != 0 or not os.path.isfile(tmp):
+            detail = ((r.stdout or b"") + (r.stderr or b"")).decode(
+                "utf-8", "replace").strip().splitlines()
+            raise RuntimeError("harden 处理失败: %s" % (detail[-1] if detail else r.returncode))
+        os.replace(tmp, path)
+        return "[*] harden: %s" % (line[-1] if line else "ok")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def build_payload(force=False):
     out = []
     if getattr(sys, "frozen", False):
@@ -1038,9 +1067,11 @@ def build_payload(force=False):
             return out, found
         raise FileNotFoundError("找不到载荷源码，也没有预编译载荷: %s" % PAYLOAD_DIR)
 
-    built, lines = csc_build()
+    built, lines = csc_build(publish=False)
     out += lines
     if built:
+        out.append(_harden(built))
+        _publish_payload()
         return out, built
 
     # 兜底：csc 不可用时退回 dotnet build（netstandard2.0 产物在游戏里查不到类，

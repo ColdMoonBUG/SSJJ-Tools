@@ -51,6 +51,9 @@ def main(argv=None):
             print(line)
         if not payload:
             raise SystemExit("载荷编译失败，停止打包")
+        # Keep the release route identical to `python -m risk build --force`.
+        # The earlier direct csc route silently skipped the post-build check.
+        print(injector._harden(payload))
         subprocess.run([sys.executable, str(ROOT / "risk" / "proxy" / "build_proxy.py"),
                         "--payload", payload], cwd=str(ROOT), check=True)
 
