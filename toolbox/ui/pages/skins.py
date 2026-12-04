@@ -342,13 +342,15 @@ class SkinsPage(ScrollPage):
                         break
                 if short and short not in seen:
                     seen.add(short)
-                    skins.append((short, "%s (%s)" % (s.get("name") or sc, short)))
+                    # 下拉框只显示中文名；英文 short 仍作为 data 值保存，不影响功能。
+                    skins.append((short, s.get("name") or short))
             try:
                 for short in skin_pack.available_skins(target_code) or []:
                     if short not in seen:
                         seen.add(short)
                         full = "%s_%s" % (target_code, short)
-                        skins.append((short, "%s (%s)" % (self._skin_names.get(full, short), short)))
+                        label = self._skin_names.get(full) or short
+                        skins.append((short, label))
             except Exception:
                 pass
         self._skins = skins
@@ -376,6 +378,16 @@ class SkinsPage(ScrollPage):
                 return "%s (%s)" % (w.get("name") or code, code)
         return code
 
+    def _skin_label(self, src, skin):
+        """把规则里存的皮肤变体名（如 ele）翻成中文名（磁暴）。"""
+        if not skin:
+            return "默认"
+        for full in ("%s_%s" % (src, skin), "skin_%s_%s" % (src, skin), skin):
+            name = self._skin_names.get(full)
+            if name:
+                return name
+        return skin
+
     def _render_rules(self):
         self.tbl.setRowCount(len(self._rules))
         for row, r in enumerate(self._rules):
@@ -383,7 +395,8 @@ class SkinsPage(ScrollPage):
             skin = r.get("skin") or r.get("dst_skin") or ""
             model = r.get("model") or r.get("dst_weapon") or ""
             mode = "换模+换肤" if (model and skin) else ("换模" if model else "换肤")
-            vals = (mode, self._weapon_label(src), skin or "默认", self._weapon_label(model) if model else "原建模")
+            vals = (mode, self._weapon_label(src), self._skin_label(src, skin),
+                self._weapon_label(model) if model else "原建模")
             for col, val in enumerate(vals):
                 self.tbl.setItem(row, col, QTableWidgetItem(str(val)))
             self.tbl.setRowHeight(row, 34)
