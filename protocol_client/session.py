@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import os
+from datetime import datetime
+from pathlib import Path
 import select
 import socket
 import struct
+import subprocess
 import threading
 import time
 from typing import Any
@@ -19,8 +23,10 @@ from .battle_bridge import (
     DEFAULT_GAME_START_JSON,
     BattleLaunchConfig,
     launch_unity_battle,
+    leave_room_after_ms,
     pre_handshake_battle_server,
     run_battle_proxy_relay,
+    skip_fake_login,
     trace_protocol_event,
 )
 from .lobby_probe import CAPTURES, endpoints, flashvars_from_page, read_packet
@@ -104,6 +110,25 @@ def _await(conn: socket.socket, names: set[str], limit: int = 40,
         if on_other is not None:
             on_other(reply)
     raise LobbyError(f"expected {sorted(names)} was not received; saw {seen[-8:]}")
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程还活着吗（用于等优雅退出完成）。"""
+    try:
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong(0)
+        try:
+            if kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return False
+        finally:
+            kernel.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class LobbySession:
@@ -584,6 +609,41 @@ class LobbySession:
             }
             self.last_room_error = err_map.get(fn, fn)
 
+    def request_rejoin_ticket(self, timeout: float = 4.0, rpc_name: str = "startGame",
+                              params: list[Any] | None = None) -> dict[str, Any] | None:
+        """对局进行中再要一张战斗票 —— 就是大厅里「进战斗」按钮做的事。
+
+        官方 AS3：`LobbyLogic.reStartGame()` = `callRemote("startGame")`，
+        服务端回 `callBackStartGame(...)`，里面带着新的 serverIp/port/timestamp/sign。
+        房间不用动，人在房间里，反复走这条路就能反复重进同一场对局。
+        """
+        with self.lock:
+            if not self.channel:
+                raise LobbyError("当前不在频道，无法请求重进票据")
+            self.pending_battle_ticket = None
+            _send(self.channel, rpc_name, list(params or []))
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                ticket = self.pending_battle_ticket
+                if ticket:
+                    return ticket
+                try:
+                    readable, _, _ = select.select([self.channel], [], [], 0.12)
+                except (OSError, ValueError):
+                    return None
+                if not readable:
+                    continue
+                try:
+                    msg = read_packet(self.channel)
+                except (OSError, ValueError):
+                    return None
+                if isinstance(msg, dict):
+                    self._handle_channel_push(msg)
+                    ticket = self.pending_battle_ticket
+                    if ticket:
+                        return ticket
+            return None
+
     def leave_room(self) -> None:
         """Leave current room while keeping the channel connection open for instant room browsing."""
         with self.lock:
@@ -881,9 +941,255 @@ class LobbySession:
             use_d3d11=bool(other_setting.get("useD3d11", False)),
         )
 
+    def _auto_reconnect_enabled(self) -> bool:
+        """续命重连开关：%LOCALAPPDATA%\\ssjj-toolbox\\auto_reconnect.txt 或环境变量。"""
+        try:
+            root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            if (root / "ssjj-toolbox" / "auto_reconnect.txt").exists():
+                return True
+        except OSError:
+            pass
+        return str(os.environ.get("SSJJ_AUTO_RECONNECT") or "").strip() in ("1", "true", "yes", "on")
+
+    def _rejoin_every_ms(self) -> int:
+        """定时重拉战斗端（无限丢枪用）：%LOCALAPPDATA%\\ssjj-toolbox\\rejoin_every_ms.txt。
+
+        实测：服务端只在**开局**推 callBackStartGame 发票据，重进房间拿不到新票；
+        但用同一张票重新做 Unity 登录，战斗服会当成断线重连接受，武器重新发放。
+        所以刷枪的循环是「同票重拉战斗端」，不是「重新进房」。
+        """
+        try:
+            root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            path = root / "ssjj-toolbox" / "rejoin_every_ms.txt"
+            if path.exists():
+                return int(path.read_text(encoding="utf-8").strip() or 0)
+        except (OSError, ValueError):
+            pass
+        try:
+            return int(os.environ.get("SSJJ_REJOIN_EVERY_MS") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _start_rejoin_loop(self) -> None:
+        every = self._rejoin_every_ms()
+        if every <= 0 or getattr(self, "_rejoin_loop_on", False):
+            return
+        self._rejoin_loop_on = True
+        trace_protocol_event(f"lobby rejoin_loop every_ms={every}")
+
+        def _loop() -> None:
+            while self._rejoin_loop_on:
+                time.sleep(every / 1000.0)
+                if not self._rejoin_loop_on:
+                    break
+                if getattr(self, "_rejoining", False):
+                    continue
+                self._rejoining = True
+                try:
+                    self._rejoin_battle()
+                finally:
+                    self._rejoining = False
+                    # _rejoin_battle 内部会再次调用 launch_battle_from_ticket，
+                    # 那一次不应重置本轮循环状态。
+
+        threading.Thread(target=_loop, daemon=True, name="ssjj-rejoin-loop").start()
+
+    def _drop_rejoin_enabled(self) -> bool:
+        try:
+            root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            return (root / "ssjj-toolbox" / "drop_rejoin.txt").exists()
+        except OSError:
+            return False
+
+    def _drop_delay_ms(self) -> int:
+        try:
+            root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            path = root / "ssjj-toolbox" / "drop_delay_ms.txt"
+            if path.exists():
+                return int(path.read_text(encoding="utf-8").strip() or 50)
+        except (OSError, ValueError):
+            pass
+        return 50
+
+    @staticmethod
+    def _foreground_pid() -> int:
+        try:
+            import ctypes
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return 0
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return int(pid.value)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _fast_rejoin_pipe(self) -> str | None:
+        """让战斗端自己重连一次（不重启进程、不重载资源）。
+
+        载荷里的 FastRejoin 调 ConnectToServerUtility.Connect()：
+        断连接 → 用当前 BootConfig 的 RoomId/Timestamp/Sign 重发 LoginData。
+        战斗服把同票重连当成回到同一局，玩家状态（含武器）重新下发。
+        """
+        import struct as _struct
+        try:
+            with open(r"\\.\pipe\ssjj-fast-rejoin", "r+b", buffering=0) as pipe:
+                pipe.write(b"GO")
+                header = pipe.read(8)
+                if len(header) < 8:
+                    return "short_reply"
+                status = header[:4].decode("latin1").strip()
+                length = _struct.unpack("<I", header[4:])[0]
+                return f"{status}:{pipe.read(length).decode('utf-8', 'replace')}"
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return f"pipe_error:{type(exc).__name__}"
+
+    def _start_drop_hook(self) -> None:
+        """监听 G 键：战斗窗口在前台时按下 G，就在 delay 毫秒后重进对局。
+
+        对应「丢枪 → 秒退 → 秒进 → 又一把枪」。GetAsyncKeyState 只读状态，
+        不注入输入，不会碰 GameGuard 的输入检测。
+        """
+        if getattr(self, "_drop_hook_on", False) or not self._drop_rejoin_enabled():
+            return
+        self._drop_hook_on = True
+        delay = self._drop_delay_ms()
+        trace_protocol_event(f"lobby drop_hook on delay_ms={delay}")
+
+        def _loop() -> None:
+            import ctypes
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            pressed_before = False
+            while self._drop_hook_on:
+                down = bool(user32.GetAsyncKeyState(0x47) & 0x8000)  # VK_G
+                if down and not pressed_before:
+                    pid = self._foreground_pid()
+                    battle_pid = getattr(self, "_last_battle_pid", 0) or 0
+                    if battle_pid and pid == battle_pid and not getattr(self, "_rejoining", False):
+                        trace_protocol_event("drop_hook G_detected")
+                        time.sleep(max(0, delay) / 1000.0)
+                        # 优先让战斗端自己重连（毫秒级、不重载资源）；
+                        # 载荷没注入时才退回「杀进程 + 重拉」。
+                        outcome = self._fast_rejoin_pipe()
+                        if outcome is None:
+                            trace_protocol_event("drop_hook no_fast_rejoin_pipe -> kill path")
+                            self._rejoining = True
+                            try:
+                                self._rejoin_battle()
+                            finally:
+                                self._rejoining = False
+                        else:
+                            trace_protocol_event(f"drop_hook fast_rejoin={outcome}")
+                pressed_before = down
+                time.sleep(0.01)
+
+        threading.Thread(target=_loop, daemon=True, name="ssjj-drop-hook").start()
+
+    def _arm_reconnect(self) -> None:
+        """把 234 检查接成续命触发器。
+
+        服务端 90 秒发 S2C_CHECK、150 秒下 verdict 并断链。抢在 verdict 之前
+        主动断开重进，就能永远收不到那句判定 —— 这就是「秒进秒出」的原理。
+        """
+        from . import gameguard as _gg
+        _gg.CHECK_HOOK = self._on_gameguard_check
+        trace_protocol_event("lobby auto_reconnect_armed=%s" % self._auto_reconnect_enabled())
+        if self._rejoin_every_ms() > 0 and not getattr(self, "_rejoin_loop_on", False):
+            self._start_rejoin_loop()
+
+    def _on_gameguard_check(self, _beat) -> None:
+        if not self._auto_reconnect_enabled():
+            return
+        if getattr(self, "_rejoining", False):
+            return
+        self._rejoining = True
+        threading.Thread(target=self._rejoin_battle, daemon=True,
+                         name="ssjj-rejoin").start()
+
+    def _rejoin_battle(self) -> None:
+        """踢线前主动重进：杀战斗端 → 关 Stage-1 → 用同一张票重新进局。"""
+        started = datetime.now()
+        try:
+            pid = getattr(self, "_last_battle_pid", None)
+            if pid:
+                # 先优雅关闭（等价于点窗口右上角/客户端自己的退局流程 BackLobby），
+                # 强杀会让战斗服当场清掉对局会话，之后 reconnectGame 就没得重连了。
+                closed = False
+                try:
+                    subprocess.run(["taskkill", "/PID", str(pid)],
+                                   capture_output=True, timeout=4)
+                    deadline = time.time() + 4.0
+                    while time.time() < deadline:
+                        if not _pid_alive(pid):
+                            closed = True
+                            break
+                        time.sleep(0.1)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                trace_protocol_event("rejoin graceful_close=%s" % closed)
+                if not closed:
+                    try:
+                        subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                                       capture_output=True, timeout=5)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            try:
+                if self._battle_pre_stop:
+                    self._battle_pre_stop.set()
+                if self.battle_pre_sock:
+                    self.battle_pre_sock.close()
+            except OSError:
+                pass
+            self.battle_pre_sock = None
+            trace_protocol_event("rejoin kill_done")
+            # 先问大厅要一张新票（官方「进战斗」按钮走 reconnectGame 一类 RPC），
+            # 拿不到就退回同一张票 —— 战斗服会把同票登录当成断线重连。
+            ticket = None
+            for rpc in ("reconnectGame", "reconnectGameByRoomId", "resumeGame"):
+                try:
+                    if rpc == "reconnectGameByRoomId":
+                        ticket = self.request_rejoin_ticket(timeout=0.6, rpc_name=rpc,
+                                                            params=[self.current_room.get("roomId")
+                                                                    if self.current_room else 0])
+                    else:
+                        ticket = self.request_rejoin_ticket(timeout=0.6, rpc_name=rpc)
+                except Exception:
+                    ticket = None
+                trace_protocol_event("rejoin rpc=%s ticket=%s" % (rpc, bool(ticket)))
+                if ticket:
+                    break
+            if not ticket:
+                # 关键分支：Stage-1 还开着，直接用同一张票重拉战斗端。
+                # 不重做预登录（服务端会拒绝第二条 Stage-1），也不关旧连接。
+                cfg = getattr(self, "_last_cfg", None)
+                if cfg is None:
+                    trace_protocol_event("rejoin no_cfg")
+                    return
+                trace_protocol_event("rejoin same_ticket_relaunch")
+                res = launch_unity_battle(cfg)
+                self._last_battle_pid = res.get("pid")
+                trace_protocol_event(
+                    "rejoin relaunch ok=%s pid=%s elapsed_s=%.1f"
+                    % (res.get("ok"), res.get("pid"),
+                       (datetime.now() - started).total_seconds()))
+                return
+            res = self.launch_battle_from_ticket(ticket)
+            trace_protocol_event(
+                "rejoin done ok=%s elapsed_s=%.1f"
+                % (res.get("ok"), (datetime.now() - started).total_seconds()))
+        except Exception as exc:  # noqa: BLE001
+            trace_protocol_event("rejoin error=%s:%s" % (type(exc).__name__, exc))
+        finally:
+            self._rejoining = False
+
     def launch_battle_from_ticket(self, ticket: dict[str, Any],
                                   dry_run: bool = False) -> dict[str, Any]:
+        self._last_ticket = ticket
         cfg = self.build_battle_launch_config(ticket)
+        self._last_cfg = cfg
         if not dry_run:
             try:
                 micro_json = self.request_battle_token(battle_flag=1)
@@ -903,7 +1209,8 @@ class LobbySession:
                 except OSError:
                     pass
                 self.battle_pre_sock = None
-            sock, pre_ok, pre_msg = pre_handshake_battle_server(cfg, micro_json)
+            sock, pre_ok, pre_msg = (None, True, "跳过 Fake 预登录（SSJJ_SKIP_FAKE_LOGIN）") \
+                if skip_fake_login() else pre_handshake_battle_server(cfg, micro_json)
             if not pre_ok:
                 if sock:
                     try:
@@ -940,6 +1247,26 @@ class LobbySession:
             pre_ok, pre_msg = True, "dry_run"
 
         res = launch_unity_battle(cfg, dry_run=dry_run)
+        if not dry_run:
+            self._last_battle_pid = res.get("pid")
+            self._arm_reconnect()
+            # 「退房间但留在局里」实验：leaveRoom 只摘掉大厅侧的房间成员状态，
+            # 战斗服已经接纳的战斗连接不受影响。用来验证 234 是不是按房间成员下发。
+            try:
+                leave_after = leave_room_after_ms()
+            except Exception:  # noqa: BLE001 - 任何异常都不能影响进局
+                leave_after = 0
+            if leave_after > 0:
+                def _leave_later() -> None:
+                    try:
+                        self.leave_room()
+                        trace_protocol_event(f"lobby leave_room_after_ms={leave_after}")
+                    except Exception as exc:  # noqa: BLE001
+                        trace_protocol_event(
+                            f"lobby leave_room_error={type(exc).__name__}")
+                timer = threading.Timer(leave_after / 1000.0, _leave_later)
+                timer.daemon = True
+                timer.start()
         if not res.get("ok") and not dry_run:
             if self._battle_pre_stop:
                 self._battle_pre_stop.set()

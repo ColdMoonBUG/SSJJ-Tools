@@ -31,6 +31,22 @@ class StreamerConfigTest(unittest.TestCase):
             native_install.assert_not_called()
             native_restore.assert_called_once()
 
+    def test_missing_lobby_cache_defers_variant_but_prepares_caption(self):
+        from risk import lobby_streamer, microclient_streamer
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(lobby_streamer, "install", side_effect=FileNotFoundError()), \
+             patch.object(backend.P, "CACHE_DIR", directory), \
+             patch.object(backend.P, "read_paras", return_value={
+                 "lobbyFileName": "Lobby_missing.swf"}), \
+             patch.object(backend, "streamer_load_config", return_value={
+                 "enabled": True, "lobby_overlay": True,
+                 "fake_name": "别名", "fake_server": "电信六区"}), \
+             patch.object(microclient_streamer, "install") as caption:
+            result = backend.streamer_lobby_experiment(True)
+        self.assertTrue(result["pending"])
+        caption.assert_called_once()
+
     def test_load_defaults_and_atomic_save(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch.dict(os.environ, {"LOCALAPPDATA": tmpdir}):
@@ -123,18 +139,23 @@ class OneclickStreamerUiTest(unittest.TestCase):
                 page._sync_streamer_ui({
                     "enabled": False,
                     "fake_name": "测试昵称",
+                    "fake_server": "电信六区",
+                    "fake_team": "旧战队",
                     "lobby_overlay": True,
                 })
                 self.assertEqual(page.ed_streamer_name.text(), "测试昵称")
                 self.assertEqual(page.badge_streamer.text(), "未开启")
+                self.assertFalse(page.chk_streamer_mode.isChecked())
 
                 page.cmb_streamer_server.setCurrentIndex(page.cmb_streamer_server.findData("电信六区"))
 
                 page.ed_streamer_name.setText("实时主播ID")
                 page.ed_streamer_team.setText("直播战队")
                 with patch.object(page, "_streamer_lobby_experiment") as prepare_lobby:
-                    page.chk_streamer_mode.setChecked(True)
+                    page._save_streamer_config(source="auto")
                     prepare_lobby.assert_called_once_with(True)
+                    page._save_streamer_config(source="apply")
+                    self.assertEqual(prepare_lobby.call_count, 2)
                 self.assertEqual(page.badge_streamer.text(), "已开启")
 
                 saved = backend.streamer_load_config()

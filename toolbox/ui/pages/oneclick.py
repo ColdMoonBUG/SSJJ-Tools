@@ -7,7 +7,7 @@
 """
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QFileDialog, QGridLayout, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMenu,
@@ -195,7 +195,7 @@ class OneclickPage(ScrollPage):
 
         # ------------------------------------------------ 账号
         acc = Card("① 账号配置",
-                   "填好 4399 账号、密码和区服：点「启动本地客户端」直接登录官服大厅；点「启动官方客户端」则打开官方启动器。",
+                   "填写 4399 账号和区服并保存；启动游戏时使用官方启动器登录。",
                    glyph="\uE77B")
         g2 = QGridLayout()
         g2.setHorizontalSpacing(14)
@@ -219,25 +219,16 @@ class OneclickPage(ScrollPage):
         acc.add_layout(g2)
         self.root.addWidget(acc)
 
-        # ------------------------------------------------ 启动（官方客户端 vs 本地客户端）
-        run = Card("② 选择启动方式", "官方客户端：写外观 → 开注入 → 官方启动器；本地客户端：直连官服仓库/房间并拉起官方 Unity 战斗端。", glyph="\uE768")
+        # ------------------------------------------------ 官方启动器
+        run = Card("② 启动游戏", "选择换肤启动或仅打开官方启动器。", glyph="\uE768")
         row2 = QHBoxLayout()
         row2.setSpacing(10)
         self.btn_go = QPushButton("启动官方客户端（含换肤）")
         self.btn_go.setObjectName("Primary")
         self.btn_go.setMinimumHeight(46)
-        self.btn_local = QPushButton("启动本地客户端（官服直连）")
-        self.btn_local.setMinimumHeight(46)
-        self.btn_local.setCursor(Qt.PointingHandCursor)
-        self.btn_local.setStyleSheet(
-            "QPushButton { background-color: #d97706; border: 1px solid #fbbf24; color: #ffffff; font-weight: 600; border-radius: 8px; padding: 0 14px; }"
-            "QPushButton:hover { background-color: #f59e0b; }"
-            "QPushButton:disabled { background-color: #475569; border-color: #64748b; }"
-        )
         self.btn_plain = QPushButton("只打开官方启动器")
         self.btn_plain.setMinimumHeight(46)
         row2.addWidget(self.btn_go, 2)
-        row2.addWidget(self.btn_local, 2)
         row2.addWidget(self.btn_plain, 1)
         run.add_layout(row2)
 
@@ -279,6 +270,7 @@ class OneclickPage(ScrollPage):
         self.ed_streamer_name.setPlaceholderText("输入本机显示的自定义昵称（如：神秘玩家）")
         sr2.addWidget(self.ed_streamer_name, 1)
         self.btn_streamer_apply = QPushButton("保存并生效")
+        self.btn_streamer_apply.setVisible(False)   # 改为填写即自动生效
         self.btn_streamer_apply.setMinimumHeight(34)
         sr2.addWidget(self.btn_streamer_apply)
         streamer_card.add_layout(sr2)
@@ -312,6 +304,7 @@ class OneclickPage(ScrollPage):
 
         sr3 = QHBoxLayout()
         self.btn_streamer_lobby_test = QPushButton("准备大厅显示")
+        self.btn_streamer_lobby_test.setVisible(False)
         self.btn_streamer_lobby_restore = QPushButton("恢复原大厅")
         sr3.addWidget(self.btn_streamer_lobby_test)
         sr3.addWidget(self.btn_streamer_lobby_restore)
@@ -460,11 +453,44 @@ class OneclickPage(ScrollPage):
 
         # ------------------------------------------------ 连接
         self.btn_go.clicked.connect(lambda: self._go(swap=True))
-        self.btn_local.clicked.connect(self._go_local_client)
         self.btn_plain.clicked.connect(lambda: self._go(swap=False))
         self.chk_streamer_mode.toggled.connect(lambda _on: self._save_streamer_config(source="toggle"))
         self.chk_streamer_lobby.toggled.connect(lambda _on: self._save_streamer_config(source="lobby"))
         self.btn_streamer_apply.clicked.connect(lambda: self._save_streamer_config(source="apply"))
+        # 填写即生效：隐藏「保存并生效」按钮后，任何字段变动都会自动保存；
+        # 只要填了内容就自动勾上「开启直播模式」。
+        self._streamer_auto = QTimer(self)
+        self._streamer_auto.setSingleShot(True)
+        self._streamer_auto.setInterval(600)
+        self._streamer_auto.timeout.connect(lambda: self._save_streamer_config(source="auto"))
+
+        def _streamer_touch(*_a):
+            if getattr(self, "_streamer_syncing", False):
+                return
+            for _n in ("ed_streamer_name", "ed_streamer_nick", "ed_streamer_team"):
+                _w = getattr(self, _n, None)
+                if _w is not None and _w.text().strip():
+                    if not self.chk_streamer_mode.isChecked():
+                        self.chk_streamer_mode.blockSignals(True)
+                        self.chk_streamer_mode.setChecked(True)
+                        self.chk_streamer_mode.blockSignals(False)
+                    break
+            self._streamer_auto.start()
+
+        for _n in ("ed_streamer_name", "ed_streamer_nick", "ed_streamer_team"):
+            _w = getattr(self, _n, None)
+            if _w is not None:
+                try:
+                    _w.textChanged.connect(_streamer_touch)
+                except Exception:
+                    pass
+        for _n in ("cmb_streamer_server", "cmb_streamer_vip"):
+            _w = getattr(self, _n, None)
+            if _w is not None:
+                try:
+                    _w.currentIndexChanged.connect(_streamer_touch)
+                except Exception:
+                    pass
         self.ed_streamer_name.returnPressed.connect(lambda: self._save_streamer_config(source="apply"))
         self.ed_streamer_team.returnPressed.connect(lambda: self._save_streamer_config(source="apply"))
         self.btn_streamer_lobby_test.clicked.connect(lambda: self._streamer_lobby_experiment(True))
@@ -1103,6 +1129,13 @@ class OneclickPage(ScrollPage):
 
     def _sync_streamer_ui(self, cfg):
         """把 streamer_mode.json 配置回填到直播模式卡片。"""
+        self._streamer_syncing = True
+        try:
+            self._sync_streamer_ui_values(cfg)
+        finally:
+            self._streamer_syncing = False
+
+    def _sync_streamer_ui_values(self, cfg):
         cfg = cfg if isinstance(cfg, dict) else {}
         enabled = bool(cfg.get("enabled", False))
         fake_name = str(cfg.get("fake_name") or cfg.get("custom_name") or "").strip()
@@ -1208,7 +1241,10 @@ class OneclickPage(ScrollPage):
             if not ok:
                 self.log.line("[!] 大厅显示实验失败：%s" % detail)
             elif install:
-                self.log.line("[*] 已准备大厅与微端标题栏显示替换，启动本地加速后重新登录微端生效。")
+                if isinstance(detail, dict) and detail.get("pending"):
+                    self.log.line("[*] 微端标题栏已准备；大厅资源将在下次登录时自动准备并替换。")
+                else:
+                    self.log.line("[*] 已准备大厅与微端标题栏显示替换；重新登录微端后生效。")
             elif detail:
                 self.log.line("[OK] 已恢复原大厅设置，重开大厅后生效。")
             else:
@@ -1437,7 +1473,7 @@ class OneclickPage(ScrollPage):
     # ------------------------------------------------------------ 动作
     def _set_busy(self, busy):
         self._busy = busy
-        for b in (self.btn_go, self.btn_local, self.btn_plain, self.btn_add_rule,
+        for b in (self.btn_go, self.btn_plain, self.btn_add_rule,
                   self.btn_del_rule, self.btn_reset_files, self.btn_clear_rules,
                   self.btn_export_uv, self.btn_import_mod, self.btn_refresh_mods,
                   self.btn_inj_on, self.btn_inj_off,
@@ -1466,31 +1502,6 @@ class OneclickPage(ScrollPage):
             self.log.line(("诊断文件已保存：" if ok else "导出失败：") + str(msg))
 
         self.run(job, on_done=done)
-
-    def _go_local_client(self):
-        if self._busy:
-            return
-        self._set_busy(True)
-        user = self.ed_user.text().strip()
-        pwd = self.ed_pwd.text()
-        server = self.cmb_server.currentText()
-        remember = self.chk_remember.isChecked()
-        self.log.clear()
-        self._emit(f"正在启动本地客户端并直连 {server} 官服…")
-
-        def job(w):
-            return backend.launch_local_client(
-                user, pwd, server, remember=remember, with_skin_inject=True, emit=w.log.emit)
-
-        def done(res):
-            self._set_busy(False)
-            if res:
-                self._emit(res[1])
-            else:
-                self._emit("启动本地客户端失败，请重试")
-            self.refresh()
-
-        self.run(job, on_done=done, log=self._emit)
 
     def _go(self, swap=True):
         if self._busy:

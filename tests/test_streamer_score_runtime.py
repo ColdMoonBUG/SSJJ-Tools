@@ -25,6 +25,17 @@ public class Kill {
     public string BeKillPlayerName { get; set; }
     public string ConnectPlayerName { get; set; }
 }
+public class LastMvpData {
+    public string KillPlayerName { get; set; }
+    public string DamagePlayerName { get; set; }
+    public string RelivePlayerName { get; set; }
+}
+public class GroupBestKillData {
+    public string Ace1 { get; set; }
+    public string Ace2 { get; set; }
+    public string Ace3 { get; set; }
+    public string BestKill { get; set; }
+}
 public class Info {
     public List<Row> All = new List<Row>();
     public Dictionary<string, int> VipLevels = new Dictionary<string, int>();
@@ -176,6 +187,20 @@ public static class Program {
         var resolveName = Mode.GetMethod("ResolveDisplayName", BindingFlags.Public | BindingFlags.Static);
         Require((string)resolveName.Invoke(null, new object[] {"actual"}) == "[电6]alias", "streak notice lost server prefix");
         Require((string)resolveName.Invoke(null, new object[] {"[电6]alias"}) == "[电6]alias", "streak notice duplicated server prefix");
+        Type mvpType = game.GetType("LastMvpData");
+        object mvp = Activator.CreateInstance(mvpType);
+        mvpType.GetProperty("KillPlayerName").SetValue(mvp, "actual");
+        mvpType.GetProperty("DamagePlayerName").SetValue(mvp, "other");
+        Call("RewriteBestKillData", mvp, 0);
+        Require((string)Prop(mvp, "KillPlayerName") == "[电6]alias", "best kill retained real name");
+        Require((string)Prop(mvp, "DamagePlayerName") == "other", "best kill changed another player");
+        Type groupType = game.GetType("GroupBestKillData");
+        object group = Activator.CreateInstance(groupType);
+        groupType.GetProperty("Ace1").SetValue(group, "other");
+        groupType.GetProperty("BestKill").SetValue(group, "actual");
+        Call("RewriteBestKillData", group, 1);
+        Require((string)Prop(group, "BestKill") == "[电6]alias", "group best kill retained real name");
+        Require((string)Prop(group, "Ace1") == "other", "group best kill changed another player");
         Set("_enabled", false);
         Call("RestoreInMemoryNames");
         Require((string)Prop(current, "PlayerName") == "actual", "entity player name did not restore");

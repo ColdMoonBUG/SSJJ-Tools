@@ -33,27 +33,14 @@ _HELPER = """
       private var streamerNext:int = 0;
       private function streamerName(original:String) : String
       {
-         var fs:Object = null;
-         try
-         {
-            var fileClass:Class = getDefinitionByName("flash.filesystem::File") as Class;
-            var f:Object = new fileClass((CONFIG_PATH).split("|")[0]);
-            if(!f.exists) return original;
-            var streamClass:Class = getDefinitionByName("flash.filesystem::FileStream") as Class;
-            fs = new streamClass();
-            fs.open(f,"read");
-            var raw:String = fs.readUTFBytes(fs.bytesAvailable);
-            fs.close();
-            fs = null;
-            var cfg:Object = JSON.parse(raw);
-            if(cfg && cfg.enabled && cfg.lobby_overlay && cfg.fake_name) return String(cfg.fake_name);
-         }
-         catch(e:Error) { if(fs) { try { fs.close(); } catch(ignored:Error) {} } }
+         var cfg:Object = streamerDisplayConfig();
+         if(cfg && cfg.enabled && cfg.lobby_overlay && cfg.fake_name) return String(cfg.fake_name);
          return original;
       }
 """
 
 _PORTRAIT_HELPER = """
+      public static var streamerSharedCfg:Object = null;
       private var streamerInfo:UserInfo;
       private var streamerOriginalRank:String = "";
       private function streamerUpdate(e:Event) : void
@@ -107,24 +94,66 @@ _ROOM_HELPER = """
 """
 
 _DISPLAY_HELPER = """
-      private function streamerDisplayConfig() : Object
+      private static var streamerCachedCfg:Object = null;
+      private static var streamerNextFetch:Number = 0;
+      private static var streamerLoader:Object = null;
+      private static function streamerOnLoad(e:Object) : void
       {
-         var fs:Object = null;
          try
          {
-            var fileClass:Class = getDefinitionByName("flash.filesystem::File") as Class;
-            var f:Object = new fileClass((CONFIG_PATH).split("|")[0]);
-            if(!f.exists) return null;
-            var streamClass:Class = getDefinitionByName("flash.filesystem::FileStream") as Class;
-            fs = new streamClass();
-            fs.open(f,"read");
-            var raw:String = fs.readUTFBytes(fs.bytesAvailable);
-            fs.close();
-            fs = null;
-            return JSON.parse(raw);
+            if(streamerLoader && streamerLoader.data)
+            {
+               var parsed:Object = JSON.parse(String(streamerLoader.data));
+               if(parsed)
+               {
+                  streamerCachedCfg = parsed;
+                  try
+                  {
+                     var holder:Class = getDefinitionByName("lobby.view.main::SubNewPlayerProtrait") as Class;
+                     if(holder) holder["streamerSharedCfg"] = parsed;
+                  }
+                  catch(ignored:Error) {}
+               }
+            }
          }
-         catch(e:Error) { if(fs) { try { fs.close(); } catch(ignored:Error) {} } }
-         return null;
+         catch(err:Error) {}
+         streamerLoader = null;
+      }
+      private static function streamerOnErr(e:Object) : void
+      {
+         streamerLoader = null;
+      }
+      private function streamerDisplayConfig() : Object
+      {
+         try
+         {
+            var holder:Class = getDefinitionByName("lobby.view.main::SubNewPlayerProtrait") as Class;
+            if(holder && holder["streamerSharedCfg"])
+               streamerCachedCfg = holder["streamerSharedCfg"];
+         }
+         catch(ignored:Error) {}
+         var now:Number = new Date().time;
+         if(streamerLoader == null && now >= streamerNextFetch)
+         {
+            streamerNextFetch = now + 1500;
+            try
+            {
+               var loaderClass:Class = getDefinitionByName("flash.net::URLLoader") as Class;
+               var reqClass:Class = getDefinitionByName("flash.net::URLRequest") as Class;
+               var endpoint:String = (CONFIG_PATH).split("|")[0];
+               var loader:Object = new loaderClass();
+               loader.addEventListener("complete",streamerOnLoad);
+               loader.addEventListener("ioError",streamerOnErr);
+               loader.addEventListener("securityError",streamerOnErr);
+               streamerLoader = loader;
+               loader.load(new reqClass(endpoint + "?t=" + now));
+            }
+            catch(e:Error)
+            {
+               streamerLoader = null;
+            }
+         }
+         return streamerCachedCfg;
       }
       private function streamerVip(original:int) : int
       {
@@ -208,14 +237,7 @@ def _once(source, old, new):
 
 def _config_helper(config_path, diagnostic=False):
     path_literal = json.dumps(str(config_path), ensure_ascii=True)
-    helper = _HELPER.replace("CONFIG_PATH", path_literal)
-    if diagnostic:
-        helper = _once(helper, "if(!f.exists) return original;",
-                       'if(!f.exists) return "[诊断:配置文件不存在]";')
-        helper = _once(helper, "catch(ignored:Error) {} } }\n         return original;",
-                       'catch(ignored:Error) {} } return "[诊断:配置读取异常]"; }\n'
-                       "         return original;")
-    return helper
+    return _HELPER.replace("CONFIG_PATH", path_literal)
 
 
 def patch_sources(portrait, room, config_path, diagnostic=False):
@@ -310,7 +332,7 @@ def patch_main_source(source, config_path):
 
 def patch_join_source(source, config_path, diagnostic=False):
     """Replace only the displayed name in the local player's room-entry notice."""
-    helper = _config_helper(config_path, diagnostic)
+    helper = _config_helper(config_path, diagnostic) + _display_helper(config_path)
     helper += """
       private function streamerJoinName(original:String, characterId:Number) : String
       {
@@ -342,7 +364,7 @@ def patch_report_source(source, config_path, report_var):
         raise ValueError("不支持的战报变量")
     helper = _config_helper(config_path).replace(
         "cfg.enabled && cfg.lobby_overlay && cfg.fake_name",
-        "cfg.enabled && cfg.fake_name")
+        "cfg.enabled && cfg.fake_name") + _display_helper(config_path)
     helper += """
       private function streamerReportName(original:String, self:Boolean) : String
       {
@@ -358,7 +380,6 @@ def patch_report_source(source, config_path, report_var):
                        "   import flash.display.DisplayObject;")
     server_lookup = "Common.getServerShortNameById(%s.dId)" % report_var
     if server_lookup in source:
-        helper += _display_helper(config_path)
         source = _once(source, server_lookup,
                        "(%s.isSelf ? streamerServer(%s) : %s)" %
                        (report_var, server_lookup, server_lookup))

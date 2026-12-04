@@ -11,7 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     /// <summary>
     /// 战斗端纯本地「直播模式」隐私遮蔽引擎（零上行包、零常驻线程、500ms 热更新、退出 100% 还原）。
@@ -96,6 +96,21 @@ namespace SsjjRisk
         private static IntPtr _chatXmlSrc = IntPtr.Zero;
         private static byte[] _chatXmlOrig;
         private static byte[] _chatXmlJmp;
+
+        // 最佳杀敌提示使用独立的 LastMvpData / GroupBestKillData，
+        // 不经过计分行或击杀播报的数据入口。
+        private sealed class BestKillHook
+        {
+            public readonly object Sync = new object();
+            public bool Hooked;
+            public IntPtr Source;
+            public byte[] Original;
+            public byte[] Jump;
+            public Action<object, object> CallOriginal;
+        }
+
+        private static readonly BestKillHook[] _bestKillHooks =
+            { new BestKillHook(), new BestKillHook() };
 
         // PlayerEntity / BasicInfo / PlayerEntityData 反射缓存
         private static bool _playerMembersResolved;
@@ -203,7 +218,122 @@ namespace SsjjRisk
                 if (!_postInitHooked) TryInstallPostInitHook();
                 if (!_allKillHooked) TryInstallAllKillHook();
                 if (!_chatXmlHooked) TryInstallChatXmlHook();
-                return _postInitHooked && _allKillHooked && _chatXmlHooked;
+                if (!_bestKillHooks[0].Hooked) TryInstallBestKillHook(0, "LastMvpDataHandler", "LastMvpData");
+                if (!_bestKillHooks[1].Hooked) TryInstallBestKillHook(1, "GroupBestKillHandler", "GroupBestKillData");
+                return _postInitHooked && _allKillHooked && _chatXmlHooked &&
+                    _bestKillHooks[0].Hooked && _bestKillHooks[1].Hooked;
+            }
+        }
+
+        private static void TryInstallBestKillHook(int kind, string handlerName, string dataName)
+        {
+            try
+            {
+                Type handlerType = FindType(
+                    "Assets.Sources.Systems.PacketHandle.Handlers." + handlerName, handlerName);
+                if (handlerType == null) return;
+                MethodInfo handle = null;
+                foreach (MethodInfo method in handlerType.GetMethods(All))
+                {
+                    if (method.Name != "Handle" || method.IsStatic || method.IsAbstract ||
+                        method.ReturnType != typeof(void)) continue;
+                    ParameterInfo[] parameters = method.GetParameters();
+                    if (parameters.Length == 1 && parameters[0].ParameterType.Name == dataName)
+                    {
+                        handle = method;
+                        break;
+                    }
+                }
+                if (handle == null) return;
+                Type dataType = handle.GetParameters()[0].ParameterType;
+
+                DynamicMethod originalMethod = new DynamicMethod(
+                    "SsjjSmOrigBestKill" + kind, typeof(void),
+                    new[] { typeof(object), typeof(object) }, typeof(StreamerMode).Module, true);
+                ILGenerator originalIl = originalMethod.GetILGenerator();
+                originalIl.Emit(OpCodes.Ldarg_0);
+                originalIl.Emit(OpCodes.Castclass, handlerType);
+                originalIl.Emit(OpCodes.Ldarg_1);
+                originalIl.Emit(OpCodes.Castclass, dataType);
+                originalIl.Emit(OpCodes.Call, handle);
+                originalIl.Emit(OpCodes.Ret);
+                Action<object, object> callOriginal =
+                    (Action<object, object>)originalMethod.CreateDelegate(typeof(Action<object, object>));
+                _pinnedDelegates.Add(callOriginal);
+                RuntimeHelpers.PrepareMethod(callOriginal.Method.MethodHandle);
+
+                MethodInfo entry = typeof(StreamerMode).GetMethod(
+                    nameof(OnBestKillHandle), BindingFlags.Public | BindingFlags.Static);
+                if (entry == null) return;
+                DynamicMethod entryMethod = new DynamicMethod(
+                    "SsjjSmHookBestKill" + kind, typeof(void),
+                    new[] { handlerType, dataType }, typeof(StreamerMode).Module, true);
+                ILGenerator entryIl = entryMethod.GetILGenerator();
+                entryIl.Emit(OpCodes.Ldarg_0);
+                entryIl.Emit(OpCodes.Ldarg_1);
+                entryIl.Emit(OpCodes.Ldc_I4, kind);
+                entryIl.Emit(OpCodes.Call, entry);
+                entryIl.Emit(OpCodes.Ret);
+                Type delegateType = typeof(Action<,>).MakeGenericType(handlerType, dataType);
+                Delegate entryDelegate = entryMethod.CreateDelegate(delegateType);
+                _pinnedDelegates.Add(entryDelegate);
+                RuntimeHelpers.PrepareMethod(entryDelegate.Method.MethodHandle);
+
+                IntPtr source;
+                byte[] original, jump;
+                if (!InstallJump12(handle, entryDelegate.Method.MethodHandle.GetFunctionPointer(),
+                                   out source, out original, out jump)) return;
+                BestKillHook hook = _bestKillHooks[kind];
+                hook.Source = source;
+                hook.Original = original;
+                hook.Jump = jump;
+                hook.CallOriginal = callOriginal;
+                hook.Hooked = true;
+                Loader.Log("[streamer] 已安装 Hook: " + handlerName + ".Handle");
+            }
+            catch (Exception ex)
+            {
+                Loader.Log("[streamer] 安装最佳杀敌显示 Hook 失败: " + ex.Message);
+            }
+        }
+
+        public static void OnBestKillHandle(object handler, object data, int kind)
+        {
+            try { RewriteBestKillData(data, kind); }
+            catch (Exception ex) { Loader.Log("[streamer] 最佳杀敌显示处理异常: " + ex.Message); }
+
+            BestKillHook hook = _bestKillHooks[kind];
+            lock (hook.Sync)
+            {
+                if (hook.Source == IntPtr.Zero || hook.Original == null || hook.CallOriginal == null)
+                    return;
+                WriteBytes(hook.Source, hook.Original);
+                try { hook.CallOriginal(handler, data); }
+                finally
+                {
+                    if (!_restored && hook.Hooked && hook.Jump != null)
+                        WriteBytes(hook.Source, hook.Jump);
+                }
+            }
+        }
+
+        private static void RewriteBestKillData(object data, int kind)
+        {
+            if (data == null || _restored) return;
+            RefreshConfigIfDue();
+            if (!_enabled || string.IsNullOrEmpty(_fakeName) ||
+                string.IsNullOrEmpty(_realLocalName)) return;
+            string[] fields = kind == 0
+                ? new[] { "KillPlayerName", "DamagePlayerName", "RelivePlayerName" }
+                : new[] { "Ace1", "Ace2", "Ace3", "BestKill" };
+            foreach (string field in fields)
+            {
+                PropertyInfo property = data.GetType().GetProperty(field, All);
+                if (property == null || property.PropertyType != typeof(string) || !property.CanWrite)
+                    continue;
+                string current = property.GetValue(data, null) as string;
+                if (IsLocalRealNameVariant(current))
+                    property.SetValue(data, ScoreDisplayName(_fakeName), null);
             }
         }
 
@@ -1193,6 +1323,18 @@ namespace SsjjRisk
                     _chatXmlSrc = IntPtr.Zero;
                     _chatXmlOrig = null;
                     _chatXmlJmp = null;
+                }
+
+                foreach (BestKillHook hook in _bestKillHooks)
+                {
+                    lock (hook.Sync)
+                    {
+                        hook.Hooked = false;
+                        hook.Source = IntPtr.Zero;
+                        hook.Original = null;
+                        hook.Jump = null;
+                        hook.CallOriginal = null;
+                    }
                 }
 
                 for (int i = 0; i < _hookOrig.Count; i++)

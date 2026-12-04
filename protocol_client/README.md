@@ -10,6 +10,14 @@
 
 仓库品质来自随包的 `weapon_speciality.json`，从官服大厅 `GameData` 导出的 `_work/all_weapons.json` 的 `weaponType` 生成，重建命令是 `python -m protocol_client.generate_weapon_speciality D:/code/sjsf`。筛选顺序和数值按官服 `WeaponStorageListMediator.as`：传说品质(8)、黄金（NEW）(6)、黄金品质(2)、英雄品质(1)、卓越品质(3)、其它品质(0/4/5/7/9)。
 
+## GameGuard 心跳（method=234）
+
+战斗服在开局约 90 秒会向 Stage-1 下发 `method=234`（nProtect CSAuth3），60 秒内没有合法应答就断链
+（实测 153 秒）。应答由本机 `GameMon64.des` 完成，独立客户端没有 GameGuard 会话时无法应答。
+解析、取证与对抗开关见 `gameguard.py`、`gg_host.py`，完整链路和实验矩阵见
+`../docs/gameguard-234.md`。进局前建议先跑一次
+`python -m protocol_client.gg_host status` 确认 `npggsvc` / `GameMon64.des` 状态。
+
 ## 已在联通二区验证
 
 2026-12-01 使用当前官方配置和用户授权的账号实测：

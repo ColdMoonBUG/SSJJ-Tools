@@ -29,7 +29,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     public static class Shield
     {
@@ -484,7 +484,7 @@ namespace SsjjRisk
         /// 不能用 GetModuleHandle("hid.dll")：代理已把 LDR 里的路径改写成
         /// C:\Windows\System32\hid.dll，这个名字会先命中系统真件（诊断包实测：
         /// 两个同路径 hid.dll，GetModuleHandle 拿到的基址 176128B，真实是我们的 53248B）。
-        /// 这里按「模块映像里含有 SsjjRisk 标记」来找 —— 系统 hid.dll 不可能有这个串。
+        /// 这里按「模块映像里含有 System.Configuration.Internal 标记」来找 —— 系统 hid.dll 不可能有这个串。
         /// </summary>
         static IntPtr FindSelfModule()
         {
@@ -518,7 +518,7 @@ namespace SsjjRisk
                 int len = size > 0x40000 ? 0x40000 : size;
                 byte[] data = new byte[len];
                 Marshal.Copy(img, data, 0, len);
-                const string needle = "SsjjRisk";
+                const string needle = "System.Configuration.Internal";
                 for (int i = 0; i + needle.Length <= len; i++)
                 {
                     if (data[i] != (byte)'S') continue;

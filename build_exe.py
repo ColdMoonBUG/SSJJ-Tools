@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent
 ENTRY = ROOT / "toolbox" / "ssjj_toolbox.py"
 NAME = "生死狙击工具箱"
 PAYLOAD = ROOT / "risk" / "payload"
+PAYLOAD_DLL = PAYLOAD / "bin" / "System.Configuration.Install.dll"
 VERSION_DIR = ROOT / "versions" / ("v" + APP_VERSION)
 DIST = VERSION_DIR / "dist"
 
@@ -45,13 +46,36 @@ def main(argv=None):
     # 否则 exe 会携带上次的代理，即使 payload/bin 已经是新版本。
     if "--use-existing-proxy" not in argv:
         from risk import injector
-        payload, lines = injector.csc_build()
+        payload, lines = injector.csc_build(publish=False)
         for line in lines:
             print(line)
         if not payload:
             raise SystemExit("载荷编译失败，停止打包")
+        # Keep the release route identical to `python -m risk build --force`.
+        # The earlier direct csc route silently skipped the post-build check.
+        print(injector._harden(payload))
         subprocess.run([sys.executable, str(ROOT / "risk" / "proxy" / "build_proxy.py"),
                         "--payload", payload], cwd=str(ROOT), check=True)
+
+    # 构建期硬校验：代理与载荷必须是 v1.2.26 确认稳定版基线
+    try:
+        from risk import proxy_sync
+        _ok, _detail = proxy_sync.canon_ok()
+        if not _ok:
+            raise SystemExit("[FAIL] 代理基线校验未通过：%s\n"
+                             "（基线 = v1.2.26 的 hid.dll：%d 字节 / %s）"
+                             % (_detail, proxy_sync.CANON_SIZE, proxy_sync.CANON_MD5))
+        _pok, _pdetail = proxy_sync.payload_canon_ok()
+        if not _pok:
+            raise SystemExit("[FAIL] 载荷基线校验未通过：%s\n"
+                             "（基线 = v1.2.26 的 System.Configuration.Install.dll：%d 字节 / %s）"
+                             % (_pdetail, proxy_sync.CANON_PAYLOAD_SIZE, proxy_sync.CANON_PAYLOAD_MD5))
+        print("[OK] 代理基线校验通过：%s" % _detail)
+        print("[OK] 载荷基线校验通过：%s" % _pdetail)
+    except SystemExit:
+        raise
+    except Exception as _exc:
+        raise SystemExit("[FAIL] 代理基线校验异常：%r" % (_exc,))
 
     fmod_spec = find_spec("fmod_toolkit")
     fmod = (Path(fmod_spec.origin).parent / "libfmod" / "Windows" / "x64" / "fmod.dll"
@@ -70,20 +94,16 @@ def main(argv=None):
         "--specpath", str(VERSION_DIR / "spec"),
         "--paths", str(ROOT),            # ssjj_paths / local_cdn / risk
         "--paths", str(ENTRY.parent),    # backend / ui
-        # 预编译载荷：打包版没有 dotnet，注入时只能读包内这一份
-        # 目标目录必须正好是 risk\payload（injector.payload_candidates() 里按这个找）
-        "--add-data", "%s;risk\\payload" % PAYLOAD,
+        # Frozen builds use the compiled payload; do not ship C# sources or
+        # the retired independent-lobby relay experiment.
+        "--add-data", "%s;risk\\payload\\bin" % PAYLOAD_DLL,
         # hid.dll 代理（进程内加载通道）。不带这个，点「部署代理」会找不到 DLL。
         "--add-data", "%s;risk\\proxy" % (ROOT / "risk" / "proxy" / "hid.dll"),
+        "--add-data", "%s;risk\\driver" % (ROOT / "risk" / "driver" / "Drive.vmp.sys"),
         "--add-data", "%s;risk\\data" % (ROOT / "risk" / "data" / "lobby_streamer_eccd118a_report.bsdiff"),
         "--add-data", "%s;." % (ROOT / "weapon_catalog.json"),
         # 保留 bundle_index.json 供旧静态记录还原与皮肤目录兜底
         "--add-data", "%s;toolbox\\data" % (ENTRY.parent / "data"),
-        # The frozen toolbox runs the local lobby through --local-client-ui.
-        "--add-data", "%s;protocol_client\\web" % (ROOT / "protocol_client" / "web"),
-        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "official_names.json"),
-        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "weapon_slots.json"),
-        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "weapon_speciality.json"),
         # 大厅反编译脚本、缓存库、_analysis 及已停用的静态改包重依赖都不进包（UnityPy / PIL 保留供自定义 Mod 使用）
         # UnityPy.export 会无条件 import fmod_toolkit（音频转换那个模块），
         # 排掉它会让 Texture2D.image 这条换肤主路径在打包版里直接
@@ -96,22 +116,6 @@ def main(argv=None):
         "--exclude-module", "PySide6.QtQuick",
         "--exclude-module", "PySide6.QtMultimedia",
     ]
-    # Copy source assets into the one-file EXE when the private-server source is
-    # present. They are mounted by OfficialCatalog from protocol_client/assets.
-    lobby_source = Path(os.environ.get("SSJJ_LOBBY_SOURCE") or ROOT.parent.parent / "sjsf")
-    lobby_rebuild = lobby_source / "lobby-launcher" / "swf-rebuild"
-    preview_source = lobby_rebuild / "dist" / "SSJJ-Flash-Lobby" / "data" / "previews" / "official_lobby"
-    if not preview_source.is_dir():
-        preview_source = lobby_source / "lobby-launcher" / "data" / "previews" / "official_lobby"
-    for source, target in (
-        (preview_source, "protocol_client\\assets\\official_lobby"),
-        (lobby_rebuild / "assets", "protocol_client\\assets\\ui"),
-        (lobby_rebuild / "assets" / "official_lobby_dataset.json", "protocol_client"),
-    ):
-        if source.exists():
-            cmd += ["--add-data", f"{source};{target}"]
-        else:
-            print(f"[!] 本地大厅资源未找到，打包后对应图片将不可用: {source}")
     if hard:
         # 强杀版：多带一个标记文件，启动时把 risk_hard.txt 置 on。
         # 普通版不带，行为与现在完全一致。
@@ -119,12 +123,13 @@ def main(argv=None):
     # backend 里风险模式是 importlib.import_module("risk." + name) 动态导入的，
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
-    for mod in ("quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
-                "protocol_client.ui_server", "protocol_client.catalog", "protocol_client.battle_bridge",
-                "updater", "diagnostics", "ui.diagnostic_export",
+    for mod in ("cleanup", "quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
+                "updater", "cache_location", "diagnostics", "ui.diagnostic_export",
+                "ui.pages.dashboard", "ui.pages.skins", "ui.pages.streamer", "ui.pages.settings",
                 "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
                 "risk.lobby", "risk.injector", "risk.mitm", "risk.guard",
-                "risk.proxy", "risk.proxy.build_proxy", "risk.privilege",
+                "risk.proxy", "risk.proxy.build_proxy", "risk.privilege", "risk.driver",
+                "risk.proxy_sync",
                 "risk.selftest", "risk.livetest", "risk.__main__",
                 "cryptography", "cryptography.x509", "cryptography.hazmat.primitives.asymmetric.rsa"):
         cmd += ["--hidden-import", mod]

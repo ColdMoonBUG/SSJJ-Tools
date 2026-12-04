@@ -5,7 +5,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     // 只改变第一人称动画器的显示时间，不改 ViewAnimComponent 或服务端快照。
     internal static class InspectPlayback

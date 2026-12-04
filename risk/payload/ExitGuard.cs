@@ -5,7 +5,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     /// <summary>
     /// 退出保护：在游戏真正退出之前，先把自己改过的补丁字节全部还原，

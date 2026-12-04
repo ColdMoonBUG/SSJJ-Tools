@@ -1068,6 +1068,21 @@ def disable():
     _stop_thread()
     cfg = config.load()
     cfg["enabled"] = False
+    # 关闭时把 HTTPS 接管一并撤干净：撤根证书 + 删 CA 文件。
+    # 不这样做的话，每次开关都会在证书库里多留一张同名根证书（实测攒到 18 张）。
+    try:
+        mc = cfg.get("mitm") or {}
+        if mc.get("enabled"):
+            from . import mitm
+            mc["enabled"] = False
+            cfg["mitm"] = mc
+            ok, lines = mitm.uninstall_ca()
+            msgs.append(log("[mitm] 已撤销根证书: %s"
+                            % ("成功" if ok else "未完全移除")))
+            n = mitm.cleanup()
+            msgs.append(log("[mitm] 已清理 CA 文件 %d 个" % n))
+    except Exception as exc:
+        msgs.append(log("[mitm] 撤销失败: %r" % (exc,)))
     config.save(cfg)
     # 大厅动效不归这里管：它在「大厅帧率」页，总开关只负责换肤与检测降级
     _done_pids.clear()

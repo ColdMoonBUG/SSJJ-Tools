@@ -1,4 +1,5 @@
 import os
+import json
 import sys
 import tempfile
 import unittest
@@ -31,11 +32,29 @@ class VisualCleanseTest(unittest.TestCase):
             self.assertEqual(visual_cleanse.load(), {
                 "bomb_sites": False,
                 "teammate_names": True,
-                "battle_loading_background": False,
             })
             page.refresh()
             self.assertFalse(page.switches["bomb_sites"].isChecked())
             self.assertTrue(page.switches["teammate_names"].isChecked())
+
+    def test_removed_loading_option_is_ignored_and_not_written_back(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(visual_cleanse, "CONFIG_PATH", Path(folder) / "visual_cleanse.json"):
+            visual_cleanse.CONFIG_PATH.write_text(json.dumps({
+                "bomb_sites": True,
+                "teammate_names": False,
+                "battle_loading_background": True,
+            }), encoding="utf-8")
+            self.assertEqual(visual_cleanse.load(), {
+                "bomb_sites": True, "teammate_names": False,
+            })
+            self.assertNotIn("battle_loading_background",
+                             visual_cleanse.CONFIG_PATH.read_text(encoding="utf-8"))
+            with self.assertRaises(ValueError):
+                visual_cleanse.save_option("battle_loading_background", False)
+            visual_cleanse.save_option("teammate_names", True)
+            self.assertNotIn("battle_loading_background",
+                             visual_cleanse.CONFIG_PATH.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

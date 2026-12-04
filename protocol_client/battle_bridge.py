@@ -23,6 +23,7 @@ from .codec import (
     field_varint,
     parse_battle_frame,
 )
+from . import gameguard
 
 
 DEFAULT_BATTLE_ROOTS = (
@@ -226,6 +227,95 @@ def find_preload_dir() -> str:
     return str(cand)
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    """实验开关：SSJJ_* 环境变量，1/true/yes/on 为真。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _flag_file(name: str) -> bool:
+    """运行中可切换的开关文件：%LOCALAPPDATA%/ssjj-toolbox/<name> 存在即开。
+
+    这样能在同一个大厅会话里做「第一次正常进 / 第二次跳过 Fake」的对照，
+    不用重启客户端（环境变量只有进程启动时读一次）。
+    """
+    try:
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return (root / "ssjj-toolbox" / name).exists()
+    except OSError:
+        return False
+
+
+def _flag_value(name: str, env_name: str, default: int) -> int:
+    """数值开关：环境变量优先，其次同目录同名文件的内容。"""
+    raw = os.environ.get(env_name)
+    if raw is None or not str(raw).strip():
+        try:
+            root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            path = root / "ssjj-toolbox" / name
+            if path.exists():
+                raw = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = None
+    try:
+        return int(str(raw or default).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def np_gray() -> bool:
+    """Stage-1 登录包 #202：这条连接是否声明「已启用 NP」。
+
+    官方 FakeGameNetworkStack 从不设置它；这里做成可开，用来验证服务端
+    是不是按“自报能力”决定发不发 234。热切换：np_gray.txt 存在即开。
+    """
+    return _env_flag("SSJJ_NP_GRAY", False) or _flag_file("np_gray.txt")
+
+
+def battle_login_type() -> int:
+    """Stage-1 登录包 #200。0=Flash / 1=Unity / 2=Fake（默认）。
+
+    热切换：%LOCALAPPDATA%\\ssjj-toolbox\\login_type.txt 写数字。
+    """
+    return _flag_value("login_type.txt", "SSJJ_BATTLE_LOGIN_TYPE", 2)
+
+
+def np_open() -> int:
+    """战斗端 -npopen。默认 1；写 np_open.txt=0 关掉。
+
+    注意它同时决定 Unity 登录包的 NpGray（ConnectToServerUtility 里
+    NpGray = GameBootConfig.NpOpen）。
+    """
+    return _flag_value("np_open.txt", "SSJJ_NP_OPEN", 1)
+
+
+def leave_room_after_ms() -> int:
+    """进局后多少毫秒发 leaveRoom（0=不发）。热切换
+    %LOCALAPPDATA%\\ssjj-toolbox\\leave_room_after_ms.txt。"""
+    return _flag_value("leave_room_after_ms.txt", "SSJJ_LEAVE_ROOM_AFTER_MS", 0)
+
+
+def skip_fake_login() -> bool:
+    """跳过 Fake 预登录：只有 Unity 连接，没有 Stage-1。
+
+    两种用法：
+      1) 冷启动就跳 —— 服务端 50ms 直接断链（实测，没用）。
+      2) 「先进一遍、退出来、再进一遍」的第二遍 —— 服务端还留着上一轮的
+         战斗上下文，这时可能被接纳，正是传闻里「离线登录」的形态。
+    运行中切换：新建/删除 %LOCALAPPDATA%\\ssjj-toolbox\\skip_fake_login.txt。
+    """
+    return _env_flag("SSJJ_SKIP_FAKE_LOGIN", False) or _flag_file("skip_fake_login.txt")
+
+
 def pre_handshake_battle_server(
     cfg: BattleLaunchConfig,
     micro_json: str,
@@ -237,15 +327,19 @@ def pre_handshake_battle_server(
     sends method 2 with #100=SceneHost, #101=ScenePort, #200=2, #201=microJsonKey, #202=1,
     waits for method 1 (CallBackLoginData #1=1), and returns the live socket so the battle
     session stays registered while Unity boots and connects with LoginDataType.Unity = 1.
+
+    实验开关（默认值 = 当前已实测可用的行为）：
+      SSJJ_BATTLE_LOGIN_TYPE  默认 2（Fake）；设 1 = 直接按 Unity 登录
+      SSJJ_NP_GRAY            默认 0；设 1 = 让这条连接声明「已启用 NP」
     """
     payload = battle_login_data(
         room_id=cfg.room_id,
         user_id=cfg.char_id,
         timestamp=cfg.timestamp,
         sign=cfg.sign,
-        login_type=2,
+        login_type=battle_login_type(),
         # FakeGameNetworkStack.connect never sets NpGray; only Unity login does.
-        np_gray=False,
+        np_gray=np_gray(),
         scene_host=cfg.battle_server_ip,
         scene_port=cfg.battle_server_tcp_port,
         additional_json=micro_json,
@@ -262,7 +356,14 @@ def pre_handshake_battle_server(
         sock.sendall(frame)
         # Read reply frames: 4B big-endian len + APC protobuf (1=methodId, 2=content).
         # BattleServer sends method 1000 (ConnectionID) first and method 1 (CallBackLoginData) second.
-        for attempt in range(4):
+        #
+        # login_type=0（Flash）走的是另一条握手：实测回的是 1000 / 12 / 3(LoadingSuccess) / 44，
+        # 没有 method=1。SSJJ_ACCEPT_LOADING_SUCCESS=1 时把 LoadingSuccess 也当成受理，
+        # 保持这条连接不当场放弃 —— 用来验证 Flash 类型的连接上还发不发 234。
+        accept_loading = _env_flag("SSJJ_ACCEPT_LOADING_SUCCESS", False) or \
+            _flag_file("accept_loading_success.txt")
+        saw_loading_success = False
+        for attempt in range(8):
             if attempt > 0:
                 readable, _, _ = select.select([sock], [], [], min(timeout, 0.8))
                 if not readable:
@@ -276,11 +377,16 @@ def pre_handshake_battle_server(
             method_id = next((f.value for f in apc_fields if f.number == 1), None)
             trace_protocol_event(f"stage1 recv method={method_id}")
             content = next((f.value for f in apc_fields if f.number == 2 and isinstance(f.value, bytes)), b"")
+            if method_id == 3:
+                saw_loading_success = True
             if method_id == 1:
                 inner = decode_fields(content) if content else []
                 res_ok = any(f.number == 1 and f.value == 1 for f in inner)
                 trace_protocol_event(f"stage1 login_ok={res_ok}")
                 return sock, res_ok, f"Stage-1 CallBackLoginData res={res_ok}"
+        if accept_loading and saw_loading_success and sock:
+            trace_protocol_event("stage1 accept_loading_success")
+            return sock, True, "Stage-1 LoadingSuccess（Flash 流程受理）"
         trace_protocol_event("stage1 login_reply_missing")
         return sock, False, "Stage-1 login reply missing"
     except Exception as exc:
@@ -347,11 +453,34 @@ def handle_battle_proxy_frame(sock: socket.socket, frame: bytes,
     return False
 
 
+def _close_quietly(sock: socket.socket, tag: str) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+    trace_protocol_event(f"stage1 offline_close tag={tag}")
+
+
 def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
                            key: str, stop: threading.Event) -> None:
-    """Keep the Fake lobby socket responsive while the official battle exe runs."""
+    """Keep the Fake lobby socket responsive while the official battle exe runs.
+
+    「离线登录」实验：SSJJ_OFFLINE_AFTER_MS=N 时，进局 N 毫秒后主动关掉 Stage-1
+    连接、只留战斗端。服务端侧看到的是「大厅已离线」，而 234 只发给这条连接，
+    所以理论上不会再被那套心跳踢。用来看服务端到底按大厅会话还是按战斗会话判定。
+    """
     started = datetime.now()
     end_reason = "stop_requested"
+    offline_ms = _flag_value("offline_after_ms.txt", "SSJJ_OFFLINE_AFTER_MS", 0)
+    if offline_ms > 0:
+        timer = threading.Timer(offline_ms / 1000.0, _close_quietly, (sock, "offline"))
+        timer.daemon = True
+        timer.start()
+        trace_protocol_event(f"stage1 offline_after_ms={offline_ms}")
     trace_protocol_event("stage1 relay_start")
     try:
         sock.settimeout(15.0)
@@ -366,6 +495,11 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
                 break
             frame = hdr + _recv_exact(sock, length)
             method, content = parse_battle_frame(frame)
+            if method == gameguard.METHOD_GAMEGUARD:
+                # 90 秒那一发 GameGuard 心跳：默认只取证，SSJJ_GG_MODE 决定要不要应答。
+                action = gameguard.handle(sock, content)
+                trace_protocol_event(f"stage1 {action}")
+                continue
             handled = handle_battle_proxy_frame(sock, frame, room_info, key)
             if method == 199:
                 func = next((f.value for f in decode_fields(content) if f.number == 3), b"")
@@ -392,13 +526,36 @@ def build_unity_command(exe: Path, cfg: BattleLaunchConfig,
     cmd.extend([
         "-configrevise", "0",
         "-configmd5", DEFAULT_CONFIG_MD5,
-        "-npopen", "1",
+        # 官方永远是 1。写 np_open.txt=0 可以让战斗端完全不初始化 nProtect，
+        # 同时 Unity 登录包的 NpGray 也会跟着变 false（ConnectToServerUtility 里同源）。
+        "-npopen", str(np_open()),
         "-window-mode", cfg.window_mode or "borderless",
         "--la", la_token,
         "--ua", "wd",
         "--preload_dir", find_preload_dir(),
     ])
     return cmd
+
+
+def ensure_proxy_deployed(battle_dir=None) -> str:
+    """拉起战斗端前确保代理 DLL 就位。
+
+    代理加载后会把自身改名成 `.hid.dat` 隐藏，工具箱清理时又会删掉它；
+    本地客户端不像工具箱那样每次重新部署，所以之前每局都是裸跑 ——
+    注入载荷（含 234 中继 GGRelay）完全没加载，relay 模式必然 no_pipe。
+    """
+    try:
+        from risk import proxy  # 延迟导入：没有 risk 模块时不影响启动
+    except Exception:
+        return "risk_module_unavailable"
+    try:
+        if battle_dir is not None and proxy.deployed():
+            return "already"
+        result = proxy.install(dirs=[str(battle_dir)] if battle_dir else None)
+        ok = bool(result and result[0])
+        return "installed" if ok else "install_failed"
+    except Exception as exc:  # noqa: BLE001
+        return "error:" + type(exc).__name__
 
 
 def launch_unity_battle(
@@ -429,9 +586,16 @@ def launch_unity_battle(
             "room_id": cfg.room_id,
             "arg_count": len(cmd),
         }
+    # 拉起之前确保代理 DLL 就位：代理加载后会改名成 .hid.dat 自我隐藏，
+    # 工具箱清理又会删掉它；不重新部署的话这一局就是裸跑，注入载荷（含 234 中继）全部失效。
+    deployed = ensure_proxy_deployed(exe.parent)
+    trace_protocol_event(f"battle proxy_deploy={deployed}")
+
     proc = subprocess.Popen(cmd, cwd=str(exe.parent))
     threading.Thread(target=_watch_battle_process, args=(proc,), daemon=True,
                      name="ssjj-battle-exit-watch").start()
+    threading.Thread(target=_probe_gg_modules, args=(proc.pid,), daemon=True,
+                     name="ssjj-gg-module-probe").start()
     return {
         "ok": True,
         "pid": proc.pid,
@@ -439,6 +603,57 @@ def launch_unity_battle(
         "server": f"{cfg.battle_server_ip}:{cfg.battle_server_tcp_port}",
         "room_id": cfg.room_id,
     }
+
+
+def _probe_gg_modules(pid: int, rounds: int = 24, interval: float = 5.0) -> None:
+    """进局后持续探测战斗进程里有没有被注入 npgg / GameMon 相关模块。
+
+    之前只在载荷初始化那一瞬间读过一次（太早），这里改成整局轮询，
+    用来判断「服务端判死」到底是不是因为我们的进程里根本没有 nProtect。
+    """
+    import ctypes
+    import time
+    from ctypes import wintypes
+
+    PROCESS_QUERY_INFORMATION = 0x0400
+    PROCESS_VM_READ = 0x0010
+    LIST_MODULES_ALL = 0x03
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    psapi.EnumProcessModulesEx.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE),
+                                           wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                           wintypes.DWORD)
+    psapi.GetModuleBaseNameW.argtypes = (wintypes.HANDLE, wintypes.HMODULE,
+                                         wintypes.LPWSTR, wintypes.DWORD)
+
+    seen: set[str] = set()
+    for i in range(rounds):
+        time.sleep(interval)
+        h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
+        if not h:
+            trace_protocol_event("gg_probe open_failed")
+            return
+        try:
+            arr = (wintypes.HMODULE * 2048)()
+            need = wintypes.DWORD()
+            if not psapi.EnumProcessModulesEx(h, arr, ctypes.sizeof(arr), ctypes.byref(need),
+                                              LIST_MODULES_ALL):
+                trace_protocol_event("gg_probe enum_failed")
+                return
+            buf = ctypes.create_unicode_buffer(260)
+            for m in arr[: need.value // ctypes.sizeof(wintypes.HMODULE)]:
+                if psapi.GetModuleBaseNameW(h, m, buf, 260):
+                    name = buf.value.lower()
+                    if any(k in name for k in ("npgg", "gamemon", "npsc", "npgmup")):
+                        seen.add(buf.value)
+            trace_protocol_event(
+                "gg_probe t=%ds npgg=%s" % (int((i + 1) * interval),
+                                            ",".join(sorted(seen)) if seen else "none"))
+        finally:
+            k32.CloseHandle(h)
 
 
 def _watch_battle_process(proc: subprocess.Popen[Any]) -> None:

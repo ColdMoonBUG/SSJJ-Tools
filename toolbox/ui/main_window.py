@@ -12,25 +12,22 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame,
 
 import backend
 from ui.pages.accel import AccelPage
-from ui.pages.appearance import AppearancePage
-from ui.pages.cleanse import CleansePage
+from ui.pages.dashboard import DashboardPage
 from ui.pages.fps import FpsPage
-from ui.pages.home import HomePage
-from ui.pages.oneclick import OneclickPage
 from ui.pages.resources import ResourcesPage
-from ui.pages.risk import RiskPage
-from ui.pages.tools import ToolsPage
+from ui.pages.settings import SettingsPage
+from ui.pages.skins import SkinsPage
+from ui.pages.streamer import StreamerPage
 from ui.theme import ACCENT
 from ui.widgets import glyph_icon, icon_badge
 
-NAV = [("一键启动", "one", "\uE768"),
-       ("换肤注入", "risk", "\uE7BA"),
-       ("武器皮肤与加载图", "look", "\uE91B"),
-       ("画面净化", "cleanse", "\uE790"),
-       ("大厅帧率", "fps", "\uE7FC"),
-       ("本地加速", "accel", "\uE896"),
-       ("资源下载", "res", "\uE8A7"),
-       ("设置", "tools", "\uE713")]
+# 全新模块化导航：快速启动 / 外观与换肤 / 直播与净化 / 帧率与画质 / 加速与资源 / 系统维护
+NAV = [("快速启动", "dashboard", "\uE768"),
+       ("外观与换肤", "skins", "\uE790"),
+       ("直播与净化", "streamer", "\uE714"),
+       ("帧率与画质", "fps", "\uE7FC"),
+       ("加速与资源", "accel", "\uE896"),
+       ("系统维护", "tools", "\uE713")]
 
 
 def _draw_logo_pixmap(size=64):
@@ -263,19 +260,30 @@ class MainWindow(QWidget):
         cl2.setSpacing(0)
         self.stack = QStackedWidget()
         self.pages = {
-            "one": OneclickPage(self),
-            "home": HomePage(self),
+            "dashboard": DashboardPage(self),
+            "skins": SkinsPage(self),
+            "streamer": StreamerPage(self),
+            "fps": FpsPage(self),
             "accel": AccelPage(self),
             "res": ResourcesPage(self),
-            "fps": FpsPage(self),
-            "look": AppearancePage(self),
-            "cleanse": CleansePage(self),
-            "risk": RiskPage(self),
-            "tools": ToolsPage(self),
+            "tools": SettingsPage(self),
         }
         for _key, _page in self.pages.items():
             self.stack.addWidget(_page)
         cl2.addWidget(self.stack, 1)
+
+        # 底部轻提示条（Toast）
+        self._toast = QLabel("")
+        self._toast.setObjectName("ToastBar")
+        self._toast.setStyleSheet(
+            "QLabel#ToastBar { background: rgba(14, 165, 233, 0.16); color: #e0f2fe; "
+            "border-top: 1px solid rgba(56, 189, 248, 0.35); padding: 7px 16px; font-weight: 600; }"
+        )
+        self._toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._toast.hide)
+        cl2.addWidget(self._toast)
         body.addWidget(content, 1)
 
         self.grip = QSizeGrip(self.shell)
@@ -284,7 +292,7 @@ class MainWindow(QWidget):
 
         self._current = None
         self._workers = []
-        self.goto("one")
+        self.goto("dashboard")
 
         self.timer = QTimer(self)
         self.timer.setInterval(4000)
@@ -387,7 +395,12 @@ class MainWindow(QWidget):
         page.on_show()
 
     def notify(self, text):
-        pass
+        msg = str(text or "").strip()
+        if not msg:
+            return
+        self._toast.setText(msg)
+        self._toast.show()
+        self._toast_timer.start(3500)
 
     # ------------------------------------------------------------ 全局状态
     def _poll(self):
@@ -480,7 +493,9 @@ class MainWindow(QWidget):
             try:
                 _a = QApplication.instance()
                 if _a is not None:
-                    _a.setProperty("ssjj_shutdown_done", True)
+                    done = getattr(_a, "ssjj_shutdown_event", None)
+                    if done is not None:
+                        done.set()
             except Exception:
                 pass
 

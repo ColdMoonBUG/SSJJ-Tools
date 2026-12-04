@@ -19,7 +19,7 @@
   mono_thread_attach(root)
   mono_image_open_from_data_with_name(data, len, 1, &status, 0, name)
   mono_assembly_load_from_full(image, name, &status, 0)
-  mono_class_from_name(image, "SsjjRisk", "Loader")
+  mono_class_from_name(image, "System.Configuration.Internal", "Loader")
   mono_class_get_method_from_name(klass, "Load", 0)
   mono_runtime_invoke(method, NULL, NULL, &exc)
 
@@ -140,9 +140,11 @@ def payload_candidates():
             external.append(os.path.join(_PD, n))
     except Exception:
         pass
-    # 打包版允许 exe 旁的重编译载荷覆盖包内旧副本。
-    # 源码版仍优先取刚编出的 bin 目录。
-    cands = (external + bundled) if getattr(sys, "frozen", False) else (bundled + external)
+    # Release builds must use their bundled payload. A stale DLL left beside
+    # an older EXE otherwise silently overrides fixes in the new version.
+    # Developers can explicitly opt into an external override.
+    override = os.environ.get("SSJJ_PAYLOAD_OVERRIDE") == "1"
+    cands = (external + bundled) if override else (bundled + external)
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         for n in (ASM_NAME,) + ASM_LEGACY_NAMES:
@@ -539,7 +541,7 @@ L_DATA = 0x800
 
 
 def build_stub(base, exports, assembly_len, mono_base=0, name=ASM_NAME,
-               ns="SsjjRisk", cls="Loader", method="Load"):
+               ns="System.Configuration.Internal", cls="Loader", method="Load"):
     """生成远程载荷模板。
 
     返回 (payload, stub_len)。payload 是 0x2000+len(asm) 大小的模板，里面所有绝对地址
@@ -617,7 +619,7 @@ def build_stub(base, exports, assembly_len, mono_base=0, name=ASM_NAME,
     a.store_rax(base + L_MMETHOD)
     a.patch8(j_no_klass, len(a.b))
 
-    # 兜底：descriptor 路线 mono_method_desc_new("SsjjRisk.Loader:Load()", 1) +
+    # 兜底：descriptor 路线 mono_method_desc_new("System.Configuration.Internal.Loader:Load()", 1) +
     # mono_method_desc_search_in_image(desc, img2)。klass 路线拿不到就吃这条的结果。
     if desc_route:
         a.mov_reg("rcx", base + L_DESCSTR)
@@ -706,7 +708,7 @@ def _observe_process_exit(pid, attempt, horizon_seconds=15):
 
 
 def inject(pid, dll_path=None, target_name=DEFAULT_TARGET, timeout=30,
-           ns="SsjjRisk", cls="Loader", method="Load", asm_name=ASM_NAME):
+           ns="System.Configuration.Internal", cls="Loader", method="Load", asm_name=ASM_NAME):
     attempt = "%d-%d-%d" % (pid, os.getpid(), time.time_ns())
     trace_event(pid, attempt, "begin", target=target_name, trace_path=TRACE_PATH)
     guard_file = os.path.join(GAME_DIR, "MicroClient64", "GameGuard", "npggNT64.des")
@@ -974,7 +976,7 @@ def _game_refs():
             if os.path.isfile(os.path.join(GAME_MANAGED, n))]
 
 
-def csc_build(out_path=None):
+def csc_build(out_path=None, publish=True):
     r"""引用「游戏自带 mscorlib」编译载荷 —— 这是唯一跑得通的路线。
 
     实测对比（同一个 stub、同一个进程）：
@@ -987,8 +989,10 @@ def csc_build(out_path=None):
     outs = []
     csc = _csc()
     refs = _game_refs()
+    # GGRelay belongs to the retired independent lobby experiment. Do not
+    # include its GameGuard pipe/ordinal calls in the official-client payload.
     srcs = sorted(os.path.join(PAYLOAD_DIR, f) for f in os.listdir(PAYLOAD_DIR)
-                  if f.lower().endswith(".cs"))
+                  if f.lower().endswith(".cs") and f.lower() != "ggrelay.cs")
     if not csc:
         return None, ["[!] 找不到 csc（dotnet SDK 的 Roslyn 目录）"]
     if not srcs:
@@ -1011,12 +1015,49 @@ def csc_build(out_path=None):
         return None, outs + ["[!] csc 编译失败"] + lines[-16:]
     outs += lines[-6:]
     outs.append("[*] 载荷编译完成: %s (%d 字节)" % (out_path, os.path.getsize(out_path)))
-    _publish_payload()
+    if publish:
+        _publish_payload()
     return out_path, outs
+
+
+def _harden(path):
+    """Rewrite build-time string constants; never publish an unprocessed DLL."""
+    if os.environ.get("SSJJ_NO_HARDEN") == "1":
+        return "[*] harden skipped (SSJJ_NO_HARDEN=1)"
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "harden", "bin", "Release", "net8.0", "Harden.dll")
+    project = os.path.join(HERE, "harden", "Harden.csproj")
+    result = subprocess.run(["dotnet", "build", project, "-c", "Release", "-v", "q"],
+                            capture_output=True, timeout=120)
+    if result.returncode != 0 or not os.path.isfile(tool):
+        detail = ((result.stdout or b"") + (result.stderr or b"")).decode(
+            "utf-8", "replace").strip().splitlines()
+        raise RuntimeError("harden 构建失败: " + (detail[-1] if detail else "无输出"))
+    tmp = path + ".harden"
+    try:
+        r = subprocess.run(["dotnet", tool, path, tmp, ASM_NAME],
+                           capture_output=True, timeout=120)
+        line = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+        if r.returncode != 0 or not os.path.isfile(tmp):
+            detail = ((r.stdout or b"") + (r.stderr or b"")).decode(
+                "utf-8", "replace").strip().splitlines()
+            raise RuntimeError("harden 处理失败: %s" % (detail[-1] if detail else r.returncode))
+        os.replace(tmp, path)
+        return "[*] harden: %s" % (line[-1] if line else "ok")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def build_payload(force=False):
     out = []
+    # 基线模式：直接用现成载荷，不从源码重编译（用于回归到已知稳定版本）
+    if os.environ.get("SSJJ_USE_PREBUILT") == "1" and os.path.isfile(PAYLOAD_DLL):
+        out.append("[*] 使用现成载荷（基线模式）: %s（%d 字节）"
+                   % (PAYLOAD_DLL, os.path.getsize(PAYLOAD_DLL)))
+        return out, PAYLOAD_DLL
     if getattr(sys, "frozen", False):
         found = payload_path()
         if found:
@@ -1033,9 +1074,11 @@ def build_payload(force=False):
             return out, found
         raise FileNotFoundError("找不到载荷源码，也没有预编译载荷: %s" % PAYLOAD_DIR)
 
-    built, lines = csc_build()
+    built, lines = csc_build(publish=False)
     out += lines
     if built:
+        out.append(_harden(built))
+        _publish_payload()
         return out, built
 
     # 兜底：csc 不可用时退回 dotnet build（netstandard2.0 产物在游戏里查不到类，

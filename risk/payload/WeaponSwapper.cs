@@ -9,7 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     /// <summary>
     /// 战斗端运行时武器建模与武器皮肤替换引擎（零开销 DynamicMethod Inline Hook 版）。

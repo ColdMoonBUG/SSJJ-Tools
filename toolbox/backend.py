@@ -5,16 +5,17 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
-import uuid
 import winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from types import SimpleNamespace
 
 import boot
+import cache_location
 
 DATA = boot.bootstrap()
 
@@ -80,6 +81,43 @@ def _spawn(argv):
                      stderr=subprocess.DEVNULL, close_fds=True, env=env)
 
 
+def _gui_alive():
+    """是否还有工具箱 GUI 在跑（排除自己和 --accel-daemon 子进程）。
+
+    守护进程原本只靠 daemon.pid 判断退出，GUI 被强杀时该文件会残留，
+    于是每装一个版本就多一个永久驻留的守护，各自往战斗目录写自己的 hid.dll。
+    """
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    me = os.getpid()
+
+    class PE32(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return True
+    alive = False
+    try:
+        e = PE32()
+        e.dwSize = ctypes.sizeof(e)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            if e.th32ProcessID != me and e.szExeFile.lower().startswith(("生死狙击工具箱", "ssjj-toolbox")):
+                alive = True
+                break
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return alive
+
+
 def accel_daemon_main():
     """守护进程：在本进程里跑服务，挂了就重启；daemon.pid 被删就退出。"""
     C.hosts_set(True)
@@ -88,6 +126,13 @@ def accel_daemon_main():
     except Exception:
         pass
     while os.path.exists(C.DAEMON_PID):
+        # GUI 不在了就自己退：防止旧版本守护永久驻留、继续写战斗目录的 DLL
+        if not _gui_alive():
+            try:
+                Path(C.DAEMON_PID).unlink()
+            except Exception:
+                pass
+            break
         try:
             sys.argv = ["local_cdn.py", "run"]
             C.main()
@@ -274,6 +319,31 @@ def accel_stop():
 
 # ---------------------------------------------------------------- 资源库
 _cache_info = {"ts": 0.0, "val": None}
+
+
+def lobby_cache_dir():
+    """The directory currently used for CDN cache reads and new downloads."""
+    return str(P.CACHE_DIR)
+
+
+def lobby_cache_selected_dir():
+    """The saved directory, which can take effect after the daemon restarts."""
+    return cache_location.selected_dir(P.CACHE_DIR)
+
+
+def lobby_set_cache_dir(path):
+    ok, result = cache_location.set_dir(path)
+    if not ok:
+        return False, result
+    if accel_running():
+        return True, "已选择大厅缓存：%s；关闭并重新开启本地加速后生效。" % result
+    P.CACHE_DIR = result
+    P.MANIFEST_DIR = os.path.join(result, "config")
+    C.CACHE = result
+    C.DYN_DIR = os.path.join(result, "_dyn")
+    EF.CACHE = result
+    _cache_info.update(ts=0.0, val=None)
+    return True, "大厅资源缓存已切换为：%s；已有文件会直接复用，新资源也下载到这里。" % result
 
 
 def cache_stats(ttl=0):
@@ -711,6 +781,112 @@ def autostart_state():
     return os.path.isfile(C.STARTUP_VBS)
 
 
+def prepare_clean_launch(emit=None):
+    """「只打开官方启动器」前调用：真正做成纯净启动。
+
+    1) 暂停代理巡检（否则 5 秒后会把 hid.dll 又补回去）
+    2) 移除所有 battle 目录的 hid.dll / version.dll / 残留
+    3) 清掉已经卡死或僵尸的战斗进程
+    返回 (ok, 说明)。
+    """
+    msgs = []
+    try:
+        import risk.proxy_sync as psync
+        psync.set_suspended(True)
+        res = psync.remove_all()
+        msgs.append("已暂停代理巡检并移除 %d 个注入文件" % len(res.get("removed") or []))
+    except Exception as exc:
+        msgs.append("代理清理失败: %r" % (exc,))
+    killed = kill_stale_battles()
+    if killed:
+        msgs.append("已结束 %d 个僵尸战斗进程" % len(killed))
+    text = "；".join(msgs)
+    if emit:
+        emit("[*] 纯净启动准备: " + text)
+    return True, text
+
+
+def battle_processes():
+    """列出所有战斗端进程：pid / 存活秒数 / 响应 / 线程数。
+
+    线程数是判断"真僵尸"的关键：进程已退出但句柄残留时线程数为 0；
+    正常进程即使窗口初始化中短暂 Responding=False，线程数也不会是 0。
+    """
+    import subprocess
+    ps = (
+        "Get-Process -Name SSJJ_BattleClient_Unity -ErrorAction SilentlyContinue | "
+        "ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Id, "
+        "$(try { [int]((Get-Date) - $_.StartTime).TotalSeconds } catch { -1 }), "
+        "$_.Responding, $_.Threads.Count }"
+    )
+    out = []
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20,
+                           creationflags=0x08000000)
+        for line in (r.stdout or "").splitlines():
+            parts = line.strip().split("|")
+            if len(parts) >= 4 and parts[0].isdigit():
+                out.append({
+                    "pid": int(parts[0]),
+                    "alive_s": int(parts[1]) if parts[1].lstrip("-").isdigit() else -1,
+                    "responding": parts[2].strip().lower() == "true",
+                    "threads": int(parts[3]) if parts[3].isdigit() else -1,
+                })
+    except Exception:
+        pass
+    return out
+
+
+def stale_battles():
+    """僵尸/卡死判定（避免误杀刚启动的正常进程）：
+
+      · 线程数 == 0            → 真僵尸（进程已死、句柄残留）
+      · 线程数读不到(<=0)      → 同上看待
+      · 无响应且存活 ≥ 15 秒   → 卡死（刚拉起前几秒短时无响应不算）
+    """
+    res = []
+    for p in battle_processes():
+        if p["threads"] <= 0:
+            res.append(dict(p, reason="线程数为 0（僵尸残留）"))
+        elif (not p["responding"]) and p["alive_s"] >= 15:
+            res.append(dict(p, reason="无响应且存活 %ds" % p["alive_s"]))
+    return res
+
+
+def kill_stale_battles(emit=None):
+    """一键结束僵尸战斗进程。返回被结束的 pid 列表。
+
+    注意：战斗进程被 GameGuard 保护，非管理员调用 Stop-Process 会 Access denied；
+    工具箱本身带 UAC 提权，正常使用时没问题。
+    """
+    killed, failed = [], []
+    import subprocess
+    for p in stale_battles():
+        pid = p["pid"]
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "try { Stop-Process -Id %d -Force -ErrorAction Stop; 'OK' } "
+                 "catch { 'ERR:' + $_.Exception.Message }" % pid],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=20, creationflags=0x08000000)
+            out = (r.stdout or "").strip()
+            if out.startswith("OK"):
+                killed.append(pid)
+            else:
+                failed.append("%d(%s)" % (pid, out[4:60] or "未知原因"))
+        except Exception as exc:
+            failed.append("%d(%r)" % (pid, exc))
+    if emit:
+        if killed:
+            emit("[*] 已结束僵尸战斗进程: " + ", ".join(str(x) for x in killed))
+        if failed:
+            emit("[!] 以下进程结束失败（多为权限不足，需以管理员运行）: " + ", ".join(failed))
+    return killed
+
+
 def autostart(add):
     if add:
         return False, "开机自启已永久关闭"
@@ -927,6 +1103,13 @@ def shutdown_all(emit=None):
                 emit(text)
             except Exception:
                 pass
+
+    # 先停掉代理防篡改巡检线程，防止与退出卸载阶段发生竞态回写
+    try:
+        _risk_mod("proxy_sync").stop_watcher()
+        note("已停止代理巡检线程")
+    except Exception as e:
+        note("停止代理巡检失败：%r" % (e,))
 
     for label, fn in (("注入守护", risk_inject_stop),
                       ("风险模式", risk_disable),
@@ -1260,124 +1443,9 @@ def quick_login_launch(username, password, server_name, with_accel=True, emit=No
     return QL.launch_official(emit=emit)
 
 
-def launch_local_client(username="", password="", server_name="", remember=True,
-                        with_skin_inject=True, emit=None):
-    """首页双启动入口：启动本地独立大厅客户端（官服协议直连，零 Flash）。"""
-    import quick_login as QL
-
-    username = (username or "").strip()
-    server_name = (server_name or "").strip() or "联通二区"
-    sid = next((s for n, s in QL.SERVERS if n == server_name), 5)
-
-    prof = QL.load_profile() or {}
-    if not username and prof.get("username"):
-        username = str(prof["username"]).strip()
-    if not password and username == str(prof.get("username") or "").strip():
-        password = str(prof.get("password") or "")
-    if not username or not password:
-        return False, "请在工具箱填写账号和密码，然后选择区服再启动本地客户端"
-
-    if username and password:
-        ok_save, msg_save = QL.save_profile(username, password, server_name, remember=remember)
-        if emit:
-            emit(msg_save)
-        if not ok_save:
-            return False, msg_save
-
-    if with_skin_inject:
-        try:
-            ok_inj, msg_inj = risk_inject_start()
-            if emit:
-                emit(msg_inj)
-        except Exception as exc:
-            if emit:
-                emit(f"换肤注入未启动（可继续使用本地客户端）：{exc}")
-
-    repo_root = HERE.parent
-    if not IS_FROZEN:
-        pkg_dir = repo_root / "protocol_client"
-        if not pkg_dir.is_dir():
-            return False, f"未找到本地客户端模块：{pkg_dir}"
-
-    cmd = ([sys.executable, "--local-client-ui"] if IS_FROZEN
-           else [sys.executable, "-m", "protocol_client.ui_server"])
-    DATA.mkdir(parents=True, exist_ok=True)
-    status_file = DATA / f"local-client-start-{uuid.uuid4().hex}.json"
-    cmd += ["--sid", str(sid), "--login-stdin", "--status-file", str(status_file)]
-
-    # Only stop this toolbox's previous local client, not other Python servers.
-    try:
-        import psutil
-        previous = []
-        for candidate in psutil.process_iter(["pid", "exe", "cmdline", "cwd"]):
-            try:
-                if candidate.pid == os.getpid():
-                    continue
-                args = candidate.info.get("cmdline") or []
-                if IS_FROZEN:
-                    same_app = Path(candidate.info.get("exe") or "").resolve() == Path(sys.executable).resolve()
-                    match = same_app and "--local-client-ui" in args
-                else:
-                    same_repo = Path(candidate.info.get("cwd") or "").resolve() == repo_root.resolve()
-                    match = same_repo and "protocol_client.ui_server" in args
-                if match:
-                    candidate.terminate()
-                    previous.append(candidate)
-            except (psutil.Error, OSError):
-                continue
-        if previous:
-            psutil.wait_procs(previous, timeout=2)
-    except (ImportError, OSError):
-        pass
-
-    try:
-        child_env = os.environ.copy()
-        if IS_FROZEN:
-            for key in PYI_ENV:
-                child_env.pop(key, None)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(repo_root if not IS_FROZEN else Path(sys.executable).resolve().parent),
-            creationflags=CREATE_FLAGS,
-            env=child_env,
-            stdin=subprocess.PIPE,
-        )
-        if proc.stdin:
-            proc.stdin.write((json.dumps({
-                "username": username, "password": password,
-                "sid": sid, "serverName": server_name,
-            }, ensure_ascii=False) + "\n").encode("utf-8"))
-            proc.stdin.close()
-    except OSError as exc:
-        status_file.unlink(missing_ok=True)
-        return False, f"启动本地客户端失败：{exc}"
-
-    deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        if status_file.is_file():
-            try:
-                result = json.loads(status_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                result = {}
-            finally:
-                status_file.unlink(missing_ok=True)
-            if result.get("ok"):
-                msg = f"本地客户端已登录 {server_name}（PID={proc.pid}）"
-                if emit:
-                    emit(msg)
-                return True, msg
-            return False, f"本地客户端登录失败：{result.get('error') or '未知错误'}"
-        if proc.poll() is not None:
-            status_file.unlink(missing_ok=True)
-            return False, f"本地客户端启动失败（退出码 {proc.returncode}），请查看诊断日志"
-        time.sleep(0.2)
-    status_file.unlink(missing_ok=True)
-    proc.terminate()
-    msg = "本地客户端登录超时，请检查官服连接后重试"
-    if emit:
-        emit(msg)
-    return False, msg
-
+def launch_local_client(*_args, **_kwargs):
+    """Compatibility shim for old callers; the independent lobby is retired."""
+    return False, "本地客户端已停用，请使用官方客户端"
 
 # ---------------------------------------------------------------- 武器皮肤与建模替换
 def skin_catalog(force=False):
@@ -1536,6 +1604,11 @@ def check_update():
     return U.check_update()
 
 
+def list_update_files():
+    import updater as U
+    return U.list_update_files()
+
+
 def update_open_url(info=None):
     import updater as U
     return U.update_open_url(info)
@@ -1617,8 +1690,9 @@ def restore_on_startup():
     try:
         streamer = streamer_load_config()
         if streamer.get("enabled") and streamer.get("lobby_overlay"):
-            streamer_lobby_experiment(True)
-            logs.append("大厅昵称实验已准备；启动时会检查入口")
+            prepared = streamer_lobby_experiment(True)
+            logs.append("大厅显示等待登录时准备" if prepared.get("pending")
+                        else "大厅显示已准备；登录时会检查入口")
     except Exception as e:
         logs.append("大厅昵称实验准备失败: %s" % e)
     try:
@@ -1632,18 +1706,35 @@ def restore_on_startup():
     return logs
 
 
-def startup_housekeeping():
-    """启动时后台自动清理：过期崩溃转储(.dmp)、无窗口残留 MicroClient 与废弃缓存碎片。
+def accel_safety_restore(emit=None):
+    """启动兜底：hosts 还指向本机、但加速服务没在跑 → 立刻还原。
 
-    - 只在没有可见官方大厅窗口时清理无界面的残留 MicroClient.exe，避免锁死 CEF 缓存。
-    - 绝不碰私服进程；对用户态无法终止的内核态僵尸句柄仅记录提示。
+    否则游戏下载大厅资源会打到本机无人应答的端口，表现为「一直卡在登录」。
+    这是实测踩过的坑：加速守护被强杀后 hosts 残留。
     """
+    try:
+        import local_cdn as L
+        if not L._hosts_has_mark():
+            return False
+        if accel_running(timeout=1):
+            return False
+        ok = L.hosts_set(False)
+        if emit:
+            emit("[*] hosts 残留指向本机且加速未运行，已自动还原（%s）" % ok)
+        return ok
+    except Exception:
+        return False
+
+
+def startup_housekeeping():
+    """启动时清理旧缓存碎片并检查代理残留，不终止官方客户端。"""
+    accel_safety_restore()
     summary = {"dumps_removed": 0, "dumps_mb": 0.0, "mc_killed": 0,
                "cache_removed": 0, "zombies": []}
     local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     tb_dir = os.path.join(local_app, "ssjj-toolbox")
 
-    # 1. 清理 hangdumps 里的超大 .dmp 崩溃转储（保留 .txt 诊断日志）
+    # 1. 只清理超过 14 天的崩溃转储，保留近期故障证据。
     dump_dir = os.path.join(tb_dir, "hangdumps")
     if os.path.isdir(dump_dir):
         freed = 0
@@ -1652,6 +1743,8 @@ def startup_housekeeping():
                 continue
             fp = os.path.join(dump_dir, name)
             try:
+                if time.time() - os.path.getmtime(fp) < 14 * 86400:
+                    continue
                 sz = os.path.getsize(fp)
                 os.remove(fp)
                 summary["dumps_removed"] += 1
@@ -1660,7 +1753,8 @@ def startup_housekeeping():
                 pass
         summary["dumps_mb"] = round(freed / 1048576.0, 1)
 
-    # 2. 如果当前没有可见的官方大厅主窗口，清理后台无窗口残留的 MicroClient.exe
+    # 2. MicroClient 是官方大厅的多进程宿主。即使没有可见大厅窗口，
+    #    它也可能仍持有对局连接；仅记录其存在，不在工具箱启动时终止。
     try:
         import psutil
         import quick_login as QL
@@ -1669,19 +1763,7 @@ def startup_housekeeping():
         for proc in psutil.process_iter(["pid", "name"]):
             pname = (proc.info.get("name") or "").lower()
             if pname == "microclient.exe":
-                if not has_lobby:
-                    try:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2.0)
-                        except Exception:
-                            proc.kill()
-                        summary["mc_killed"] += 1
-                    except Exception:
-                        summary["zombies"].append("MicroClient.exe(%d)" % proc.info["pid"])
-                        mc_alive.append(proc.info["pid"])
-                else:
-                    mc_alive.append(proc.info["pid"])
+                mc_alive.append(proc.info["pid"])
             elif pname == "ssjj_battleclient_unity.exe":
                 try:
                     if proc.num_threads() == 0:
@@ -1693,10 +1775,14 @@ def startup_housekeeping():
         if not has_lobby and not mc_alive:
             wd_dir = os.path.join(local_app, "Wooduan")
             if os.path.isdir(wd_dir):
+                wd_root = Path(wd_dir).resolve()
                 for name in os.listdir(wd_dir):
                     if name.lower().startswith("old_microclient"):
-                        fp = os.path.join(wd_dir, name)
+                        fp = wd_root / name
                         try:
+                            # 不跟随目录联接或符号链接删除 Wooduan 目录外的内容。
+                            if fp.is_symlink() or fp.resolve().parent != wd_root:
+                                continue
                             shutil.rmtree(fp, ignore_errors=True)
                             if not os.path.exists(fp):
                                 summary["cache_removed"] += 1
@@ -1705,17 +1791,14 @@ def startup_housekeeping():
     except Exception:
         pass
 
-    # 3.5 代理残留自愈：异常崩溃未走 shutdown_all() 时，清理未锁定的 .bak-* 与孤立 .hid*.dat/.ver*.dat；
-    # 若注入开关未开启，顺便清理残留的我方 hid.dll（及旧版 version.dll），避免“关着工具箱进不去游戏”。
+    # 3.5 代理残留自愈：清理未锁定的 .bak-*、version.dll、孤立 .hid/.ver.dat 及非基线 hid.dll，
+    # 不主动删除正在使用的合法基线 hid.dll（由 proxy_sync 统一管理，消除竞态）。
     proxy_cleaned = {"bak": 0, "alt": 0, "dll": 0}
     try:
-        cfg = _risk_mod("config").load(reload=True)
-        inject_on = bool((cfg.get("inject") or {}).get("enabled"))
-        active_dirs = _risk_mod("guard").active_battle_dirs()
-        proxy_cleaned = _risk_mod("proxy").cleanup_stale(
-            remove_dll=(not inject_on),
-            skip_dirs=active_dirs,
-        )
+        import cleanup as _cleanup
+        _cleanup.clean_local_abnormal_files()
+        bres = _cleanup.clean_battle_leftovers(remove_mismatched_hid=True, remove_all_hid=False)
+        proxy_cleaned["dll"] = len(bres.get("removed") or [])
     except Exception:
         pass
     summary["proxy_cleaned"] = proxy_cleaned
@@ -1842,7 +1925,16 @@ def streamer_lobby_experiment(install=True):
     record = Path(DATA_ROOT) / "streamer_lobby_experiment.json"
     caption_record = streamer_config_path().with_name("microclient_streamer.json")
     if install:
-        result = lobby_streamer.install(P.PARAS, P.CACHE_DIR, record, streamer_config_path())
+        try:
+            result = lobby_streamer.install(P.PARAS, P.CACHE_DIR, record,
+                                            streamer_config_path())
+        except FileNotFoundError:
+            # 新安装目录的大厅缓存常在登录后才落盘。登录页回源时会按
+            # lobbyFileName 即时生成变体；微端标题栏仍可先行准备。
+            current = P.read_paras().get("lobbyFileName")
+            if not current or Path(P.CACHE_DIR, current).is_file():
+                raise
+            result = {"original": current, "variant": "", "pending": True}
         cfg = streamer_load_config()
         if cfg["enabled"] and cfg["lobby_overlay"]:
             microclient_streamer.install(P.GAME_DIR, caption_record,
@@ -1853,3 +1945,65 @@ def streamer_lobby_experiment(install=True):
     caption_restored = microclient_streamer.restore(P.GAME_DIR, caption_record)
     lobby_restored = lobby_streamer.restore(P.PARAS, record)
     return caption_restored or lobby_restored
+
+
+# ---------------------------------------------------------------- 环境维护与目录管理
+def game_dir():
+    return P.GAME_DIR
+
+
+def set_game_dir(path):
+    """手动指定游戏根目录并同步刷新 GAME_LAUNCHER / proxy 路径。"""
+    global GAME_LAUNCHER
+    gd = P.save_game_dir(path)
+    GAME_LAUNCHER = os.path.join(gd, "WDlauncher.exe")
+    return gd
+
+
+def refresh_game_dir():
+    global GAME_LAUNCHER
+    gd = P.refresh_game_dir()
+    GAME_LAUNCHER = os.path.join(gd, "WDlauncher.exe")
+    return gd
+
+
+def environment_scan():
+    import cleanup
+    return cleanup.scan_environment()
+
+
+def environment_deep_clean(emit=None, kill_others=False, resync_proxy=True):
+    import cleanup
+    return cleanup.deep_clean(emit=emit, kill_others=kill_others, resync_proxy=resync_proxy)
+
+
+def proxy_status_table():
+    try:
+        psync = _risk_mod("proxy_sync")
+        ok, detail = psync.canon_ok()
+        pok, pdetail = psync.payload_canon_ok()
+        return {
+            "canon_ok": ok,
+            "canon_detail": detail,
+            "payload_ok": pok,
+            "payload_detail": pdetail,
+            "suspended": psync.suspended(),
+            "rows": psync.status_table(),
+        }
+    except Exception as exc:
+        return {
+            "canon_ok": False,
+            "canon_detail": repr(exc),
+            "payload_ok": False,
+            "payload_detail": "",
+            "suspended": False,
+            "rows": [],
+        }
+
+
+def proxy_sync_now(emit=None):
+    return _risk_mod("proxy_sync").sync_all(emit=emit, force=True)
+
+
+def proxy_remove_all(emit=None):
+    return _risk_mod("proxy_sync").remove_all(emit=emit)

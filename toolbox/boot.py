@@ -62,10 +62,11 @@ def bootstrap():
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
     data = data_dir()
+    import ssjj_paths as P
+    import cache_location
+    P.CACHE_DIR = cache_location.selected_dir(data / "lobby_res_cache")
+    P.MANIFEST_DIR = os.path.join(P.CACHE_DIR, "config")
     if getattr(sys, "frozen", False):
-        import ssjj_paths as P
         P.HERE = str(data)
-        P.CACHE_DIR = os.path.join(str(data), "lobby_res_cache")
-        P.MANIFEST_DIR = os.path.join(P.CACHE_DIR, "config")
         P.UPSTREAM_FILE = os.path.join(str(data), "upstream.json")
     return data

@@ -46,8 +46,7 @@ def _kernel32() -> str:
 
 def gen_header(payload: Path, out: Path) -> int:
     data = payload.read_bytes()
-    # 载荷不再以明文 PE 编进代理：静态扫描 hid.dll 抓 MZ/PE 头与 SsjjRisk 字符串
-    # 是最省事的一条特征。这里按 32 字节密钥整体异或，运行时在进程内解到
+    # 载荷不以明文 PE 编进代理；这里按 32 字节密钥整体异或，运行时在进程内解到
     # .data 缓冲区、交给 mono（need_copy=1，mono 自己复制一份）后立刻抹零。
     key = (b"ssjj-hid-proxy-oblique-key-2026")
     key = (key * 4)[:32]

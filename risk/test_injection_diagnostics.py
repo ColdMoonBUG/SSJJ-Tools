@@ -5,12 +5,55 @@ import json
 import sys
 import tempfile
 import unittest
+import inspect
+import re
+from pathlib import Path
 from unittest import mock
 
 from . import guard, injector
 
 
 class InjectionDiagnosticsTests(unittest.TestCase):
+    def test_npgg_probe_never_loads_protection_module(self):
+        source = (Path(__file__).resolve().parent / "payload" / "Loader.cs").read_text(
+            encoding="utf-8")
+        probe = source.split("static string NpggState()", 1)[1].split(
+            "static int StageDelay()", 1)[0]
+        self.assertIn('GetModuleHandleA("npggNT64.des")', probe)
+        self.assertNotIn("LoadLibrary", probe)
+
+    def test_proxy_and_remote_injector_use_payload_entry(self):
+        root = Path(__file__).resolve().parent
+        proxy = (root / "proxy" / "version_proxy.c").read_text(encoding="utf-8")
+        loader = (root / "payload" / "Loader.cs").read_text(encoding="utf-8")
+        shield = (root / "payload" / "Shield.cs").read_text(encoding="utf-8")
+        entry = re.search(r'p_class\(image, "([^"]+)", "([^"]+)"\)', proxy)
+        self.assertIsNotNone(entry)
+        namespace, klass = entry.groups()
+        self.assertIn("namespace " + namespace, loader)
+        self.assertIn("class " + klass, loader)
+        self.assertEqual(inspect.signature(injector.inject).parameters["ns"].default,
+                         namespace)
+        self.assertEqual(inspect.signature(injector.build_stub).parameters["ns"].default,
+                         namespace)
+        marker = re.search(r'const string needle = "([^"]+)";', shield)
+        self.assertIsNotNone(marker)
+        self.assertIn('"' + marker.group(1) + '"', proxy)
+
+    def test_release_prefers_bundled_payload_over_stale_external_copy(self):
+        from . import paths
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(injector, "PAYLOAD_DLL", "bundled.dll"), \
+                mock.patch.object(paths, "PAYLOAD_DIR", "external"), \
+                mock.patch.dict(os.environ, {"SSJJ_PAYLOAD_OVERRIDE": "0"}):
+            self.assertEqual(injector.payload_candidates()[0], "bundled.dll")
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(injector, "PAYLOAD_DLL", "bundled.dll"), \
+                mock.patch.object(paths, "PAYLOAD_DIR", "external"), \
+                mock.patch.dict(os.environ, {"SSJJ_PAYLOAD_OVERRIDE": "1"}):
+            self.assertEqual(injector.payload_candidates()[0],
+                             os.path.join("external", injector.ASM_NAME))
+
     def test_trace_is_durable_and_correlates_attempt(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "injection_trace.jsonl")
@@ -51,7 +94,8 @@ class InjectionDiagnosticsTests(unittest.TestCase):
     def test_other_instance_is_not_reported_as_success(self):
         pid = 987654
         try:
-            with mock.patch.object(guard, "_claim", return_value=False), \
+            with mock.patch.object(guard, "_effective_method", return_value="remote"), \
+                    mock.patch.object(guard, "_claim", return_value=False), \
                     mock.patch.object(injector, "trace_event"), \
                     mock.patch.object(guard, "log", side_effect=lambda s: s):
                 ok, detail = guard.inject_now(pid=pid, target="example.exe")
@@ -64,7 +108,8 @@ class InjectionDiagnosticsTests(unittest.TestCase):
     def test_post_attempt_error_is_not_retried(self):
         pid = 987655
         try:
-            with mock.patch.object(guard, "_claim", return_value=True), \
+            with mock.patch.object(guard, "_effective_method", return_value="remote"), \
+                    mock.patch.object(guard, "_claim", return_value=True), \
                     mock.patch.object(injector, "trace_event"), \
                     mock.patch.object(guard.injector, "build_payload",
                                       return_value=([], "fixture.dll")), \
@@ -174,6 +219,7 @@ class InjectionDiagnosticsTests(unittest.TestCase):
         guard._stop.clear()
         try:
             with mock.patch.object(guard.config, "get", side_effect=setting), \
+                    mock.patch.object(guard, "_effective_method", return_value="remote"), \
                     mock.patch.object(injector, "trace_event"), \
                     mock.patch.object(guard.injector, "list_processes",
                                       return_value=[{"pid": pid}]), \
