@@ -342,15 +342,22 @@ class SkinsPage(ScrollPage):
                         break
                 if short and short not in seen:
                     seen.add(short)
-                    # 下拉框只显示中文名；英文 short 仍作为 data 值保存，不影响功能。
-                    skins.append((short, s.get("name") or short))
+                    # 规则里存的必须是完整皮肤 code（skin_xxx），载荷要用它拼 _ct/_t
+                    # 后缀去查游戏皮肤表；存变体名（ele）会查不到，换肤直接失效。
+                    skins.append((sc, s.get("name") or sc))
             try:
                 for short in skin_pack.available_skins(target_code) or []:
                     if short not in seen:
                         seen.add(short)
                         full = "%s_%s" % (target_code, short)
-                        label = self._skin_names.get(full) or short
-                        skins.append((short, label))
+                        # 优先用 catalog 里的完整 code，没有才退回拼出来的形式
+                        data = full
+                        for cand in ("skin_" + full, full):
+                            if cand in self._skin_names:
+                                data = cand
+                                break
+                        label = self._skin_names.get(data) or self._skin_names.get(full) or short
+                        skins.append((data, label))
             except Exception:
                 pass
         self._skins = skins
