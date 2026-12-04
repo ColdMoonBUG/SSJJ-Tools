@@ -219,11 +219,17 @@ class SkinsPage(ScrollPage):
         raw_cat = d.get("cat") or {"weapons": [], "skins": []}
         self._catalog = ordered_catalog(raw_cat)
         self._new_arrivals = new_arrival_codes(self._catalog)
-        self._skin_names = {
-            s.get("code"): s.get("name") or s.get("code")
-            for s in (self._catalog.get("skins") or [])
-            if s.get("code")
-        }
+        # code -> 中文名。同时注册去掉 skin_ 前缀的别名，
+        # 因为 skin_pack 那边拼出来的 key 是 <weapon>_<variant>，不带 skin_ 前缀。
+        self._skin_names = {}
+        for s in (self._catalog.get("skins") or []):
+            code = s.get("code")
+            if not code:
+                continue
+            label = s.get("name") or code
+            self._skin_names[code] = label
+            if code.startswith("skin_"):
+                self._skin_names[code[5:]] = label
 
         weapons = self._catalog.get("weapons") or []
         self.badge_look.set_state("%d 把武器" % len(weapons), "ok" if weapons else "warn")
@@ -316,13 +322,27 @@ class SkinsPage(ScrollPage):
         if target_code:
             seen = set()
             for s in (self._catalog.get("skins") or []):
-                wcode = s.get("weapon") or ""
-                if wcode.lower() == target_code.lower():
-                    sc = s.get("code") or ""
-                    short = sc.split("_", 1)[1] if sc.startswith(target_code + "_") else sc
-                    if short and short not in seen:
-                        seen.add(short)
-                        skins.append((short, "%s (%s)" % (s.get("name") or sc, short)))
+                # catalog 里的字段是 weapons（列表），旧代码读的是 weapon（单数），
+                # 永远匹配不上 —— 导致这里一条都进不来，全靠下面 skin_pack 兜底，
+                # 而兜底那步查不到中文名，于是下拉框里全是英文 code。
+                codes = []
+                single = s.get("weapon")
+                if isinstance(single, str) and single:
+                    codes.append(single)
+                multi = s.get("weapons")
+                if isinstance(multi, (list, tuple)):
+                    codes.extend(str(x) for x in multi if x)
+                if not any(c.lower() == target_code.lower() for c in codes):
+                    continue
+                sc = s.get("code") or ""
+                short = sc
+                for prefix in ("skin_" + target_code + "_", target_code + "_"):
+                    if sc.lower().startswith(prefix.lower()):
+                        short = sc[len(prefix):]
+                        break
+                if short and short not in seen:
+                    seen.add(short)
+                    skins.append((short, "%s (%s)" % (s.get("name") or sc, short)))
             try:
                 for short in skin_pack.available_skins(target_code) or []:
                     if short not in seen:
