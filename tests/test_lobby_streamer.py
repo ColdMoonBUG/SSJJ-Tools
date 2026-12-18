@@ -240,6 +240,65 @@ class LobbyStreamerDeltaTest(unittest.TestCase):
             self.assertEqual((output, state), (body, "invalid-source"))
             self.assertFalse((root / ("Lobby_" + "a" * 32 + ".swf")).exists())
 
+    def test_official_lobby_upgrade_replaces_stale_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paras, record, config = root / "paras.dat", root / "record.json", root / "config.json"
+            paras.write_text('{"lobbyFileName":"Lobby_new_official.swf"}', encoding="utf8")
+            record.write_text(json.dumps({
+                "original": "Lobby_old_official.swf",
+                "variant": "Lobby_old_variant.swf",
+                "config_path": str(config),
+            }), encoding="utf8")
+            rebuilt = root / "Lobby_new_variant.swf"
+            with patch.object(lobby_streamer, "prepare_variant", return_value=rebuilt) as build:
+                res = lobby_streamer.install(paras, root, record, config)
+            build.assert_called_once_with(root / "Lobby_new_official.swf", root, config)
+            self.assertEqual(res["original"], "Lobby_new_official.swf")
+            self.assertEqual(res["variant"], "Lobby_new_variant.swf")
+            saved = json.loads(record.read_text(encoding="utf8"))
+            self.assertEqual(saved["original"], "Lobby_new_official.swf")
+            self.assertEqual(saved["variant"], "Lobby_new_variant.swf")
+
+    def test_current_9cb12ebb_delta_and_direct_endpoint_supported(self):
+        self.assertTrue(lobby_streamer._DELTA.is_file())
+        for _sha, (_tpl, delta_path) in lobby_streamer._LEGACY_TARGETS.items():
+            self.assertTrue(delta_path.is_file())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.swf"
+            source.write_bytes(swf_fps.encode(b"fake-9cb12ebb", b"FWS"))
+            tpl_body = b"abc" + lobby_streamer.CONFIG_ENDPOINT.encode("ascii") + b"xyz"
+            tpl_sha = __import__("hashlib").sha256(tpl_body).hexdigest()
+            with patch.object(lobby_streamer, "_BASE_SHA256",
+                              __import__("hashlib").sha256(b"fake-9cb12ebb").hexdigest()), \
+                 patch.object(lobby_streamer, "_TEMPLATE_SHA256", tpl_sha), \
+                 patch.object(lobby_streamer, "_apply_delta", return_value=tpl_body):
+                out = lobby_streamer.prepare_variant(source, root / "out", root / "cfg.json")
+            self.assertTrue(out.is_file())
+            decoded, _ = swf_fps.decode(out.read_bytes())
+            self.assertEqual(decoded, tpl_body)
+
+    def test_streamer_patch_status_service_and_real_9cb12ebb_if_present(self):
+        from services import risk as risk_svc
+
+        st = risk_svc.streamer_patch_status()
+        self.assertIsInstance(st, dict)
+        self.assertIn("lobbyFileName", st)
+        self.assertIn("supported", st)
+        real_9cb1 = Path(__file__).resolve().parents[1] / "_local" / "lobby_res_cache" / "Lobby_9cb12ebb9fd9ad56456b88274b842abb.swf"
+        if real_9cb1.is_file():
+            ok, reason = lobby_streamer.is_supported_lobby(real_9cb1)
+            self.assertTrue(ok, reason)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                out = lobby_streamer.prepare_variant(real_9cb1, root, root / "cfg.json")
+                self.assertTrue(out.is_file())
+                body, _ = swf_fps.decode(out.read_bytes())
+                self.assertIn(lobby_streamer.CONFIG_ENDPOINT.encode("ascii"), body)
+                self.assertIn(b"vip_level", body)
+                self.assertIn(b"fake_name", body)
+
 
 if __name__ == "__main__":
     unittest.main()

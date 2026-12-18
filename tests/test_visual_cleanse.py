@@ -12,7 +12,7 @@ sys.path[:0] = [str(ROOT / "toolbox"), str(ROOT)]
 
 from PySide6.QtWidgets import QApplication
 import visual_cleanse
-from ui.pages.cleanse import CleansePage
+from ui.pages.streamer import StreamerPage
 
 
 class VisualCleanseTest(unittest.TestCase):
@@ -21,10 +21,14 @@ class VisualCleanseTest(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_switches_persist_independently_and_default_off(self):
+        class _DummyApp:
+            def notify(self, _msg):
+                pass
+
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(visual_cleanse, "CONFIG_PATH", Path(folder) / "visual_cleanse.json"):
             self.assertEqual(visual_cleanse.load(), dict.fromkeys(visual_cleanse.OPTIONS, False))
-            page = CleansePage(None)
+            page = StreamerPage(_DummyApp())
             self.assertEqual(set(page.switches), set(visual_cleanse.OPTIONS))
             page.switches["bomb_sites"].setChecked(True)
             page.switches["teammate_names"].setChecked(True)
@@ -36,6 +40,8 @@ class VisualCleanseTest(unittest.TestCase):
             page.refresh()
             self.assertFalse(page.switches["bomb_sites"].isChecked())
             self.assertTrue(page.switches["teammate_names"].isChecked())
+            page.deleteLater()
+            self.app.processEvents()
 
     def test_removed_loading_option_is_ignored_and_not_written_back(self):
         with tempfile.TemporaryDirectory() as folder, \

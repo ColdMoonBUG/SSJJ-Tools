@@ -730,6 +730,12 @@ def tail(n=20):
 def build(emit=None):
     """重新编译代理（把当前载荷嵌进去）。"""
     import subprocess
+    # 直接用现成二进制（用于把某个已知稳定的发行版作为基线，避免被源码重编译覆盖）
+    if os.environ.get("SSJJ_USE_PREBUILT") == "1":
+        cur = os.path.join(_pkg_dir(), "hid.dll")
+        if os.path.isfile(cur):
+            return True, "[*] 使用现成代理: %s（%d 字节）" % (cur, os.path.getsize(cur))
+        return False, "SSJJ_USE_PREBUILT=1 但找不到 hid.dll"
     script = os.path.join(_pkg_dir(), "build_proxy.py")
     if not os.path.isfile(script):
         return False, "找不到 build_proxy.py（打包版不能现场编译，用发行版里的 DLL）"

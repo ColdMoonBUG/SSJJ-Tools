@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,10 +25,15 @@ def export_diagnostics(destination):
     import diagnostics
     return diagnostics.export(destination)
 
+if not getattr(sys, "frozen", False):
+    _eng = str(Path(__file__).resolve().parents[1] / "services" / "engine")
+    if _eng not in sys.path:
+        sys.path.insert(0, _eng)
+
 import ssjj_paths as P
 import local_cdn as C
 import swf_fps
-import core
+import cdn_assets as core
 import preload_location
 import ssjj_boost
 import exhaustive_fetch as EF
@@ -81,6 +87,43 @@ def _spawn(argv):
                      stderr=subprocess.DEVNULL, close_fds=True, env=env)
 
 
+def _gui_alive():
+    """是否还有工具箱 GUI 在跑（排除自己和 --accel-daemon 子进程）。
+
+    守护进程原本只靠 daemon.pid 判断退出，GUI 被强杀时该文件会残留，
+    于是每装一个版本就多一个永久驻留的守护，各自往战斗目录写自己的 hid.dll。
+    """
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    me = os.getpid()
+
+    class PE32(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return True
+    alive = False
+    try:
+        e = PE32()
+        e.dwSize = ctypes.sizeof(e)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            if e.th32ProcessID != me and e.szExeFile.lower().startswith(("生死狙击工具箱", "ssjj-toolbox")):
+                alive = True
+                break
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return alive
+
+
 def accel_daemon_main():
     """守护进程：在本进程里跑服务，挂了就重启；daemon.pid 被删就退出。"""
     C.hosts_set(True)
@@ -89,6 +132,13 @@ def accel_daemon_main():
     except Exception:
         pass
     while os.path.exists(C.DAEMON_PID):
+        # GUI 不在了就自己退：防止旧版本守护永久驻留、继续写战斗目录的 DLL
+        if not _gui_alive():
+            try:
+                Path(C.DAEMON_PID).unlink()
+            except Exception:
+                pass
+            break
         try:
             sys.argv = ["local_cdn.py", "run"]
             C.main()
@@ -737,6 +787,112 @@ def autostart_state():
     return os.path.isfile(C.STARTUP_VBS)
 
 
+def prepare_clean_launch(emit=None):
+    """「只打开官方启动器」前调用：真正做成纯净启动。
+
+    1) 暂停代理巡检（否则 5 秒后会把 hid.dll 又补回去）
+    2) 移除所有 battle 目录的 hid.dll / version.dll / 残留
+    3) 清掉已经卡死或僵尸的战斗进程
+    返回 (ok, 说明)。
+    """
+    msgs = []
+    try:
+        import risk.proxy_sync as psync
+        psync.set_suspended(True)
+        res = psync.remove_all()
+        msgs.append("已暂停代理巡检并移除 %d 个注入文件" % len(res.get("removed") or []))
+    except Exception as exc:
+        msgs.append("代理清理失败: %r" % (exc,))
+    killed = kill_stale_battles()
+    if killed:
+        msgs.append("已结束 %d 个僵尸战斗进程" % len(killed))
+    text = "；".join(msgs)
+    if emit:
+        emit("[*] 纯净启动准备: " + text)
+    return True, text
+
+
+def battle_processes():
+    """列出所有战斗端进程：pid / 存活秒数 / 响应 / 线程数。
+
+    线程数是判断"真僵尸"的关键：进程已退出但句柄残留时线程数为 0；
+    正常进程即使窗口初始化中短暂 Responding=False，线程数也不会是 0。
+    """
+    import subprocess
+    ps = (
+        "Get-Process -Name SSJJ_BattleClient_Unity -ErrorAction SilentlyContinue | "
+        "ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.Id, "
+        "$(try { [int]((Get-Date) - $_.StartTime).TotalSeconds } catch { -1 }), "
+        "$_.Responding, $_.Threads.Count }"
+    )
+    out = []
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20,
+                           creationflags=0x08000000)
+        for line in (r.stdout or "").splitlines():
+            parts = line.strip().split("|")
+            if len(parts) >= 4 and parts[0].isdigit():
+                out.append({
+                    "pid": int(parts[0]),
+                    "alive_s": int(parts[1]) if parts[1].lstrip("-").isdigit() else -1,
+                    "responding": parts[2].strip().lower() == "true",
+                    "threads": int(parts[3]) if parts[3].isdigit() else -1,
+                })
+    except Exception:
+        pass
+    return out
+
+
+def stale_battles():
+    """僵尸/卡死判定（避免误杀刚启动的正常进程）：
+
+      · 线程数 == 0            → 真僵尸（进程已死、句柄残留）
+      · 线程数读不到(<=0)      → 同上看待
+      · 无响应且存活 ≥ 15 秒   → 卡死（刚拉起前几秒短时无响应不算）
+    """
+    res = []
+    for p in battle_processes():
+        if p["threads"] <= 0:
+            res.append(dict(p, reason="线程数为 0（僵尸残留）"))
+        elif (not p["responding"]) and p["alive_s"] >= 15:
+            res.append(dict(p, reason="无响应且存活 %ds" % p["alive_s"]))
+    return res
+
+
+def kill_stale_battles(emit=None):
+    """一键结束僵尸战斗进程。返回被结束的 pid 列表。
+
+    注意：战斗进程被 GameGuard 保护，非管理员调用 Stop-Process 会 Access denied；
+    工具箱本身带 UAC 提权，正常使用时没问题。
+    """
+    killed, failed = [], []
+    import subprocess
+    for p in stale_battles():
+        pid = p["pid"]
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "try { Stop-Process -Id %d -Force -ErrorAction Stop; 'OK' } "
+                 "catch { 'ERR:' + $_.Exception.Message }" % pid],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=20, creationflags=0x08000000)
+            out = (r.stdout or "").strip()
+            if out.startswith("OK"):
+                killed.append(pid)
+            else:
+                failed.append("%d(%s)" % (pid, out[4:60] or "未知原因"))
+        except Exception as exc:
+            failed.append("%d(%r)" % (pid, exc))
+    if emit:
+        if killed:
+            emit("[*] 已结束僵尸战斗进程: " + ", ".join(str(x) for x in killed))
+        if failed:
+            emit("[!] 以下进程结束失败（多为权限不足，需以管理员运行）: " + ", ".join(failed))
+    return killed
+
+
 def autostart(add):
     if add:
         return False, "开机自启已永久关闭"
@@ -953,6 +1109,21 @@ def shutdown_all(emit=None):
                 emit(text)
             except Exception:
                 pass
+
+    # 统一停止通过 core.lifecycle 注册的后台服务（含 514 冒险桥等）
+    try:
+        from core import lifecycle as _lifecycle
+        for _svc_name, _svc_ok, _svc_msg in _lifecycle.stop_all():
+            note("生命周期停止 %s: %s (%s)" % (_svc_name, "ok" if _svc_ok else "fail", _svc_msg))
+    except Exception as e:
+        note("停止生命周期服务失败：%r" % (e,))
+
+    # 先停掉代理防篡改巡检线程，防止与退出卸载阶段发生竞态回写
+    try:
+        _risk_mod("proxy_sync").stop_watcher()
+        note("已停止代理巡检线程")
+    except Exception as e:
+        note("停止代理巡检失败：%r" % (e,))
 
     for label, fn in (("注入守护", risk_inject_stop),
                       ("风险模式", risk_disable),
@@ -1286,6 +1457,88 @@ def quick_login_launch(username, password, server_name, with_accel=True, emit=No
     return QL.launch_official(emit=emit)
 
 
+def quick_login_open_lobby(username, password, sid=5, emit=None):
+    """跳过官方启动器/微端，直接用默认浏览器打开大厅页面。
+
+    与 `quick_login_launch` 的区别：后者启动 WDlauncher.exe（官方外壳，
+    还要在游戏窗口里登录选区）；本函数拿一次性免登 URL 直接开大厅页面，
+    是「双击就能看到大厅」的路径。
+    """
+    import quick_login as QL
+    return QL.open_lobby_direct(username, password, int(sid or 5), emit=emit)
+
+
+# ---------------------------------------------------------------- 共享大厅会话
+# 4399 是单点登录：同一账号开第二个会话会把第一个踢下线。所以「进大厅」和
+# 「密码房爆破」必须共用同一条会话，否则用户一开爆破就会把自己挤掉线。
+_LOBBY_LOCK = threading.Lock()
+_LOBBY_CACHE: dict = {"key": None, "sess": None}
+
+
+def _lobby_alive(sess) -> bool:
+    try:
+        return sess is not None and sess.main is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _lobby_heartbeat(sess) -> None:
+    """后台心跳，避免共享会话被服务端超时断开。"""
+    ev = threading.Event()
+    while True:
+        if ev.wait(20.0):
+            return
+        if _LOBBY_CACHE.get("sess") is not sess:
+            return
+        try:
+            sess.send_heartbeat()
+        except Exception:  # noqa: BLE001
+            return
+
+
+def get_lobby_session(username, password, sid=5, server_name="联通二区", force=False):
+    """取共享大厅会话：同账号复用，失效才重新登录。
+
+    这是「一个账号同时支持进大厅和爆破」的关键——两边拿到的是同一个
+    LobbySession，不会互相顶掉。
+    """
+    from protocol_client.session import (LobbySession, fetch_lobby_page,
+                                         load_cached_endpoints)
+    key = (str(username), int(sid))
+    with _LOBBY_LOCK:
+        sess = _LOBBY_CACHE.get("sess")
+        if not force and _LOBBY_CACHE.get("key") == key and _lobby_alive(sess):
+            return sess
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _LOBBY_CACHE["sess"] = None
+        page = fetch_lobby_page(str(username), str(password), int(sid))
+        sess = LobbySession(page, server_name=server_name,
+                            endpoints_hint=load_cached_endpoints())
+        sess.connect()
+        _LOBBY_CACHE["key"] = key
+        _LOBBY_CACHE["sess"] = sess
+        threading.Thread(target=_lobby_heartbeat, args=(sess,),
+                         name="ssjj-lobby-heartbeat", daemon=True).start()
+        return sess
+
+
+def close_lobby_session() -> None:
+    """关闭共享会话（退出工具箱时调用）。"""
+    with _LOBBY_LOCK:
+        sess = _LOBBY_CACHE.get("sess")
+        _LOBBY_CACHE["sess"] = None
+        _LOBBY_CACHE["key"] = None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def launch_local_client(*_args, **_kwargs):
     """Compatibility shim for old callers; the independent lobby is retired."""
     return False, "本地客户端已停用，请使用官方客户端"
@@ -1414,6 +1667,36 @@ def visual_cleanse_set(key, enabled):
     return visual_cleanse.save_option(key, enabled)
 
 
+def crosshair_load_config():
+    import crosshair_mod
+    return crosshair_mod.load()
+
+
+def crosshair_save_config(cfg):
+    import crosshair_mod
+    return crosshair_mod.save(cfg)
+
+
+def crosshair_reset_config():
+    import crosshair_mod
+    return crosshair_mod.reset()
+
+
+def crosshair_apply_preset(preset_id, current=None):
+    import crosshair_mod
+    return crosshair_mod.apply_preset(preset_id, current=current)
+
+
+def crosshair_import_image(src_path, kind="main"):
+    import crosshair_mod
+    return crosshair_mod.import_image(src_path, kind=kind)
+
+
+def crosshair_clear_image(kind="main"):
+    import crosshair_mod
+    return crosshair_mod.clear_image(kind=kind)
+
+
 SETTINGS_PATH = Path(DATA) / "toolbox_settings.json"
 
 
@@ -1529,6 +1812,13 @@ def restore_on_startup():
     except Exception:
         pass
 
+    try:
+        ch = crosshair_load_config()
+        if ch.get("enabled") or ch.get("scope_enabled"):
+            logs.append("已加载自定义准星配置（模式=%s）" % ch.get("mode", "cross"))
+    except Exception:
+        pass
+
     # 默认随已开启的直播模式准备大厅文件。不会中断正在运行的大厅。
     try:
         streamer = streamer_load_config()
@@ -1549,8 +1839,29 @@ def restore_on_startup():
     return logs
 
 
+def accel_safety_restore(emit=None):
+    """启动兜底：hosts 还指向本机、但加速服务没在跑 → 立刻还原。
+
+    否则游戏下载大厅资源会打到本机无人应答的端口，表现为「一直卡在登录」。
+    这是实测踩过的坑：加速守护被强杀后 hosts 残留。
+    """
+    try:
+        import local_cdn as L
+        if not L._hosts_has_mark():
+            return False
+        if accel_running(timeout=1):
+            return False
+        ok = L.hosts_set(False)
+        if emit:
+            emit("[*] hosts 残留指向本机且加速未运行，已自动还原（%s）" % ok)
+        return ok
+    except Exception:
+        return False
+
+
 def startup_housekeeping():
     """启动时清理旧缓存碎片并检查代理残留，不终止官方客户端。"""
+    accel_safety_restore()
     summary = {"dumps_removed": 0, "dumps_mb": 0.0, "mc_killed": 0,
                "cache_removed": 0, "zombies": []}
     local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -1613,17 +1924,14 @@ def startup_housekeeping():
     except Exception:
         pass
 
-    # 3.5 代理残留自愈：异常崩溃未走 shutdown_all() 时，清理未锁定的 .bak-* 与孤立 .hid*.dat/.ver*.dat；
-    # 若注入开关未开启，顺便清理残留的我方 hid.dll（及旧版 version.dll），避免“关着工具箱进不去游戏”。
+    # 3.5 代理残留自愈：清理未锁定的 .bak-*、version.dll、孤立 .hid/.ver.dat 及非基线 hid.dll，
+    # 不主动删除正在使用的合法基线 hid.dll（由 proxy_sync 统一管理，消除竞态）。
     proxy_cleaned = {"bak": 0, "alt": 0, "dll": 0}
     try:
-        cfg = _risk_mod("config").load(reload=True)
-        inject_on = bool((cfg.get("inject") or {}).get("enabled"))
-        active_dirs = _risk_mod("guard").active_battle_dirs()
-        proxy_cleaned = _risk_mod("proxy").cleanup_stale(
-            remove_dll=(not inject_on),
-            skip_dirs=active_dirs,
-        )
+        import cleanup as _cleanup
+        _cleanup.clean_local_abnormal_files()
+        bres = _cleanup.clean_battle_leftovers(remove_mismatched_hid=True, remove_all_hid=False)
+        proxy_cleaned["dll"] = len(bres.get("removed") or [])
     except Exception:
         pass
     summary["proxy_cleaned"] = proxy_cleaned
@@ -1770,3 +2078,107 @@ def streamer_lobby_experiment(install=True):
     caption_restored = microclient_streamer.restore(P.GAME_DIR, caption_record)
     lobby_restored = lobby_streamer.restore(P.PARAS, record)
     return caption_restored or lobby_restored
+
+
+# ---------------------------------------------------------------- 环境维护与目录管理
+def game_dir():
+    return P.GAME_DIR
+
+
+def set_game_dir(path):
+    """手动指定游戏根目录并同步刷新 GAME_LAUNCHER / proxy 路径。"""
+    global GAME_LAUNCHER
+    gd = P.save_game_dir(path)
+    GAME_LAUNCHER = os.path.join(gd, "WDlauncher.exe")
+    return gd
+
+
+def refresh_game_dir():
+    global GAME_LAUNCHER
+    gd = P.refresh_game_dir()
+    GAME_LAUNCHER = os.path.join(gd, "WDlauncher.exe")
+    return gd
+
+
+def environment_scan():
+    import cleanup
+    return cleanup.scan_environment()
+
+
+def environment_deep_clean(emit=None, kill_others=False, resync_proxy=True):
+    import cleanup
+    return cleanup.deep_clean(emit=emit, kill_others=kill_others, resync_proxy=resync_proxy)
+
+
+def proxy_status_table():
+    try:
+        psync = _risk_mod("proxy_sync")
+        ok, detail = psync.canon_ok()
+        pok, pdetail = psync.payload_canon_ok()
+        return {
+            "canon_ok": ok,
+            "canon_detail": detail,
+            "payload_ok": pok,
+            "payload_detail": pdetail,
+            "suspended": psync.suspended(),
+            "rows": psync.status_table(),
+        }
+    except Exception as exc:
+        return {
+            "canon_ok": False,
+            "canon_detail": repr(exc),
+            "payload_ok": False,
+            "payload_detail": "",
+            "suspended": False,
+            "rows": [],
+        }
+
+
+def proxy_sync_now(emit=None):
+    return _risk_mod("proxy_sync").sync_all(emit=emit, force=True)
+
+
+def proxy_remove_all(emit=None):
+    return _risk_mod("proxy_sync").remove_all(emit=emit)
+
+# ---------------------------------------------------------------- 皮肤表自动同步
+def skin_sync_line():
+    """一行状态：皮肤表上次同步时间与来源。"""
+    try:
+        from protocol_client import skin_sync
+
+        return skin_sync.status_line()
+    except Exception as exc:  # noqa: BLE001
+        return "皮肤表：同步模块不可用（%s）" % exc
+
+
+def skin_sync_channel():
+    try:
+        from protocol_client import skin_sync
+        return skin_sync.get_channel()
+    except Exception:
+        return "s994"
+
+
+def skin_sync_set_channel(channel):
+    try:
+        from protocol_client import skin_sync
+        return skin_sync.set_channel(channel)
+    except Exception:
+        return "s994"
+
+
+def skin_sync_auto(force=False, channel=None):
+    """工具箱启动或手动点击时调用：优先从 4399 CDN (s994/s3) 实时解包 GameDataBin 同步最新武器与皮肤。"""
+    try:
+        from protocol_client import skin_sync
+
+        res = skin_sync.auto_refresh(force=force, channel=channel)
+        try:
+            import skin_swap
+            skin_swap.clear_catalog_cache()
+        except Exception:
+            pass
+        return res
+    except Exception as exc:  # noqa: BLE001
+        return {"error": repr(exc)}

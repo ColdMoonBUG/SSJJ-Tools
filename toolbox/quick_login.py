@@ -379,6 +379,29 @@ def find_launcher_exe():
     return None
 
 
+def open_lobby_direct(username, password, sid, emit=None):
+    """跳过官方启动器/微端，直接用默认浏览器打开大厅页面。
+
+    原理：`get_login_url()` 拿到的是 4399 的一次性免登跳转 URL
+    （`http://login.4399ssjj.com/login.php?...&flag=...`）。用浏览器打开它，
+    服务端会依次 302 到 `cdn.4399ssjj.com/lobby.php` → `lobby_truly.php`，
+    也就是**大厅页面本体**，全程不经过 WDlauncher.exe / MicroClient.exe。
+
+    返回 (ok, url_or_err)。
+    """
+    ok, url_or_msg, _need_captcha = get_login_url(username, password, sid, emit=emit)
+    if not ok:
+        return False, url_or_msg
+    try:
+        import webbrowser
+        if emit:
+            emit("已跳过启动器，正在用浏览器打开大厅页面…")
+        webbrowser.open(str(url_or_msg))
+        return True, str(url_or_msg)
+    except Exception as exc:  # noqa: BLE001
+        return False, "打开浏览器失败: %r" % (exc,)
+
+
 def launch_official(emit=None, prefer_launcher=True):
     """按官方入口无参数启动（优先 WDlauncher.exe，避免直启 MicroClient 带 URL 触发 localtest 模式与崩溃）。"""
     _ = prefer_launcher  # 兼容旧调用签名，始终走官方无参数启动

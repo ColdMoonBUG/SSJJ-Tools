@@ -1,0 +1,27 @@
+[project]
+name = "ssjj-toolbox"
+version = "2.3.1"
+description = "生死狙击桌面工具箱（企业级分层架构）"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7",
+    "psutil>=5.9",
+    "cryptography>=42.0",
+    "Pillow>=10.0",
+    "UnityPy>=1.20",
+]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "toolbox", "services/engine"]
+testpaths = ["tests", "risk/test_injection_diagnostics.py"]
+norecursedirs = [
+    "_local",
+    "_trash",
+    "versions",
+    "installer",
+    "tools",
+    ".git",
+    "__pycache__",
+]
+addopts = "-ra"

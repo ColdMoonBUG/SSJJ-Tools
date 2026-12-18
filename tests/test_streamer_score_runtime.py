@@ -56,7 +56,7 @@ HARNESS = r"""
 using System;
 using System.Collections;
 using System.Reflection;
-namespace SsjjRisk {
+namespace System.Configuration.Internal {
     internal static class Loader { public static void Log(string text) { } }
     internal static class WeaponSwapper {
         public static int LocalId;
@@ -64,7 +64,7 @@ namespace SsjjRisk {
     }
 }
 public static class Program {
-    static readonly Type Mode = typeof(SsjjRisk.StreamerMode);
+    static readonly Type Mode = typeof(System.Configuration.Internal.StreamerMode);
     const BindingFlags Private = BindingFlags.Static | BindingFlags.NonPublic;
     static object Call(string method, params object[] args) => Mode.GetMethod(method, Private).Invoke(null, args);
     static void Set(string field, object value) => Mode.GetField(field, Private).SetValue(null, value);
@@ -118,12 +118,12 @@ public static class Program {
         current.GetType().GetProperty("PlayerName").SetValue(current, "actual");
         current.GetType().GetProperty("DName").SetValue(current, "[联一]");
         Call("ResolvePlayerMembers", player.GetType());
-        SsjjRisk.WeaponSwapper.LocalId = 0;
+        System.Configuration.Internal.WeaponSwapper.LocalId = 0;
         Call("ProcessLocalPlayerEntity", player);
         Require((string)Prop(current, "DName") == "[电1]", "battle server abbreviation did not update");
         Require((string)Prop(current, "PlayerName") == "[电1]alias", "entity player name lost server prefix");
         Require((string)Prop(mine, "PlayerName") == "actual", "unknown ID modified a scoreboard row");
-        SsjjRisk.WeaponSwapper.LocalId = 42;
+        System.Configuration.Internal.WeaponSwapper.LocalId = 42;
         Set("_scoreSyncAttempted", false);
         Call("ProcessLocalPlayerEntity", player);
         Require((string)Prop(mine, "PlayerName") == "[电1]alias", "late ID did not add server prefix");

@@ -408,8 +408,10 @@ def build_prototype(ffdec, source, output, config_path, diagnostic=False):
         raise ValueError("输出文件不能覆盖源大厅")
     if output.exists():
         raise FileExistsError("输出文件已存在：%s" % output)
-    if not Path(config_path).is_absolute():
-        raise ValueError("直播配置路径必须为绝对路径")
+    config_text = str(config_path)
+    if not (config_text.lower().startswith(("http://", "https://"))
+            or Path(config_path).is_absolute()):
+        raise ValueError("直播配置路径必须为绝对路径或 http(s) 端点")
     with tempfile.TemporaryDirectory(prefix="ssjj-streamer-") as tmp:
         tmp = Path(tmp)
         classes = (_PORTRAIT, _ROOM, _MAIN, _CHAR, _JOIN_ROOM, _JOIN_GLOBAL_ROOM) + tuple(

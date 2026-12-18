@@ -219,6 +219,24 @@ namespace System.Configuration.Internal
         /// <summary>注入入口：无参静态方法，由 mono_runtime_invoke 调用。</summary>
         public static void Load()
         {
+            // 二分定位开关：只记一行日志就返回，不装任何 hook、不改任何代码。
+            // 用来判断「注入本身」是否被 GG 判定，从而把「注入」和「功能」分开。
+            // 触发：环境变量 SSJJ_SAFE_MODE=1，或 %LOCALAPPDATA%\ssjj-toolbox\risk_safe.txt 存在。
+            try
+            {
+                string safeFlag = Environment.GetEnvironmentVariable("SSJJ_SAFE_MODE");
+                string safeFile = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ssjj-toolbox", "risk_safe.txt");
+                if (string.Equals(safeFlag, "1", StringComparison.Ordinal) || File.Exists(safeFile))
+                {
+                    Log("=== SAFE MODE：载荷已注入但什么都不做（二分定位用） ===");
+                    Log("[*] 环境: " + NpggState());
+                    return;
+                }
+            }
+            catch { }
+
             Log("[load-diag] 已进入 Loader.Load，线程=" + Thread.CurrentThread.ManagedThreadId);
             if (HardMode())
             {
@@ -274,7 +292,13 @@ namespace System.Configuration.Internal
                 StreamerMode.Install();
                 VisualCleanse.Start();
                 Log("[load-diag] 直播组件安装 完成；后台初始化 开始");
-                StartPatchRetry();
+                try {
+                Thread t = new Thread(NpggWatch);
+                t.IsBackground = true;
+                t.Name = "ConfigurationUpdateWorker";
+                t.Start();
+            } catch { }
+            StartPatchRetry();
                 Log("[load-diag] 后台初始化 完成");
                 Log("=== 载荷收工（guard=" + _guardPatched + " ace=" + _acePatched + " exit=" + _exitGuarded + "） ===");
                 if (HardMode()) Log("[shield] 拦截统计: " + Shield.Stats());
@@ -332,6 +356,38 @@ namespace System.Configuration.Internal
         /// tick 线程并调用原生登出，正是退出回大厅卡死的来源。所以没打上就每 500ms
         /// 重试，直到两者都打上（最长 120 秒）。
         /// </summary>
+
+        /// <summary>
+        /// npgg 注入探针：每 5 秒看一次 nProtect 用户态模块在不在，状态变化才写日志。
+        /// 目的：判断「234 心跳被判决」到底是不是因为 npgg 没进战斗进程。
+        /// </summary>
+        static void NpggWatch()
+        {
+            try
+            {
+                string last = null;
+                int ticks = 0;
+                while (true)
+                {
+                    Thread.Sleep(5000);
+                    ticks++;
+                    string now;
+                    if (GetModuleHandleA("npggNT64.des") != IntPtr.Zero) now = "npggNT64.des";
+                    else if (GetModuleHandleA("npggNT.des") != IntPtr.Zero) now = "npggNT.des";
+                    else now = "none";
+                    if (now != last)
+                    {
+                        Log("[npgg-watch] t=" + (ticks * 5) + "s 状态 -> " + now);
+                        last = now;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Log("[npgg-watch] 退出: " + e.GetType().Name);
+            }
+        }
+
         static void StartPatchRetry()
         {
             if (_guardPatched && _acePatched && _exitGuarded) return;
@@ -419,6 +475,30 @@ namespace System.Configuration.Internal
         /// <summary>掐一个自检类的线程、事件、检测方法。返回 patch 处数。</summary>
         static int PatchGuardType(Type t)
         {
+            if (GuardMode() == "event")
+            {
+                // 默认模式：只清事件订阅（纯数据改动），绝不修改任何方法体。
+                // 原因：把游戏自己的 Check* / Report* 方法改成 ret，GG 只要比对方法体
+                // 开头字节就能发现——实测第二局加载阶段 npggNT64.des 直接
+                // 0xc0000005 @0xfb3f 崩掉（模块已卸载）。
+                int cleared = 0;
+                try
+                {
+                    foreach (EventInfo ev in t.GetEvents(All))
+                    {
+                        FieldInfo backing = t.GetField(ev.Name, All);
+                        if (backing != null)
+                        {
+                            backing.SetValue(null, null);
+                            cleared++;
+                        }
+                    }
+                }
+                catch (Exception e) { Log("    事件清理失败: " + e.Message); }
+                Log("    事件清理 " + cleared + " 处（event 模式，不改任何方法体）");
+                return cleared;
+            }
+
             int n = 0;
 
             // 1. 先掐线程，再断事件，最后才 patch 方法（顺序反了会被线程拉起来）
@@ -570,6 +650,29 @@ namespace System.Configuration.Internal
         };
 
         /// <summary>ACE 策略：none / teardown / full，来自 risk_ace_full.txt，缺省 none。</summary>
+        /// <summary>Guard mode: event (default, data only) / min (+ReportDetected) / full (all patches).</summary>
+        static string GuardMode()
+        {
+            try
+            {
+                string env = Environment.GetEnvironmentVariable("SSJJ_GUARD_MODE");
+                if (!string.IsNullOrEmpty(env))
+                {
+                    env = env.Trim().ToLowerInvariant();
+                    if (env == "full" || env == "min" || env == "event") return env;
+                }
+                string p = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ssjj-toolbox", "risk_guard.txt");
+                if (!File.Exists(p)) return "event";
+                string v = File.ReadAllText(p).Trim().ToLowerInvariant();
+                if (v.Contains("full")) return "full";
+                if (v.Contains("min")) return "min";
+                return "event";
+            }
+            catch { return "event"; }
+        }
+
         static string AceMode()
         {
             // 2026-11-25 改成缺省 none，2026-11-27 收紧历史残留兜底：
