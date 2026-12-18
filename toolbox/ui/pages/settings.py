@@ -7,7 +7,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
                                QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QPushButton, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout)
+                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 import backend
 from lanzou_update import FOLDER_PASSWORD, FOLDER_URL
@@ -95,7 +95,19 @@ class SettingsPage(ScrollPage):
 
         self.root.addWidget(page_header(
             "系统维护与设置",
-            "底层的旧版残留清理、代理基线巡检、游戏安装目录自动识别、软件更新与脱敏诊断导出。"))
+            "环境残留自检、游戏目录管理、代理基线收敛、进程与内核驱动控制及脱敏诊断导出。"))
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("EnterpriseTabs")
+        tab_env = QWidget()
+        env_lay = QVBoxLayout(tab_env)
+        env_lay.setContentsMargins(0, 6, 0, 0)
+        env_lay.setSpacing(14)
+
+        tab_sys = QWidget()
+        sys_lay = QVBoxLayout(tab_sys)
+        sys_lay.setContentsMargins(0, 6, 0, 0)
+        sys_lay.setSpacing(14)
 
         # ---------------- 1. 环境自检与一键深度清理
         clean_card = Card("旧版残留清理与环境自检",
@@ -119,7 +131,7 @@ class SettingsPage(ScrollPage):
         rc.addWidget(self.btn_deep_clean)
         rc.addStretch(1)
         clean_card.add_layout(rc)
-        self.root.addWidget(clean_card)
+        env_lay.addWidget(clean_card)
 
         # ---------------- 2. 游戏安装目录自动识别
         gcard = Card("游戏安装目录",
@@ -140,7 +152,7 @@ class SettingsPage(ScrollPage):
         rg.addWidget(self.btn_detect_game)
         rg.addWidget(self.btn_browse_game)
         gcard.add_layout(rg)
-        self.root.addWidget(gcard)
+        env_lay.addWidget(gcard)
 
         # ---------------- 3. 代理基线状态表（v1.2.26）
         pcard = Card("代理基线管理（v1.2.26 稳定版）",
@@ -174,7 +186,8 @@ class SettingsPage(ScrollPage):
         rp.addWidget(self.btn_proxy_clean)
         rp.addStretch(1)
         pcard.add_layout(rp)
-        self.root.addWidget(pcard)
+        env_lay.addWidget(pcard)
+        env_lay.addStretch(1)
 
         # ---------------- 4. 战斗进程（僵尸/卡死检测与一键清理）
         zcard = Card("战斗进程", "战斗端异常退出会留下僵尸进程，导致大厅一直卡在加载界面",
@@ -194,7 +207,7 @@ class SettingsPage(ScrollPage):
         rz.addWidget(self.btn_proc_kill)
         rz.addStretch(1)
         zcard.add_layout(rz)
-        self.root.addWidget(zcard)
+        sys_lay.addWidget(zcard)
 
         # ---------------- 3.5 内核保护驱动（默认开启）
         dcard = Card("内核保护驱动", "挡住反作弊对战斗进程的读取，注入才不会被扫描到。默认开启",
@@ -219,7 +232,7 @@ class SettingsPage(ScrollPage):
         rd.addWidget(self.btn_drv_refresh)
         rd.addStretch(1)
         dcard.add_layout(rd)
-        self.root.addWidget(dcard)
+        sys_lay.addWidget(dcard)
 
         # ---------------- 4. 软件更新 & 诊断导出 & 常用目录
         ucard = Card("软件更新与诊断", "蓝奏云更新检查、脱敏日志导出与目录直达", glyph="\uE895")
@@ -257,8 +270,16 @@ class SettingsPage(ScrollPage):
             rd.addWidget(b)
         rd.addStretch(1)
         ucard.add_layout(rd)
-        self.root.addWidget(ucard)
+        sys_lay.addWidget(ucard)
+        sys_lay.addStretch(1)
 
+        self.tabs.addTab(tab_env, "环境体检与代理基线")
+        self.tabs.addTab(tab_sys, "进程、驱动与软件更新")
+        self.root.addWidget(self.tabs, 1)
+
+        feedback = dim("反馈 QQ 群  193808764", small=True)
+        feedback.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.root.addWidget(feedback)
         self.root.addStretch(1)
 
     def on_show(self):
@@ -474,8 +495,12 @@ class SettingsPage(ScrollPage):
 
     def apply_update_info(self, info):
         self._latest_info = info
-        if info and info.get("has_update"):
+        if not isinstance(info, dict) or not info.get("ok"):
+            self.badge_upd.set_state("检查失败", "warn")
+        elif info.get("has_update"):
             self.badge_upd.set_state("有新版 v%s" % (info.get("latest") or ""), "warn")
+        else:
+            self.badge_upd.set_state("已是最新", "ok")
 
     def _check_update(self):
         self.lb_upd_msg.setText("正在检查蓝奏云更新…")

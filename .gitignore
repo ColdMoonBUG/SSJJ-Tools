@@ -6,7 +6,7 @@ _local/
 _trash/
 _analysis/
 dist-streamer-experiment/
-build/
+/build/
 _trash/
 _backups/
 release/
@@ -42,6 +42,8 @@ risk/proxy/payload_dll.h
 *.pid
 cover_failed.json
 _*.py
+!**/*__init__.py
+!**/*__main__.py
 !protocol_client/__init__.py
 !protocol_client/__main__.py
 _*.dll
@@ -106,4 +108,13 @@ installer/__pycache__/
 risk/harden/obj/
 risk/harden/bin/
 risk/harden/*.pdb
+
+# ---- 运行期同步生成的缓存数据（源码以根目录 weapon_catalog.json 为唯一真源） ----
+data/skin_sync_state.json
+data/skin_catalog_live.json
+data/skin_models.json
+data/skin_sources.json
+data/weapon_catalog.json
+data/weapon_assets.json
+toolbox/weapon_catalog.json
 

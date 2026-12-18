@@ -47,17 +47,20 @@ class CategoryDialog(QDialog):
 class ResourcesPage(ScrollPage):
     TITLE = "资源库"
 
-    def __init__(self, app):
+    def __init__(self, app, embedded: bool = False):
         super().__init__(app)
         self._busy = False
         self._refreshing = False
 
-        self.root.addWidget(page_header(
-            "资源库（可选 · 默认关闭）",
-            "换肤用不到这里。本地缓存与加速全部默认关，只有你手动开启才会走；开着会占不少磁盘，对换肤没有任何帮助。"))
+        if embedded:
+            self.root.setContentsMargins(0, 6, 0, 12)
+        else:
+            back = QPushButton("返回加速与资源")
+            back.clicked.connect(lambda: self.app.goto("accel"))
+            self.root.addWidget(page_header(
+                self.TITLE, "选择缓存目录，查看大厅资源覆盖率，或下载战斗资源。", extra=back))
 
-        top = QHBoxLayout()
-        top.setSpacing(14)
+        top = self.responsive_columns(1000)
 
         lobby = Card("大厅资源", "客户端真实请求过的资源，本地已有多少", glyph="\uE896")
         grid = QGridLayout()

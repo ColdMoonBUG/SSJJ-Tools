@@ -1,37 +1,29 @@
 # -*- coding: utf-8 -*-
+"""企业级桌面工具箱主窗口壳层：左侧分组导航栏 + 顶部健康状态栏 + 页面内容区 + 底部状态栏。"""
+from __future__ import annotations
+
 import threading
 import time
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,
+from PySide6.QtGui import (QColor, QIcon, QLinearGradient, QPainter, QPalette,
                            QPen, QPixmap)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame,
-                               QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
-                               QPushButton, QSizeGrip, QStackedWidget, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout,
+                               QLabel, QPushButton, QScrollArea, QStackedWidget,
+                               QVBoxLayout, QWidget)
 
 import backend
-from ui.pages.accel import AccelPage
-from ui.pages.dashboard import DashboardPage
-from ui.pages.fps import FpsPage
-from ui.pages.resources import ResourcesPage
-from ui.pages.settings import SettingsPage
-from ui.pages.skins import SkinsPage
-from ui.pages.streamer import StreamerPage
-from ui.theme import ACCENT
-from ui.widgets import glyph_icon, icon_badge
+from features.registry import default_registry
+from ui.widgets import Badge, glyph_pixmap
 
-# 全新模块化导航：快速启动 / 外观与换肤 / 直播与净化 / 帧率与画质 / 加速与资源 / 系统维护
-NAV = [("快速启动", "dashboard", "\uE768"),
-       ("外观与换肤", "skins", "\uE790"),
-       ("直播与净化", "streamer", "\uE714"),
-       ("帧率与画质", "fps", "\uE7FC"),
-       ("加速与资源", "accel", "\uE896"),
-       ("系统维护", "tools", "\uE713")]
+NAV = tuple(
+    (spec.title, spec.short_title, spec.key, spec.glyph)
+    for spec in default_registry().nav_specs()
+)
 
 
 def _draw_logo_pixmap(size=64):
-    """绘制极简战术准星 Logo（高清 2x）。"""
+    """绘制企业级战术准星 Logo（2x 高清矢量）。"""
     dpr = 2.0
     pm = QPixmap(int(size * dpr), int(size * dpr))
     pm.setDevicePixelRatio(dpr)
@@ -40,25 +32,16 @@ def _draw_logo_pixmap(size=64):
     p.setRenderHint(QPainter.Antialiasing)
 
     grad = QLinearGradient(0, 0, size, size)
-    grad.setColorAt(0.0, QColor("#0ea5e9"))
-    grad.setColorAt(0.55, QColor("#3b82f6"))
-    grad.setColorAt(1.0, QColor("#6366f1"))
+    grad.setColorAt(0.0, QColor("#149B9E"))
+    grad.setColorAt(1.0, QColor("#0B2E36"))
     p.setBrush(grad)
     p.setPen(Qt.NoPen)
     r = size * 0.24
     p.drawRoundedRect(QRectF(0, 0, size, size), r, r)
 
-    # 顶部柔和反光
-    top_hl = QLinearGradient(0, 0, 0, size * 0.55)
-    top_hl.setColorAt(0.0, QColor(255, 255, 255, 55))
-    top_hl.setColorAt(1.0, QColor(255, 255, 255, 0))
-    p.setBrush(top_hl)
-    p.drawRoundedRect(QRectF(1, 1, size - 2, size * 0.5), r, r)
-
-    # 战术准星几何
     cx, cy = size / 2.0, size / 2.0
     ring_r = size * 0.26
-    pen = QPen(QColor("#ffffff"))
+    pen = QPen(QColor("#FFFFFF"))
     pen.setWidthF(max(1.6, size * 0.068))
     pen.setCapStyle(Qt.RoundCap)
     p.setPen(pen)
@@ -72,79 +55,38 @@ def _draw_logo_pixmap(size=64):
     p.drawLine(QPointF(cx - tick_out, cy), QPointF(cx - tick_in, cy))
     p.drawLine(QPointF(cx + tick_in, cy), QPointF(cx + tick_out, cy))
 
-    # 中心亮核
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#e0f2fe"))
+    p.setBrush(QColor("#99F6E4"))
     core_r = max(1.6, size * 0.065)
     p.drawEllipse(QPointF(cx, cy), core_r, core_r)
     p.end()
     return pm
 
 
-class NavButton(QPushButton):
-    def __init__(self, label, code, parent=None):
+class SideNavButton(QPushButton):
+    def __init__(self, label: str, code: str, description: str = "", parent=None):
         super().__init__("  " + label, parent)
-        self.setObjectName("Nav")
+        self.setObjectName("SideNav")
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(42)
-        self.setIconSize(QSize(17, 17))
-        self._on = glyph_icon(code, "#38bdf8", 17)
-        self._off = glyph_icon(code, "#7c8da6", 17)
-        self.setIcon(self._off)
-        self.toggled.connect(lambda on: self.setIcon(self._on if on else self._off))
+        self.setMinimumHeight(36)
+        self.setIconSize(QSize(16, 16))
         self.setAccessibleName(label)
+        self.setToolTip(description or label)
+        self._code = code
+        self._update_icon()
 
+    def _update_icon(self):
+        palette = QApplication.palette()
+        icon = QIcon()
+        for state, role in ((QIcon.Off, QPalette.PlaceholderText), (QIcon.On, QPalette.Link)):
+            icon.addPixmap(glyph_pixmap(self._code, palette.color(role), 16), QIcon.Normal, state)
+        self.setIcon(icon)
 
-class TitleBar(QWidget):
-    def __init__(self, window):
-        super().__init__()
-        self.setObjectName("TitleBar")
-        self.setFixedHeight(50)
-        self._win = window
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 0, 12, 0)
-        lay.setSpacing(10)
-
-        mark = QLabel()
-        mark.setPixmap(_draw_logo_pixmap(26))
-        mark.setFixedSize(26, 26)
-        lay.addWidget(mark)
-
-        title = QLabel("生死狙击工具箱")
-        title.setObjectName("AppTitle")
-        lay.addWidget(title)
-
-        ver = QLabel("v" + backend.app_version())
-        ver.setObjectName("VersionTag")
-        ver.setFixedHeight(22)
-        lay.addWidget(ver, 0, Qt.AlignVCenter)
-        lay.addStretch(1)
-
-        win_font = QFont("Segoe MDL2 Assets")
-        win_font.setPixelSize(10)
-        for glyph, tip, slot, name in (
-                ("\uE921", "最小化", self._win.showMinimized, "WinBtn"),
-                ("\uE922", "最大化", self._win.toggle_max, "WinBtn"),
-                ("\uE8BB", "关闭", self._win.close, "WinClose")):
-            b = QPushButton(glyph)
-            b.setObjectName(name)
-            b.setFont(win_font)
-            b.setToolTip(tip)
-            b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(slot)
-            lay.addWidget(b)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and not self._win.is_max:
-            wh = self.window().windowHandle()
-            if wh:
-                wh.startSystemMove()
-
-    def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self._win.toggle_max()
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.PaletteChange and hasattr(self, "_code"):
+            self._update_icon()
 
 
 class MainWindow(QWidget):
@@ -152,158 +94,213 @@ class MainWindow(QWidget):
         super().__init__()
         self.setWindowTitle("生死狙击工具箱")
         self.setWindowIcon(QIcon(_draw_logo_pixmap(64)))
-        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.resize(1280, 820)
-        self.setMinimumSize(1080, 720)
-        self.is_max = False
-        self._normal_geo = None
+        self.setObjectName("Shell")
+        self.setMinimumSize(960, 620)
+        available = self.screen().availableGeometry()
+        self.resize(min(1260, available.width() - 32), min(820, available.height() - 60))
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
-        outer.setSpacing(0)
-        self._outer = outer
+        self.registry = default_registry()
 
-        self.shell = QFrame()
-        self.shell.setObjectName("Shell")
-        self._shadow = QGraphicsDropShadowEffect(self)
-        self._shadow.setBlurRadius(46)
-        self._shadow.setOffset(0, 12)
-        self._shadow.setColor(QColor(0, 0, 0, 190))
-        self.shell.setGraphicsEffect(self._shadow)
-        outer.addWidget(self.shell)
-        self.shell.installEventFilter(self)
+        shell = QHBoxLayout(self)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
 
-        sh = QVBoxLayout(self.shell)
-        sh.setContentsMargins(0, 0, 0, 0)
-        sh.setSpacing(0)
-        sh.addWidget(TitleBar(self))
+        # ============================================================== 左侧导航栏
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(224)
+        side_lay = QVBoxLayout(sidebar)
+        side_lay.setContentsMargins(12, 14, 12, 12)
+        side_lay.setSpacing(6)
 
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        sh.addLayout(body, 1)
+        # 品牌头
+        brand = QHBoxLayout()
+        brand.setContentsMargins(6, 2, 4, 8)
+        brand.setSpacing(9)
+        mark = QLabel()
+        mark.setPixmap(_draw_logo_pixmap(28))
+        brand.addWidget(mark)
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+        title = QLabel("生死狙击工具箱")
+        title.setObjectName("AppTitle")
+        title_col.addWidget(title)
+        ver_row = QHBoxLayout()
+        ver_row.setContentsMargins(0, 0, 0, 0)
+        ver_row.setSpacing(6)
+        version = QLabel("v" + backend.app_version().lstrip("vV"))
+        version.setObjectName("VersionTag")
+        ver_row.addWidget(version)
+        ver_row.addStretch(1)
+        title_col.addLayout(ver_row)
+        brand.addLayout(title_col, 1)
+        side_lay.addLayout(brand)
 
-        # ---------------- 侧边栏
-        side = QWidget()
-        side.setObjectName("Sidebar")
-        side.setFixedWidth(220)
-        sl = QVBoxLayout(side)
-        sl.setContentsMargins(14, 18, 14, 16)
-        sl.setSpacing(5)
-
-        sec = QLabel("功 能 导 航")
-        sec.setObjectName("SideSection")
-        sl.addWidget(sec)
-        sl.addSpacing(4)
+        # 分组导航滚动区
+        nav_scroll = QScrollArea()
+        nav_scroll.setWidgetResizable(True)
+        nav_scroll.setFrameShape(QFrame.NoFrame)
+        nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        nav_host = QWidget()
+        nav_host.setObjectName("PageBody")
+        nav_col = QVBoxLayout(nav_host)
+        nav_col.setContentsMargins(0, 2, 0, 6)
+        nav_col.setSpacing(2)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
-        self.nav_buttons = {}
-        for label, key, code in NAV:
-            b = NavButton(label, code)
-            b.clicked.connect(lambda _=False, k=key: self.goto(k))
-            self.nav_group.addButton(b)
-            self.nav_buttons[key] = b
-            sl.addWidget(b)
+        self.nav_buttons: dict[str, SideNavButton] = {}
+        for group_name, specs in self.registry.nav_groups():
+            sec = QLabel(group_name)
+            sec.setObjectName("NavSection")
+            nav_col.addWidget(sec)
+            for spec in specs:
+                btn = SideNavButton(spec.title, spec.glyph, spec.description)
+                btn.clicked.connect(lambda _=False, k=spec.key: self.goto(k))
+                self.nav_group.addButton(btn)
+                self.nav_buttons[spec.key] = btn
+                nav_col.addWidget(btn)
+        nav_col.addStretch(1)
+        nav_scroll.setWidget(nav_host)
+        side_lay.addWidget(nav_scroll, 1)
 
-        sl.addStretch(1)
+        # 侧栏底部主题与快捷维护
+        side_div = QFrame()
+        side_div.setObjectName("HLine")
+        side_div.setFixedHeight(1)
+        side_lay.addWidget(side_div)
 
-        card = QFrame()
-        card.setObjectName("SideCard")
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(14, 13, 14, 13)
-        cl.setSpacing(8)
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        head.addWidget(icon_badge("\uE9D9", ACCENT, 24, 12))
-        t = QLabel("本地加速状态")
-        t.setObjectName("SideTitle")
-        head.addWidget(t)
-        head.addStretch(1)
-        cl.addLayout(head)
+        foot = QHBoxLayout()
+        foot.setContentsMargins(2, 6, 2, 0)
+        foot.setSpacing(6)
+        self.btn_theme = None
+        try:
+            from ui import theme as _theme
+            _ov = _theme.get_scheme_override()
+            if not _ov:
+                _hints = QApplication.instance().styleHints() if QApplication.instance() else None
+                _ov = (
+                    "dark"
+                    if (_hints is not None and _hints.colorScheme() == Qt.ColorScheme.Dark)
+                    else "light"
+                )
+            self.btn_theme = QPushButton("切换亮色" if _ov == "dark" else "切换暗色")
+            self.btn_theme.setObjectName("Chip")
+            self.btn_theme.setToolTip("切换亮色/暗色主题")
+            self.btn_theme.clicked.connect(self._toggle_theme)
+            foot.addWidget(self.btn_theme, 1)
+        except Exception:
+            self.btn_theme = None
+        side_lay.addLayout(foot)
+        shell.addWidget(sidebar)
 
+        # ============================================================== 右侧工作区
+        right = QWidget()
+        body = QVBoxLayout(right)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        # 顶部上下文 + 实时健康状态栏
+        topbar = QFrame()
+        topbar.setObjectName("TopBar")
+        topbar.setFixedHeight(50)
+        top = QHBoxLayout(topbar)
+        top.setContentsMargins(22, 0, 22, 0)
+        top.setSpacing(10)
+        self.lb_page_cat = QLabel("工作台")
+        self.lb_page_cat.setObjectName("TopCategory")
+        self.lb_page_cat.setAlignment(Qt.AlignCenter)
+        from PySide6.QtWidgets import QSizePolicy
+        self.lb_page_cat.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.lb_page_title = QLabel("仪表盘与启动")
+        self.lb_page_title.setObjectName("TopPageTitle")
+        top.addWidget(self.lb_page_cat, 0, Qt.AlignVCenter)
+        top.addWidget(self.lb_page_title, 0, Qt.AlignVCenter)
+        top.addStretch(1)
+
+        self.badge_admin_top = Badge("权限检查中")
         self.svc_dot = QLabel("\u25cf")
         self.svc_dot.setObjectName("Dot")
-        self.lb_svc = QLabel("检查中…")
+        self.lb_svc = QLabel("加速：检查中")
         self.lb_svc.setObjectName("SideSub")
-        r1 = QHBoxLayout()
-        r1.setSpacing(6)
-        r1.addWidget(self.svc_dot)
-        r1.addWidget(self.lb_svc, 1)
-        cl.addLayout(r1)
-
-        self.lb_admin = QLabel("权限：检查中")
-        self.lb_admin.setObjectName("SideSub")
-        self.lb_admin.setWordWrap(True)
-        cl.addWidget(self.lb_admin)
-
+        divider = QFrame()
+        divider.setObjectName("StatusDivider")
+        divider.setFixedSize(1, 14)
         self.lb_hosts = QLabel("hosts：检查中")
         self.lb_hosts.setObjectName("SideSub")
-        self.lb_hosts.setWordWrap(True)
-        cl.addWidget(self.lb_hosts)
-        sl.addWidget(card)
+        divider2 = QFrame()
+        divider2.setObjectName("StatusDivider")
+        divider2.setFixedSize(1, 14)
+        self.lb_bridge_top = QLabel("514桥：未启动")
+        self.lb_bridge_top.setObjectName("SideSub")
 
-        sl.addSpacing(6)
-        foot = QLabel("BUG反馈QQ群：193808764")
-        foot.setObjectName("DimSmall")
-        foot.setAlignment(Qt.AlignCenter)
-        foot.setWordWrap(True)
-        foot.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        sl.addWidget(foot)
-        body.addWidget(side)
+        for w in (
+            self.badge_admin_top,
+            self.svc_dot,
+            self.lb_svc,
+            divider,
+            self.lb_hosts,
+            divider2,
+            self.lb_bridge_top,
+        ):
+            top.addWidget(w)
+        body.addWidget(topbar)
 
-        # ---------------- 内容区
-        content = QWidget()
-        cl2 = QVBoxLayout(content)
-        cl2.setContentsMargins(0, 0, 0, 0)
-        cl2.setSpacing(0)
+        # 页面栈（由 FeatureRegistry 统一装配；res 路由自动复用 accel 的资源库选项卡）
         self.stack = QStackedWidget()
-        self.pages = {
-            "dashboard": DashboardPage(self),
-            "skins": SkinsPage(self),
-            "streamer": StreamerPage(self),
-            "fps": FpsPage(self),
-            "accel": AccelPage(self),
-            "res": ResourcesPage(self),
-            "tools": SettingsPage(self),
-        }
-        for _key, _page in self.pages.items():
-            self.stack.addWidget(_page)
-        cl2.addWidget(self.stack, 1)
+        self.stack.setObjectName("Pages")
+        self.pages = {}
+        for spec in self.registry.all_specs():
+            if spec.key == "res" and "accel" in self.pages and hasattr(self.pages["accel"], "resources_page"):
+                self.pages["res"] = self.pages["accel"].resources_page
+                continue
+            page = spec.create_page(self)
+            self.pages[spec.key] = page
+            self.stack.addWidget(page)
+        body.addWidget(self.stack, 1)
 
-        # 底部轻提示条（Toast）
+        # 轻提示条（Toast）
         self._toast = QLabel("")
         self._toast.setObjectName("ToastBar")
-        self._toast.setStyleSheet(
-            "QLabel#ToastBar { background: rgba(14, 165, 233, 0.16); color: #e0f2fe; "
-            "border-top: 1px solid rgba(56, 189, 248, 0.35); padding: 7px 16px; font-weight: 600; }"
-        )
         self._toast.hide()
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._toast.hide)
-        cl2.addWidget(self._toast)
-        body.addWidget(content, 1)
+        body.addWidget(self._toast)
 
-        self.grip = QSizeGrip(self.shell)
-        self.grip.setFixedSize(16, 16)
-        self.grip.raise_()
+        # 底部企业级状态栏
+        status_bar = QFrame()
+        status_bar.setObjectName("StatusBar")
+        status_bar.setFixedHeight(28)
+        sbl = QHBoxLayout(status_bar)
+        sbl.setContentsMargins(18, 0, 18, 0)
+        sbl.setSpacing(12)
+        self.lb_footer_left = QLabel("生死狙击工具箱 v%s · 模块化架构就绪" % backend.app_version().lstrip("vV"))
+        self.lb_footer_left.setObjectName("DimSmall")
+        self.lb_footer_right = QLabel("数据目录：%s" % str(backend.DATA))
+        self.lb_footer_right.setObjectName("DimSmall")
+        sbl.addWidget(self.lb_footer_left)
+        sbl.addStretch(1)
+        sbl.addWidget(self.lb_footer_right)
+        body.addWidget(status_bar)
+
+        shell.addWidget(right, 1)
 
         self._current = None
         self._workers = []
         self.goto("dashboard")
 
+        QTimer.singleShot(2500, self._auto_skin_sync)
         self.timer = QTimer(self)
         self.timer.setInterval(4000)
         self.timer.timeout.connect(self._poll)
         self.timer.start()
         self._poll()
-        # 启动后自动恢复上次开启的加速服务、风险注入守护与武器皮肤配置
         QTimer.singleShot(300, self._auto_restore)
-        # 启动后延迟 1.5s 检查蓝奏云目录（不阻塞启动）
         QTimer.singleShot(1500, self._auto_check_update)
 
+    # ------------------------------------------------------------ 后台启动任务
     def _auto_check_update(self):
         def job(_w):
             return backend.check_update()
@@ -318,8 +315,7 @@ class MainWindow(QWidget):
             latest = info.get("latest") or info.get("tag") or "新版本"
             box = QMessageBox(self)
             box.setWindowTitle("发现新版本 v%s" % latest)
-            box.setText("蓝奏云已有 v%s（当前 v%s）。是否打开更新？"
-                        % (latest, backend.app_version()))
+            box.setText("蓝奏云已有 v%s（当前 v%s）。是否打开更新？" % (latest, backend.app_version()))
             open_button = box.addButton("打开更新", QMessageBox.AcceptRole)
             box.addButton("稍后", QMessageBox.RejectRole)
             box.setDefaultButton(open_button)
@@ -329,7 +325,7 @@ class MainWindow(QWidget):
                 if tools_page and hasattr(tools_page, "_open_update"):
                     tools_page._open_update()
 
-        self.run(job, on_done=done)
+        self.run(job, on_done=done, quiet=True)
 
     def _auto_restore(self):
         def job(_w):
@@ -344,55 +340,84 @@ class MainWindow(QWidget):
                 except Exception:
                     pass
 
-        self.run(job, on_done=done)
+        self.run(job, on_done=done, quiet=True)
 
-    # ------------------------------------------------------------ 窗口
-    def toggle_max(self):
-        if not self.is_max:
-            self._normal_geo = self.geometry()
-            self.is_max = True
-            self._outer.setContentsMargins(0, 0, 0, 0)
-            self.shell.setProperty("max", "1")
-            self.shell.style().unpolish(self.shell)
-            self.shell.style().polish(self.shell)
-            self._shadow.setEnabled(False)
-            self.grip.hide()
-            self.setGeometry(self.screen().availableGeometry())
-        else:
-            self.is_max = False
-            self._outer.setContentsMargins(12, 12, 12, 12)
-            self.shell.setProperty("max", "0")
-            self.shell.style().unpolish(self.shell)
-            self.shell.style().polish(self.shell)
-            self._shadow.setEnabled(True)
-            self.grip.show()
-            if self._normal_geo:
-                self.setGeometry(self._normal_geo)
+    # ------------------------------------------------------------ 主题与导航
+    def _toggle_theme(self):
+        from ui import theme
+        cur = theme.get_scheme_override()
+        if not cur:
+            cur = (
+                "dark"
+                if QApplication.instance().styleHints().colorScheme() == Qt.ColorScheme.Dark
+                else "light"
+            )
+        nxt = "light" if cur == "dark" else "dark"
+        theme.set_scheme_override(nxt)
+        theme.apply_theme(QApplication.instance())
+        if getattr(self, "btn_theme", None) is not None:
+            self.btn_theme.setText("切换亮色" if nxt == "dark" else "切换暗色")
 
-    def eventFilter(self, obj, ev):
-        if obj is self.shell and ev.type() == QEvent.Resize:
-            self.grip.move(max(0, self.shell.width() - 18),
-                           max(0, self.shell.height() - 18))
-            self.grip.raise_()
-        return super().eventFilter(obj, ev)
-
-    # ------------------------------------------------------------ 导航
-    def goto(self, key):
+    def goto(self, key: str):
         if key not in self.pages:
             return
-        page = self.pages[key]
-        _btn = self.nav_buttons.get(key)
-        if self._current == key:
-            if _btn:
-                _btn.setChecked(True)
+        # res 已融合为 accel 内的「资源库」选项卡，保留 goto("res") 100% 兼容
+        if key == "res" and "accel" in self.pages and hasattr(self.pages["accel"], "show_resources_tab"):
+            self._switch_to("accel")
+            self.pages["accel"].show_resources_tab()
             return
-        if self._current is not None:
-            self.pages[self._current].on_hide()
+        self._switch_to(key)
+
+    def _switch_to(self, key: str):
+        page = self.pages[key]
+        nav_key = self.registry.nav_target_key(key)
+        btn = self.nav_buttons.get(nav_key)
+        spec = self.registry.get(key)
+        if spec is not None:
+            self.lb_page_cat.setText(spec.category)
+            self.lb_page_title.setText(spec.title)
+        if self._current == key:
+            if btn:
+                btn.setChecked(True)
+            return
+        if self._current is not None and self._current in self.pages:
+            try:
+                self.pages[self._current].on_hide()
+            except Exception:
+                pass
         self._current = key
-        if _btn:
-            _btn.setChecked(True)
+        if btn:
+            btn.setChecked(True)
         self.stack.setCurrentWidget(page)
         page.on_show()
+
+    def _auto_skin_sync(self):
+        def job(_w):
+            return backend.skin_sync_auto()
+
+        def done(res):
+            if not isinstance(res, dict) or res.get("error"):
+                return
+            try:
+                page = self.pages.get("skins")
+                if page is not None:
+                    page.refresh()
+            except Exception:
+                pass
+            if res.get("skipped") == "unchanged":
+                return
+            if res.get("weapons") or res.get("skins"):
+                self.notify(
+                    "皮肤表已自动同步（%s）：武器 %s / 皮肤 %s"
+                    % (res.get("channel_label") or res.get("source"), res.get("weapons"), res.get("skins"))
+                )
+            else:
+                self.notify(
+                    "皮肤表已自动同步：来源 %s · 新增 %s · 模型 %s"
+                    % (res.get("source"), res.get("added"), res.get("models"))
+                )
+
+        self.run(job, on_done=done, quiet=True)
 
     def notify(self, text):
         msg = str(text or "").strip()
@@ -400,36 +425,55 @@ class MainWindow(QWidget):
             return
         self._toast.setText(msg)
         self._toast.show()
-        self._toast_timer.start(3500)
+        self._toast_timer.start(3800)
 
-    # ------------------------------------------------------------ 全局状态
+    # ------------------------------------------------------------ 全局健康状态轮询
     def _poll(self):
         if getattr(self, "_polling", False):
             return
         self._polling = True
 
         def job(_w):
-            return {"running": backend.accel_running(timeout=0.3),
-                    "admin": backend.is_admin(),
-                    "hosts": backend.hosts_marked()}
+            bridge_state = "未启动"
+            try:
+                from features.adventure import get_service
+                bb = get_service().bridge
+                if bb is not None and bb.listening:
+                    bridge_state = "已连接 %d" % bb.connected if bb.connected else "监听中"
+            except Exception:
+                pass
+            return {
+                "running": backend.accel_running(timeout=0.3),
+                "admin": backend.is_admin(),
+                "hosts": backend.hosts_marked(),
+                "bridge": bridge_state,
+            }
 
         def done(d):
             self._polling = False
             if not d:
                 return
-            running = d["running"]
-            self.svc_dot.setProperty("state", "ok" if running else "bad")
+            running = bool(d["running"])
+            self.badge_admin_top.set_state(
+                "管理员模式" if d["admin"] else "普通权限",
+                "ok" if d["admin"] else "warn",
+            )
+            self.svc_dot.setProperty("state", "ok" if running else "")
             self.svc_dot.style().unpolish(self.svc_dot)
             self.svc_dot.style().polish(self.svc_dot)
-            self.lb_svc.setText("运行中 · 80/443" if running else "未运行")
-            self.lb_admin.setText("管理员模式" if d["admin"] else "普通权限（写 hosts 会失败）")
-            self.lb_hosts.setText("hosts 已指向本机" if d["hosts"] else "hosts 未写入")
+            self.lb_svc.setText("加速：运行中" if running else "加速：未运行")
+            self.lb_hosts.setText("hosts：已接管" if d["hosts"] else "hosts：官方直连")
+            self.lb_bridge_top.setText("514桥：%s" % d.get("bridge", "未启动"))
 
         self.run(job, on_done=done, quiet=True)
 
-    def run(self, fn, on_done=None, quiet=False):
+    def run(self, fn, on_done=None, on_error=None, quiet=False):
         from ui.widgets import Worker
         w = Worker(fn, self, quiet=quiet)
+        if on_error is not None:
+            w.error.connect(on_error)
+        elif not quiet:
+            w.error.connect(lambda exc: self.notify("后台任务失败：%s" % exc))
         if on_done is not None:
             w.done.connect(on_done)
 
@@ -445,13 +489,8 @@ class MainWindow(QWidget):
         w.start()
         return w
 
-    # ------------------------------------------------------------------ 退出
+    # ------------------------------------------------------------ 优雅退出
     def closeEvent(self, ev):
-        """点右上角关闭 = 关软件 + 停掉所有后台（守护线程、加速守护、hosts）。
-
-        收尾放到后台线程跑（停守护要 join、加速要等 0.4s、还可能扫一遍残留进程），
-        窗口先藏起来，收完再真退；12 秒还没收完就强制退，绝不把窗口留在那儿骗人。
-        """
         if getattr(self, "_closing", False):
             ev.accept()
             return
@@ -463,9 +502,6 @@ class MainWindow(QWidget):
         self._closing = True
         self._shutdown_done = False
         self._shutdown_t0 = time.time()
-        # hide() 之后 Qt 默认会立刻 quit（last window closed）→ aboutToQuit 的
-        # 1.5 秒硬退看门人会在 shutdown_all 还没跑完时 os._exit，收尾被截断。
-        # 这里先关掉「最后一个窗口关闭即退出」，收尾由 _poll_shutdown 决定。
         try:
             _app = QApplication.instance()
             if _app is not None:
@@ -506,12 +542,6 @@ class MainWindow(QWidget):
 
     def _poll_shutdown(self):
         if self._shutdown_done or (time.time() - self._shutdown_t0) > 12.0:
-            if not self._shutdown_done:
-                try:
-                    import diagnostics
-                    diagnostics.record("后台收尾超时，准备退出")
-                except Exception:
-                    pass
             try:
                 self._close_timer.stop()
             except Exception:

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,10 +25,15 @@ def export_diagnostics(destination):
     import diagnostics
     return diagnostics.export(destination)
 
+if not getattr(sys, "frozen", False):
+    _eng = str(Path(__file__).resolve().parents[1] / "services" / "engine")
+    if _eng not in sys.path:
+        sys.path.insert(0, _eng)
+
 import ssjj_paths as P
 import local_cdn as C
 import swf_fps
-import core
+import cdn_assets as core
 import preload_location
 import ssjj_boost
 import exhaustive_fetch as EF
@@ -1104,6 +1110,14 @@ def shutdown_all(emit=None):
             except Exception:
                 pass
 
+    # 统一停止通过 core.lifecycle 注册的后台服务（含 514 冒险桥等）
+    try:
+        from core import lifecycle as _lifecycle
+        for _svc_name, _svc_ok, _svc_msg in _lifecycle.stop_all():
+            note("生命周期停止 %s: %s (%s)" % (_svc_name, "ok" if _svc_ok else "fail", _svc_msg))
+    except Exception as e:
+        note("停止生命周期服务失败：%r" % (e,))
+
     # 先停掉代理防篡改巡检线程，防止与退出卸载阶段发生竞态回写
     try:
         _risk_mod("proxy_sync").stop_watcher()
@@ -1443,6 +1457,88 @@ def quick_login_launch(username, password, server_name, with_accel=True, emit=No
     return QL.launch_official(emit=emit)
 
 
+def quick_login_open_lobby(username, password, sid=5, emit=None):
+    """跳过官方启动器/微端，直接用默认浏览器打开大厅页面。
+
+    与 `quick_login_launch` 的区别：后者启动 WDlauncher.exe（官方外壳，
+    还要在游戏窗口里登录选区）；本函数拿一次性免登 URL 直接开大厅页面，
+    是「双击就能看到大厅」的路径。
+    """
+    import quick_login as QL
+    return QL.open_lobby_direct(username, password, int(sid or 5), emit=emit)
+
+
+# ---------------------------------------------------------------- 共享大厅会话
+# 4399 是单点登录：同一账号开第二个会话会把第一个踢下线。所以「进大厅」和
+# 「密码房爆破」必须共用同一条会话，否则用户一开爆破就会把自己挤掉线。
+_LOBBY_LOCK = threading.Lock()
+_LOBBY_CACHE: dict = {"key": None, "sess": None}
+
+
+def _lobby_alive(sess) -> bool:
+    try:
+        return sess is not None and sess.main is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _lobby_heartbeat(sess) -> None:
+    """后台心跳，避免共享会话被服务端超时断开。"""
+    ev = threading.Event()
+    while True:
+        if ev.wait(20.0):
+            return
+        if _LOBBY_CACHE.get("sess") is not sess:
+            return
+        try:
+            sess.send_heartbeat()
+        except Exception:  # noqa: BLE001
+            return
+
+
+def get_lobby_session(username, password, sid=5, server_name="联通二区", force=False):
+    """取共享大厅会话：同账号复用，失效才重新登录。
+
+    这是「一个账号同时支持进大厅和爆破」的关键——两边拿到的是同一个
+    LobbySession，不会互相顶掉。
+    """
+    from protocol_client.session import (LobbySession, fetch_lobby_page,
+                                         load_cached_endpoints)
+    key = (str(username), int(sid))
+    with _LOBBY_LOCK:
+        sess = _LOBBY_CACHE.get("sess")
+        if not force and _LOBBY_CACHE.get("key") == key and _lobby_alive(sess):
+            return sess
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _LOBBY_CACHE["sess"] = None
+        page = fetch_lobby_page(str(username), str(password), int(sid))
+        sess = LobbySession(page, server_name=server_name,
+                            endpoints_hint=load_cached_endpoints())
+        sess.connect()
+        _LOBBY_CACHE["key"] = key
+        _LOBBY_CACHE["sess"] = sess
+        threading.Thread(target=_lobby_heartbeat, args=(sess,),
+                         name="ssjj-lobby-heartbeat", daemon=True).start()
+        return sess
+
+
+def close_lobby_session() -> None:
+    """关闭共享会话（退出工具箱时调用）。"""
+    with _LOBBY_LOCK:
+        sess = _LOBBY_CACHE.get("sess")
+        _LOBBY_CACHE["sess"] = None
+        _LOBBY_CACHE["key"] = None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def launch_local_client(*_args, **_kwargs):
     """Compatibility shim for old callers; the independent lobby is retired."""
     return False, "本地客户端已停用，请使用官方客户端"
@@ -1571,6 +1667,36 @@ def visual_cleanse_set(key, enabled):
     return visual_cleanse.save_option(key, enabled)
 
 
+def crosshair_load_config():
+    import crosshair_mod
+    return crosshair_mod.load()
+
+
+def crosshair_save_config(cfg):
+    import crosshair_mod
+    return crosshair_mod.save(cfg)
+
+
+def crosshair_reset_config():
+    import crosshair_mod
+    return crosshair_mod.reset()
+
+
+def crosshair_apply_preset(preset_id, current=None):
+    import crosshair_mod
+    return crosshair_mod.apply_preset(preset_id, current=current)
+
+
+def crosshair_import_image(src_path, kind="main"):
+    import crosshair_mod
+    return crosshair_mod.import_image(src_path, kind=kind)
+
+
+def crosshair_clear_image(kind="main"):
+    import crosshair_mod
+    return crosshair_mod.clear_image(kind=kind)
+
+
 SETTINGS_PATH = Path(DATA) / "toolbox_settings.json"
 
 
@@ -1683,6 +1809,13 @@ def restore_on_startup():
         sr = skin_load_rules()
         if sr.get("enabled") and sr.get("rules"):
             logs.append("已自动加载 %d 条武器皮肤/建模替换规则" % len(sr["rules"]))
+    except Exception:
+        pass
+
+    try:
+        ch = crosshair_load_config()
+        if ch.get("enabled") or ch.get("scope_enabled"):
+            logs.append("已加载自定义准星配置（模式=%s）" % ch.get("mode", "cross"))
     except Exception:
         pass
 
@@ -2007,3 +2140,45 @@ def proxy_sync_now(emit=None):
 
 def proxy_remove_all(emit=None):
     return _risk_mod("proxy_sync").remove_all(emit=emit)
+
+# ---------------------------------------------------------------- 皮肤表自动同步
+def skin_sync_line():
+    """一行状态：皮肤表上次同步时间与来源。"""
+    try:
+        from protocol_client import skin_sync
+
+        return skin_sync.status_line()
+    except Exception as exc:  # noqa: BLE001
+        return "皮肤表：同步模块不可用（%s）" % exc
+
+
+def skin_sync_channel():
+    try:
+        from protocol_client import skin_sync
+        return skin_sync.get_channel()
+    except Exception:
+        return "s994"
+
+
+def skin_sync_set_channel(channel):
+    try:
+        from protocol_client import skin_sync
+        return skin_sync.set_channel(channel)
+    except Exception:
+        return "s994"
+
+
+def skin_sync_auto(force=False, channel=None):
+    """工具箱启动或手动点击时调用：优先从 4399 CDN (s994/s3) 实时解包 GameDataBin 同步最新武器与皮肤。"""
+    try:
+        from protocol_client import skin_sync
+
+        res = skin_sync.auto_refresh(force=force, channel=channel)
+        try:
+            import skin_swap
+            skin_swap.clear_catalog_cache()
+        except Exception:
+            pass
+        return res
+    except Exception as exc:  # noqa: BLE001
+        return {"error": repr(exc)}

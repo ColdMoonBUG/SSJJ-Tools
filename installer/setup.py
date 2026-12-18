@@ -36,9 +36,9 @@ PUBLISHER = "SSJJ Toolbox"
 TOOLBOX_EXE = "生死狙击工具箱.exe"
 HID_NAME = "hid.dll"
 
-# v1.2.26 确认稳定版基线
-CANON_MD5 = "4a45b283218558b1e752063adcc5827b"
-CANON_SIZE = 175616
+# v2.3.1 确认基线（含首帧即生效磨损度/武器染色盘 + RPK天神双阵营支持）
+CANON_MD5 = "2a82d6589eed4ef2f92c3e8f33b39288"
+CANON_SIZE = 186880
 
 INJECT_FILES = (
     "hid.dll",

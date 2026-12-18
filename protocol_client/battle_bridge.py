@@ -45,6 +45,12 @@ DEFAULT_GAME_START_JSON = json.dumps(
 )
 
 
+# 对局结束信号：服务器在 Stage-1(UnityProxy/199) 上发 func='GAME_CLOSE' 表示
+# 本场战斗结束（实测 elapsed≈119s = 变异战一局长度）。收到后必须结束会话，
+# 绝不能再重连 —— 服务端已关会话，重连必被拒，战斗端会卡在"断线重连"界面。
+GAME_CLOSE = threading.Event()
+
+
 def trace_protocol_event(event: str) -> None:
     """Record protocol state without account names, tickets, keys or payload bodies."""
     try:
@@ -495,6 +501,28 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
                 break
             frame = hdr + _recv_exact(sock, length)
             method, content = parse_battle_frame(frame)
+            # 心跳应答：method=330（len=3，空 body）是 Stage-1 的保活心跳，
+            # 每 ~60s 一次（实测 t=57s / t=117s）。**必须回**，否则第二次心跳后
+            # 约 2 秒服务器就发 GAME_CLOSE(res=false) 并断开 Stage-1 →
+            # 整场战斗被清理（这就是「约 108~119 秒固定断/卡在断线重连」的真因）。
+            if method == 330:
+                try:
+                    sock.sendall(battle_apc(330, b""))
+                    trace_protocol_event(
+                        f"stage1 330 heartbeat t={int((datetime.now() - started).total_seconds())}s → replied")
+                except OSError:
+                    pass
+                if os.environ.get("SSJJ_STAGE1_DUMP") == "1":
+                    trace_protocol_event(
+                        f"stage1 RAW t={int((datetime.now() - started).total_seconds())}s "
+                        f"method=330 len={length} body={content[:96].hex()}")
+                continue
+            # 全量取证（SSJJ_STAGE1_DUMP=1 时开启）：记录 Stage-1 收到的每一帧，
+            # 用来定位「服务器约 108~119s 发 GAME_CLOSE 前到底在等什么」。
+            if os.environ.get("SSJJ_STAGE1_DUMP") == "1":
+                trace_protocol_event(
+                    f"stage1 RAW t={int((datetime.now() - started).total_seconds())}s "
+                    f"method={method} len={length} body={content[:96].hex()}")
             if method == gameguard.METHOD_GAMEGUARD:
                 # 90 秒那一发 GameGuard 心跳：默认只取证，SSJJ_GG_MODE 决定要不要应答。
                 action = gameguard.handle(sock, content)
@@ -503,12 +531,26 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
             handled = handle_battle_proxy_frame(sock, frame, room_info, key)
             if method == 199:
                 func = next((f.value for f in decode_fields(content) if f.number == 3), b"")
-                known = func.decode("ascii", "ignore") if func in (
-                    b"getRoomInfo", b"getFriendlyFlag", b"LoginSucc",
-                    b"setBattleRaceType", b"getConfig") else "other"
-                trace_protocol_event(f"stage1 proxy={known} handled={handled}")
+                name = func.decode("ascii", "ignore") if isinstance(func, bytes) else str(func)
+                known = name if name in (
+                    "getRoomInfo", "getFriendlyFlag", "LoginSucc",
+                    "setBattleRaceType", "getConfig") else "other"
+                # 对局结束：服务器发 GAME_CLOSE，置事件让上层干净收尾（不重连）。
+                if name == "GAME_CLOSE":
+                    GAME_CLOSE.set()
+                    trace_protocol_event("stage1 GAME_CLOSE detected → 对局结束，停止重连")
+                    continue
+                # 未知请求必须原样记录名字：服务器发来后不应答就会断 Stage-1（会话锚），
+                # 导致整场战斗被清理（实测 30s/113~120s 固定断的真因）。
+                if known == "other":
+                    args = next((f.value for f in decode_fields(content) if f.number == 4), b"")
+                    trace_protocol_event(
+                        f"stage1 proxy=OTHER func={name!r} handled={handled} args={args[:120]!r}")
+                else:
+                    trace_protocol_event(f"stage1 proxy={known} handled={handled}")
             else:
-                trace_protocol_event(f"stage1 recv method={method}")
+                hexdump = content[:60].hex() if content else ""
+                trace_protocol_event(f"stage1 recv method={method} len={length} body={hexdump}")
     except (OSError, ConnectionError, ValueError) as exc:
         end_reason = "peer_closed" if isinstance(exc, ConnectionError) else type(exc).__name__
         trace_protocol_event(f"stage1 relay_error={type(exc).__name__}")

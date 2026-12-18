@@ -14,9 +14,10 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "toolbox"))
+ROOT = Path(__file__).resolve().parents[2]
+for _p in (ROOT, ROOT / "toolbox", ROOT / "services" / "engine"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from risk import proxy_sync
 from toolbox.updater import APP_VERSION
@@ -75,8 +76,8 @@ def main(argv=None) -> int:
     release_dir = ver_dir / "release"
     release_dir.mkdir(parents=True, exist_ok=True)
     dist_dir = inst_dir / "dist"
-    work_dir = inst_dir / "work_v2"
-    spec_dir = inst_dir / "spec_v2"
+    work_dir = ver_dir / "installer_work"
+    spec_dir = ver_dir / "installer_spec"
 
     cmd = [
         sys.executable, "-m", "PyInstaller",

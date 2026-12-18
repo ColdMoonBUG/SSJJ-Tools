@@ -106,56 +106,48 @@ class StreamerConfigTest(unittest.TestCase):
                 self.assertEqual(corrupted, defaults)
 
 
-class OneclickStreamerUiTest(unittest.TestCase):
-    def test_oneclick_page_contains_streamer_controls(self):
+class StreamerPageUiTest(unittest.TestCase):
+    def test_streamer_page_contains_streamer_controls_and_persists(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
-        from ui.pages.oneclick import OneclickPage
+        from ui.pages.streamer import StreamerPage
 
         app = QApplication.instance() or QApplication([])
 
         class _DummyApp:
             def run(self, fn, on_done=None, quiet=False):
+                res = fn(None)
+                if on_done is not None:
+                    on_done(res)
                 return None
+
+            def notify(self, _msg):
+                pass
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch.dict(os.environ, {"LOCALAPPDATA": tmpdir}):
-                dummy = _DummyApp()
-                with patch.object(OneclickPage, "refresh", return_value=None), \
-                     patch.object(OneclickPage, "_load_profile", return_value=None):
-                    page = OneclickPage(dummy)
+                page = StreamerPage(_DummyApp())
+                self.assertTrue(hasattr(page, "chk_enabled"))
+                self.assertTrue(hasattr(page, "ed_name"))
+                self.assertTrue(hasattr(page, "chk_lobby"))
+                self.assertTrue(hasattr(page, "btn_save"))
+                self.assertTrue(hasattr(page, "cmb_server"))
+                self.assertEqual(page.cmb_server.count(), len(__import__("quick_login").SERVERS) + 1)
+                self.assertTrue(hasattr(page, "ed_team"))
+                self.assertTrue(hasattr(page, "sp_vip"))
 
-                # 验证 4 个核心控件存在
-                self.assertTrue(hasattr(page, "chk_streamer_mode"))
-                self.assertTrue(hasattr(page, "ed_streamer_name"))
-                self.assertTrue(hasattr(page, "chk_streamer_lobby"))
-                self.assertTrue(hasattr(page, "btn_streamer_apply"))
-                self.assertTrue(hasattr(page, "cmb_streamer_server"))
-                self.assertEqual(page.cmb_streamer_server.count(), len(__import__("quick_login").SERVERS) + 1)
-                self.assertTrue(hasattr(page, "ed_streamer_team"))
-                self.assertTrue(hasattr(page, "cmb_streamer_vip"))
-
-                # 回填配置并触发保存联动
-                page._sync_streamer_ui({
-                    "enabled": False,
-                    "fake_name": "测试昵称",
-                    "fake_server": "电信六区",
-                    "fake_team": "旧战队",
-                    "lobby_overlay": True,
-                })
-                self.assertEqual(page.ed_streamer_name.text(), "测试昵称")
+                page.refresh()
                 self.assertEqual(page.badge_streamer.text(), "未开启")
-                self.assertFalse(page.chk_streamer_mode.isChecked())
+                self.assertFalse(page.chk_enabled.isChecked())
 
-                page.cmb_streamer_server.setCurrentIndex(page.cmb_streamer_server.findData("电信六区"))
-
-                page.ed_streamer_name.setText("实时主播ID")
-                page.ed_streamer_team.setText("直播战队")
-                with patch.object(page, "_streamer_lobby_experiment") as prepare_lobby:
-                    page._save_streamer_config(source="auto")
-                    prepare_lobby.assert_called_once_with(True)
-                    page._save_streamer_config(source="apply")
-                    self.assertEqual(prepare_lobby.call_count, 2)
+                page.chk_enabled.setChecked(True)
+                page.cmb_server.setCurrentIndex(page.cmb_server.findData("电信六区"))
+                page.ed_name.setText("实时主播ID")
+                page.ed_team.setText("直播战队")
+                page.sp_vip.setValue(12)
+                with patch.object(backend, "streamer_lobby_experiment", return_value={"ok": True}) as prepare_lobby:
+                    page._save_streamer()
+                    prepare_lobby.assert_called_once_with(install=True)
                 self.assertEqual(page.badge_streamer.text(), "已开启")
 
                 saved = backend.streamer_load_config()
@@ -163,6 +155,7 @@ class OneclickStreamerUiTest(unittest.TestCase):
                 self.assertEqual(saved["fake_name"], "实时主播ID")
                 self.assertEqual(saved["fake_team"], "直播战队")
                 self.assertEqual(saved["fake_server"], "电信六区")
+                self.assertEqual(saved["vip_level"], 12)
                 page.deleteLater()
                 app.processEvents()
 

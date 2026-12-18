@@ -472,6 +472,74 @@ def pe_exports(path):
 
 
 # ---------------------------------------------------------------- x64 stub
+def pe_exports_remote(handle, base):
+    """从**目标进程内存**里解析导出表（本地拿不到 mono 文件路径时的兜底）。
+
+    照抄 mysterious_power.exe 的 OrundumCore.GetExportTable 思路：
+    DOS 头 -> PE 头 -> 数据目录[0] -> 导出表 -> 名称/序号/函数三张表，全部 ReadProcessMemory。
+    值仍是 RVA（调用方自己加 base），与 pe_exports() 保持一致。
+    """
+    def rd(addr, size):
+        buf = ctypes.create_string_buffer(size)
+        got = ctypes.c_size_t(0)
+        if not k32.ReadProcessMemory(handle, ctypes.c_void_p(addr), buf, size,
+                                     ctypes.byref(got)):
+            raise OSError(ctypes.get_last_error(), "ReadProcessMemory(0x%X)" % addr)
+        return buf.raw[:got.value]
+
+    dos = rd(base, 0x40)
+    if dos[:2] != b"MZ":
+        return {}
+    e_lfanew = struct.unpack("<I", dos[0x3C:0x40])[0]
+    if not 0x40 <= e_lfanew <= 0x1000:
+        return {}
+    pe = rd(base + e_lfanew, 0x1000)
+    if pe[:4] != b"PE\0\0":
+        return {}
+    nsec = struct.unpack("<H", pe[6:8])[0]
+    opt_size = struct.unpack("<H", pe[0x14:0x16])[0]
+    if nsec <= 0 or nsec > 96 or not 0xE0 <= opt_size <= 0x200:
+        return {}
+    magic = struct.unpack("<H", pe[0x18:0x1A])[0]
+    if magic == 0x20B:
+        dd = 0x18 + 112
+    elif magic == 0x10B:
+        dd = 0x18 + 96
+    else:
+        return {}
+    exp_rva, exp_size = struct.unpack("<II", pe[dd:dd + 8])
+    if not exp_rva:
+        return {}
+
+    # 目标里是**已映射镜像**：一切地址 = base + RVA，不需要节表换算。
+    size_of_image = struct.unpack("<I", pe[0x18 + 0x38:0x18 + 0x3C])[0]
+
+    def read_rva(rva, size):
+        if not 0 < rva < max(size_of_image, 0x1000) or size <= 0 or size > 64 * 1024:
+            raise OSError(0, "RVA 越界: 0x%X+%d" % (rva, size))
+        return rd(base + rva, size)
+
+    head = read_rva(exp_rva, 40)
+    n_names = struct.unpack("<I", head[24:28])[0]
+    funcs_rva = struct.unpack("<I", head[28:32])[0]
+    names_rva = struct.unpack("<I", head[32:36])[0]
+    ords_rva = struct.unpack("<I", head[36:40])[0]
+    if not (0 < n_names <= 4096) or not (funcs_rva and names_rva and ords_rva):
+        return {}
+    names = read_rva(names_rva, n_names * 4)
+    ords = read_rva(ords_rva, n_names * 2)
+    funcs = read_rva(funcs_rva, n_names * 4)
+    out = {}
+    for i in range(n_names):
+        nrva = struct.unpack("<I", names[i * 4:i * 4 + 4])[0]
+        raw = read_rva(nrva, 256).split(b"\x00", 1)[0]
+        idx = struct.unpack("<H", ords[i * 2:i * 2 + 2])[0]
+        if idx * 4 + 4 > len(funcs):
+            continue
+        out[raw.decode("latin-1")] = struct.unpack("<I", funcs[idx * 4:idx * 4 + 4])[0]
+    return out
+
+
 class Asm(object):
     REG_PREFIX = {"rax": b"\x48\xB8", "rcx": b"\x48\xB9",
                   "rdx": b"\x48\xBA", "r8": b"\x49\xB8", "r9": b"\x49\xB9"}
@@ -730,10 +798,26 @@ def inject(pid, dll_path=None, target_name=DEFAULT_TARGET, timeout=30,
     mono_base = mono["base"]
     trace_event(pid, attempt, "mono.found", name=mono["name"], base=hex(mono_base),
                 path=mono["path"])
-    if not mono["path"] or not os.path.isfile(mono["path"]):
-        trace_event(pid, attempt, "mono.path_missing", path=mono["path"])
-        raise FileNotFoundError("拿不到 mono 的本地文件路径，无法解析导出表: %r" % mono)
-    exports = pe_exports(mono["path"])
+    exports = {}
+    if mono["path"] and os.path.isfile(mono["path"]):
+        exports = pe_exports(mono["path"])
+        trace_event(pid, attempt, "mono.exports.local", count=len(exports))
+    if not exports:
+        # 兜底：在目标进程里直接读 PE 导出表（mysterious_power 的做法），
+        # 目标被反调试/文件被占用/路径不可见时本地解析会失败，这条路还能走。
+        trace_event(pid, attempt, "mono.exports.remote.begin")
+        try:
+            reader = _open_target(pid, _RIGHTS_QUERY, "读导出表")
+            try:
+                exports = pe_exports_remote(reader, mono_base)
+            finally:
+                k32.CloseHandle(reader)
+            trace_event(pid, attempt, "mono.exports.remote.ok", count=len(exports))
+        except Exception as exc:  # noqa: BLE001
+            trace_event(pid, attempt, "mono.exports.remote.error", error=repr(exc))
+    if not exports:
+        trace_event(pid, attempt, "mono.exports.missing")
+        raise FileNotFoundError("拿不到 mono 导出表（本地文件与远程内存解析都失败）: %r" % mono)
     trace_event(pid, attempt, "mono.exports", count=len(exports))
     log = ["[*] 目标 pid=%d  mono=%s @0x%X" % (pid, mono["name"], mono_base),
            "[*] mono 导出符号 %d 个" % len(exports)]
@@ -752,7 +836,7 @@ def inject(pid, dll_path=None, target_name=DEFAULT_TARGET, timeout=30,
     proof_paths = [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "ssjj-toolbox", "risk_inject.log"),
         os.path.join(os.environ.get("TEMP", ""), "ssjj_risk.log"),
-        os.path.join(os.path.dirname(mono["path"]), "ssjj_risk.log"),
+        os.path.join(os.path.dirname(mono.get("path") or ""), "ssjj_risk.log"),
     ]
     proof_offsets = {}
     for path in proof_paths:

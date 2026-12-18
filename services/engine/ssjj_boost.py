@@ -31,7 +31,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import core
+import cdn_assets as core
 import ssjj_paths as P
 
 HERE = P.HERE

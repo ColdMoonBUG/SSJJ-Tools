@@ -78,6 +78,9 @@ class StreamerPage(ScrollPage):
         self.lb_streamer_msg = dim("", small=True)
         self.lb_streamer_msg.setWordWrap(True)
         sc.add(self.lb_streamer_msg)
+        self.lb_patch_state = dim("大厅补丁状态：检查中…", small=True)
+        self.lb_patch_state.setWordWrap(True)
+        sc.add(self.lb_patch_state)
         self.root.addWidget(sc)
 
         # ---------------- 画面净化卡片
@@ -119,6 +122,39 @@ class StreamerPage(ScrollPage):
             self.cmb_server.setCurrentText(sv)
         self.badge_streamer.set_state("已开启" if cfg.get("enabled") else "未开启",
                                       "ok" if cfg.get("enabled") else "")
+        try:
+            from services import risk as risk_svc
+            ps = risk_svc.streamer_patch_status() or {}
+            if ps:
+                patched = bool(ps.get("patched") or ps.get("active"))
+                supported = bool(ps.get("supported"))
+                cur_swf = ps.get("current_lobby") or ps.get("lobbyFileName") or ""
+                if patched:
+                    state_txt = "已就绪"
+                elif supported:
+                    state_txt = "已适配当前大厅（点「保存并应用」或下次登录自动生成）"
+                elif cur_swf:
+                    state_txt = "待更新（%s）" % (ps.get("support_reason") or "版本未匹配")
+                else:
+                    state_txt = "将在登录大厅时自动准备"
+                mitm_hint = ""
+                try:
+                    if cfg.get("enabled") and cfg.get("lobby_overlay"):
+                        rcfg = backend.risk_config() or {}
+                        accel_on = bool(backend.accel_running())
+                        mitm_on = bool((rcfg.get("mitm") or {}).get("enabled"))
+                        if not (accel_on and mitm_on):
+                            mitm_hint = " · 提示：大厅 ID/VIP 伪装需保持「本地加速」与「HTTPS 拦截」开启后重新登录大厅"
+                except Exception:
+                    pass
+                self.lb_patch_state.setText(
+                    "大厅补丁：%s%s%s"
+                    % (state_txt, ("（%s）" % cur_swf) if cur_swf else "", mitm_hint)
+                )
+            else:
+                self.lb_patch_state.setText("大厅补丁：将在启用直播覆写并登录大厅时自动准备")
+        except Exception:
+            self.lb_patch_state.setText("大厅补丁：将在启用直播覆写并登录大厅时自动准备")
 
         st = backend.visual_cleanse_state() or {}
         for key, cb in self.switches.items():

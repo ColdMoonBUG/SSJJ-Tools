@@ -30,11 +30,11 @@ _WATCH_LOCK = threading.Lock()
 _WATCH_STOP: threading.Event | None = None
 _WATCH_THREAD: threading.Thread | None = None
 
-# 唯一认可的代理版本（v1.2.26 确认稳定版基线）
-CANON_MD5 = "4a45b283218558b1e752063adcc5827b"
-CANON_SIZE = 175616
-CANON_PAYLOAD_MD5 = "1bbeb19506197854bc214dfcc20171fa"
-CANON_PAYLOAD_SIZE = 145408
+# 唯一认可的代理版本（v2.3.1 基线：含首帧即生效磨损度/武器染色盘 + RPK天神双阵营支持；原 v1.2.26 归档于 _archive/canon-v1.2.26/）
+CANON_MD5 = "2a82d6589eed4ef2f92c3e8f33b39288"
+CANON_SIZE = 186880
+CANON_PAYLOAD_MD5 = "9533bb04477f66a2720d8d8ddfc64521"
+CANON_PAYLOAD_SIZE = 156160
 
 LEFTOVERS = ("version.dll", "version.dll.bak", ".hid.dat", ".hid.bak",
              "hid.dll.bak", ".ver.dat", ".ver.bak")

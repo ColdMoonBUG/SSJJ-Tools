@@ -13,7 +13,11 @@ import json
 import os
 import re
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if os.path.basename(_THIS_DIR) == "engine" and os.path.basename(os.path.dirname(_THIS_DIR)) == "services":
+    HERE = os.path.dirname(os.path.dirname(_THIS_DIR))
+else:
+    HERE = _THIS_DIR
 
 
 def _is_valid_game_dir(d):

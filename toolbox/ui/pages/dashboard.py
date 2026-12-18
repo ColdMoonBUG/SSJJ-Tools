@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""仪表盘与快速启动页：核心状态总览、一键启动游戏、快速登录与实时日志。"""
+"""仪表盘与启动页：核心运行指标总览、双模式一键启动、快捷登录档案与实时操作日志。"""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
@@ -10,137 +10,158 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout,
 import backend
 import oneclick
 import quick_login
-from ui.widgets import (Badge, Card, LogBox, ScrollPage, StatTile, dim,
-                        page_header)
+from ui.widgets import Badge, Card, LogBox, ScrollPage, StatTile, dim, glyph_icon
 
 
 class DashboardPage(ScrollPage):
-    TITLE = "快速启动"
+    TITLE = "仪表盘与启动"
 
     def __init__(self, app):
         super().__init__(app)
         self._busy = False
         self._profile_loaded = False
 
-        # ---------------- Hero 横幅
+        # ========================================================== 1. Hero 启动横幅
         hero = QFrame()
-        hero.setObjectName("Hero")
+        hero.setObjectName("LaunchPanel")
         hl = QVBoxLayout(hero)
-        hl.setContentsMargins(24, 22, 24, 22)
+        hl.setContentsMargins(24, 20, 24, 20)
         hl.setSpacing(10)
 
-        top = QHBoxLayout()
-        eyebrow = QLabel("SSJJ TOOLBOX  ·  v1.2.26 STABLE BASELINE")
-        eyebrow.setObjectName("Eyebrow")
-        top.addWidget(eyebrow)
-        top.addStretch(1)
-        self.badge_env = Badge("环境检查中…")
-        self.badge_admin = Badge("权限检查中")
-        top.addWidget(self.badge_env)
-        top.addWidget(self.badge_admin)
-        hl.addLayout(top)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+        cap = QLabel("工作台 · 一键启动中心")
+        cap.setObjectName("LaunchCaption")
+        top_row.addWidget(cap)
+        top_row.addStretch(1)
+        self.badge_env = Badge("环境检测中")
+        self.badge_admin = Badge("权限检测中")
+        top_row.addWidget(self.badge_env)
+        top_row.addWidget(self.badge_admin)
+        hl.addLayout(top_row)
 
-        title = QLabel("生死狙击工具箱 v%s" % backend.app_version())
-        title.setObjectName("HeroTitle")
+        title = QLabel("生死狙击")
+        title.setObjectName("LaunchTitle")
         hl.addWidget(title)
 
-        sub = dim("基于 v1.2.26 稳定基线重构 · 自动清理旧版残留与防多版本抢占 · 换肤规则进场生效、退出还原")
-        sub.setWordWrap(True)
-        hl.addWidget(sub)
+        self.launch_context = QLabel("通过官方启动器登录")
+        self.launch_context.setObjectName("LaunchContext")
+        hl.addWidget(self.launch_context)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
-        self.btn_start_swap = QPushButton("应用换肤并启动游戏")
+        act = QHBoxLayout()
+        act.setSpacing(10)
+        self.btn_start_swap = QPushButton("带换肤启动游戏")
         self.btn_start_swap.setObjectName("Primary")
-        self.btn_start_swap.setMinimumHeight(40)
+        self.btn_start_swap.setIcon(glyph_icon("\uE768", "#05262A", 14))
+        self.btn_start_swap.setToolTip("自动同步 v1.2.26 代理基线并启动游戏，使外观替换与直播伪装生效")
         self.btn_start_swap.clicked.connect(lambda: self._launch(swap=True))
 
-        self.btn_start_plain = QPushButton("仅启动官方客户端")
-        self.btn_start_plain.setMinimumHeight(40)
+        self.btn_start_plain = QPushButton("纯净官方启动")
+        self.btn_start_plain.setToolTip("暂停巡检、移除所有注入 DLL 并清理僵尸进程，以原版纯净方式启动")
         self.btn_start_plain.clicked.connect(lambda: self._launch(swap=False))
 
-        self.btn_goto_skins = QPushButton("配置武器外观 →")
-        self.btn_goto_skins.setMinimumHeight(40)
+        self.btn_goto_skins = QPushButton("配置外观规则")
         self.btn_goto_skins.clicked.connect(lambda: self.app.goto("skins"))
 
         self.btn_restore = QPushButton("一键还原外观")
-        self.btn_restore.setObjectName("Danger")
-        self.btn_restore.setMinimumHeight(40)
         self.btn_restore.clicked.connect(self._restore)
 
-        for b in (self.btn_start_swap, self.btn_start_plain, self.btn_goto_skins, self.btn_restore):
-            btn_row.addWidget(b)
-        btn_row.addStretch(1)
-        hl.addLayout(btn_row)
+        for btn in (self.btn_start_swap, self.btn_start_plain, self.btn_goto_skins, self.btn_restore):
+            act.addWidget(btn)
+        act.addStretch(1)
+        hl.addLayout(act)
         self.root.addWidget(hero)
 
-        # ---------------- 四项核心指标卡片
-        tiles = QHBoxLayout()
-        tiles.setSpacing(12)
-        self.tile_game = StatTile("游戏目录", "探测中", "\uE8B7")
-        self.tile_proxy = StatTile("代理基线", "校验中", "\uE72E")
-        self.tile_rules = StatTile("换肤规则", "0 条", "\uE790")
-        self.tile_accel = StatTile("本地加速", "未开启", "\uE9D9")
-        for t in (self.tile_game, self.tile_proxy, self.tile_rules, self.tile_accel):
-            tiles.addWidget(t)
-        self.root.addLayout(tiles)
+        # ========================================================== 2. 4 个核心 KPI 指标块
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(12)
+        self.tile_game = StatTile("游戏安装目录", "探测中", "\uE8B7")
+        self.tile_proxy = StatTile("代理基线状态", "校验中", "\uE72E")
+        self.tile_rules = StatTile("外观替换规则", "0 条", "\uE790")
+        self.tile_accel = StatTile("本地 CDN 加速", "检查中", "\uE896")
+        for tile in (self.tile_game, self.tile_proxy, self.tile_rules, self.tile_accel):
+            kpi_row.addWidget(tile, 1)
+        self.root.addLayout(kpi_row)
 
-        # ---------------- 快捷登录卡片
-        acc = Card("快捷登录配置", "可选：填写 4399 账号与区服后，点「启动游戏」自动拉起并登录；留空则只打开官方启动器。",
-                   glyph="\uE77B")
+        # ========================================================== 3. 快捷登录 + 实时操作日志
+        cols = self.responsive_columns(860)
+
+        acc = Card(
+            "快捷登录档案",
+            "保存区服与 4399 账号后，启动游戏或使用密码房助手将自动复用；留空则由官方启动器登录。",
+            glyph="\uE77B",
+        )
+        btn_refresh = QPushButton("刷新状态")
+        btn_refresh.clicked.connect(self.refresh)
+        acc.add_header_widget(btn_refresh)
+
         g = QGridLayout()
         g.setHorizontalSpacing(12)
-        g.setVerticalSpacing(10)
-
+        g.setVerticalSpacing(8)
         self.cmb_server = QComboBox()
         for sv in quick_login.SERVERS:
             sname = sv[0] if isinstance(sv, (tuple, list)) else (sv.get("name") if isinstance(sv, dict) else str(sv))
             self.cmb_server.addItem(sname, sname)
         self.ed_user = QLineEdit()
-        self.ed_user.setPlaceholderText("4399 账号（留空则直接打开官方登录器）")
+        self.ed_user.setPlaceholderText("4399 账号（可选）")
         self.ed_pwd = QLineEdit()
-        self.ed_pwd.setPlaceholderText("密码")
+        self.ed_pwd.setPlaceholderText("密码（DPAPI 本机加密）")
         self.ed_pwd.setEchoMode(QLineEdit.Password)
 
-        g.addWidget(dim("目标区服"), 0, 0)
+        g.addWidget(dim("目标区服", small=True), 0, 0)
         g.addWidget(self.cmb_server, 0, 1)
-        g.addWidget(dim("账号"), 0, 2)
-        g.addWidget(self.ed_user, 0, 3)
-        g.addWidget(dim("密码"), 1, 0)
-        g.addWidget(self.ed_pwd, 1, 1, 1, 3)
+        g.addWidget(dim("4399 账号", small=True), 1, 0)
+        g.addWidget(self.ed_user, 1, 1)
+        g.addWidget(dim("登录密码", small=True), 2, 0)
+        g.addWidget(self.ed_pwd, 2, 1)
         g.setColumnStretch(1, 1)
-        g.setColumnStretch(3, 1)
         acc.add_layout(g)
 
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
-        self.chk_remember = QCheckBox("记住账号与密码（仅保存在本机）")
+        self.chk_remember = QCheckBox("记住账号与密码（仅本机加密保存）")
         self.chk_remember.setChecked(True)
-        self.btn_save_acc = QPushButton("保存账号配置")
+        self.btn_save_acc = QPushButton("保存配置")
+        self.btn_save_acc.setObjectName("Primary")
         self.btn_save_acc.clicked.connect(self._save_profile)
-        self.lb_acc_hint = dim("", small=True)
-        opt_row.addWidget(self.chk_remember)
+        opt_row.addWidget(self.chk_remember, 1)
         opt_row.addWidget(self.btn_save_acc)
-        opt_row.addWidget(self.lb_acc_hint, 1)
         acc.add_layout(opt_row)
-        self.root.addWidget(acc)
 
-        # ---------------- 实时状态与事件日志
-        log_card = Card("运行日志", "启动、代理校验与清理记录实时输出", glyph="\uE756")
+        self.lb_acc_hint = dim("", small=True)
+        acc.add(self.lb_acc_hint)
+        cols.addWidget(acc, 5)
+
+        log_card = Card("启动与维护日志", "展示代理同步、启动流程及快速清理的实时输出。", glyph="\uE756")
         btn_clean = QPushButton("清理旧版残留")
         btn_clean.clicked.connect(self._quick_clean)
-        btn_refresh = QPushButton("刷新状态")
-        btn_refresh.clicked.connect(self.refresh)
+        btn_clear_log = QPushButton("清空")
         log_card.add_header_widget(btn_clean)
-        log_card.add_header_widget(btn_refresh)
+        log_card.add_header_widget(btn_clear_log)
         self.log = LogBox()
-        self.log.setMinimumHeight(150)
-        self.log.setMaximumHeight(240)
-        log_card.add(self.log)
-        self.root.addWidget(log_card)
+        self.log.setPlaceholderText("点击上方「带换肤启动游戏」或「纯净官方启动」后，可在此查看执行记录。")
+        self.log.setMinimumHeight(175)
+        btn_clear_log.clicked.connect(self.log.clear_all)
+        log_card.add(self.log, 1)
+        cols.addWidget(log_card, 6)
 
+        self.root.addLayout(cols)
         self.root.addStretch(1)
+
         self._load_profile()
+        self.ed_user.textChanged.connect(self._update_launch_context)
+        self.ed_pwd.textChanged.connect(self._update_launch_context)
+        self.cmb_server.currentTextChanged.connect(self._update_launch_context)
+        self._update_launch_context()
+
+    def _update_launch_context(self):
+        if self.ed_user.text().strip() and self.ed_pwd.text():
+            self.launch_context.setText(
+                "已配置快捷登录档案 · 目标区服：%s（账号：%s）"
+                % (self.cmb_server.currentText(), self.ed_user.text().strip())
+            )
+        else:
+            self.launch_context.setText("未填写账号密码 · 启动时将直接拉起官方启动器手动登录")
 
     def on_show(self):
         self.refresh()
@@ -178,8 +199,8 @@ class DashboardPage(ScrollPage):
                 self.cmb_server.currentData() or self.cmb_server.currentText(),
                 remember=self.chk_remember.isChecked(),
             )
-            self.lb_acc_hint.setText("账号配置已保存")
-            self.app.notify("快捷登录配置已保存")
+            self.lb_acc_hint.setText("已保存账号与目标区服配置")
+            self.app.notify("快捷登录档案已保存")
         except Exception as exc:
             self.lb_acc_hint.setText("保存失败：%s" % exc)
 
@@ -204,8 +225,10 @@ class DashboardPage(ScrollPage):
         def done(d):
             if not d:
                 return
-            self.badge_admin.set_state("管理员权限" if d["admin"] else "普通权限",
-                                       "ok" if d["admin"] else "warn")
+            self.badge_admin.set_state(
+                "管理员权限" if d["admin"] else "普通权限（建议提权）",
+                "ok" if d["admin"] else "warn",
+            )
             env_clean = bool((d["env"] or {}).get("clean"))
             if env_clean:
                 self.badge_env.set_state("环境干净 · 基线正常", "ok")
@@ -213,21 +236,22 @@ class DashboardPage(ScrollPage):
                 n_iss = len(d["env"].get("abnormal_local", [])) + len(d["env"].get("battle_issues", []))
                 self.badge_env.set_state("发现 %d 项旧版残留" % n_iss, "warn")
 
-            self.tile_game.set_value("已识别" if d["installed"] else "未找到")
+            self.tile_game.set("已识别" if d["installed"] else "未找到目录")
             self.tile_game.setToolTip(d["game_dir"])
 
             p = d["proxy"] or {}
             rows = p.get("rows") or []
             ok_cnt = sum(1 for r in rows if r.get("ok") and r.get("hid") != "-")
             if p.get("canon_ok") and rows and ok_cnt == len(rows):
-                self.tile_proxy.set_value("%d/%d 一致" % (ok_cnt, len(rows)))
+                self.tile_proxy.set("%d/%d 基线一致" % (ok_cnt, len(rows)))
             elif not rows:
-                self.tile_proxy.set_value("待进局生成")
+                self.tile_proxy.set("待进局生成")
             else:
-                self.tile_proxy.set_value("%d/%d 待同步" % (ok_cnt, len(rows)))
+                self.tile_proxy.set("%d/%d 待同步" % (ok_cnt, len(rows)))
 
-            self.tile_rules.set_value("%d 条" % d["rules"])
-            self.tile_accel.set_value("运行中" if d["accel"] else "未开启")
+            self.tile_rules.set("%d 条" % d["rules"])
+            self.btn_goto_skins.setText("外观规则 (%d)" % d["rules"])
+            self.tile_accel.set("运行中" if d["accel"] else "未开启")
 
         self.app.run(job, on_done=done, quiet=True)
 
@@ -245,10 +269,14 @@ class DashboardPage(ScrollPage):
             if res:
                 loc = res.get("local") or {}
                 bat = res.get("battle") or {}
-                self._emit("清理完成：本地异常 %d 文件 / %d 目录，战斗目录 %d 项"
-                           % (len(loc.get("removed_files", [])),
-                              len(loc.get("removed_dirs", [])),
-                              len(bat.get("removed", []))))
+                self._emit(
+                    "清理完成：本地异常 %d 文件 / %d 目录，战斗目录 %d 项"
+                    % (
+                        len(loc.get("removed_files", [])),
+                        len(loc.get("removed_dirs", [])),
+                        len(bat.get("removed", [])),
+                    )
+                )
                 self.app.notify("环境清理并同步基线完成")
             self.refresh()
 
@@ -262,7 +290,7 @@ class DashboardPage(ScrollPage):
         pwd = self.ed_pwd.text()
         server = self.cmb_server.currentData() or self.cmb_server.currentText()
         remember = self.chk_remember.isChecked()
-        self._emit("=== %s ===" % ("应用换肤并启动游戏" if swap else "仅启动官方客户端"))
+        self._emit("=== %s ===" % ("带换肤启动游戏" if swap else "纯净官方启动"))
 
         def job(w):
             if swap:
@@ -271,7 +299,6 @@ class DashboardPage(ScrollPage):
                 except Exception as exc:
                     w.log.emit("[!] 代理同步提示：%s" % exc)
             else:
-                # 「仅启动官方客户端」= 纯净启动：暂停巡检 → 移除注入 DLL → 清僵尸进程
                 try:
                     backend.prepare_clean_launch(emit=w.log.emit)
                 except Exception as exc:

@@ -34,6 +34,46 @@ from .login_probe import quick_login
 
 
 BIO_Z_MODES = {134, 145, 146, 147, 170}
+ROOM_NAME_MAX_CHARS = 12
+DEFAULT_ROOM_NAME = "生死狙击，来战个痛快！"
+
+# Official i18n ERRORCODE_2001..2013 mapped by LobbyLogic.callbackCanNotCreateRoom
+# via LanguageConfig.getErrorCode(2000, Math.abs(param1)).
+CREATE_ROOM_ERROR_CODES: dict[int, str] = {
+    2001: "房间名为空",
+    2002: "房间名超过12个字",
+    2003: "房间密码超过50个字",
+    2004: "房间最大人数非法",
+    2005: "房间游戏类型与频道类型不符",
+    2006: "房间游戏类型非法",
+    2007: "房间游戏地图非法",
+    2008: "房间游戏规则非法",
+    2009: "房间游戏规则内容非法",
+    2010: "房间游戏复活时间非法",
+    2011: "房间不允许开启观察者",
+    2012: "您当前的强袭武器配件评分不满足选项条件，请重新选择！",
+    2013: "频道只支持Unity",
+}
+
+
+def normalize_room_name(room_name: str, default: str = DEFAULT_ROOM_NAME) -> str:
+    """Trim and clamp room name to the official CreateRoomMediator limit (12 chars)."""
+    cleaned = str(room_name or "").strip()
+    if not cleaned:
+        cleaned = default
+    return cleaned[:ROOM_NAME_MAX_CHARS]
+
+
+def format_create_room_error(code: Any) -> str:
+    """Translate callBackCanNotCreateRoom param1 (-1..-13 or 2001..2013) to official i18n text."""
+    if isinstance(code, int) and not isinstance(code, bool):
+        abs_code = abs(code)
+        err_code = 2000 + abs_code if 1 <= abs_code < 1000 else abs_code
+        msg = CREATE_ROOM_ERROR_CODES.get(err_code)
+        if msg:
+            return f"{msg} ({err_code})"
+        return f"无法创建房间 (code={code})"
+    return "当前频道不支持创建该模式房间"
 
 
 class LobbyError(RuntimeError):
@@ -62,11 +102,20 @@ def fetch_lobby_page(username: str, password: str, sid: int) -> bytes:
 
 def fetch_hall_config(resurl: str) -> dict[str, Any]:
     """Read official hall_config.xml metadata."""
+    resurl = str(resurl or "").strip()
+    if not resurl.lower().startswith(("http://", "https://")):
+        # resurl 为空或不是绝对 URL 时，urljoin 会得到相对路径，
+        # urlopen 会把它当本地文件打开 → FileNotFoundError。
+        # 这里直接抛可捕获的异常，让上层回退到缓存节点。
+        raise LobbyError("invalid resurl for hall config: %r" % (resurl,))
     config_url = urljoin(resurl, "config/hall_config.xml")
     with urlopen(config_url, timeout=15) as response:
         content = response.read(256 * 1024)
-    CAPTURES.mkdir(exist_ok=True)
-    (CAPTURES / "hall_config.xml").write_bytes(content)
+    try:
+        CAPTURES.mkdir(parents=True, exist_ok=True)
+        (CAPTURES / "hall_config.xml").write_bytes(content)
+    except OSError:
+        pass
     return parse_hall_config_xml(content)
 
 
@@ -131,11 +180,49 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+ENDPOINT_CACHE = CAPTURES / "lobby_endpoints.json"
+
+
+def load_cached_endpoints() -> list[tuple[str, int]]:
+    """读取上次登录成功的登录服节点（对应 StrikeGod 的 LOGIN_SERVER 缓存）。"""
+    try:
+        raw = json.loads(ENDPOINT_CACHE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[tuple[str, int]] = []
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            host = str(item[0])
+            port = int(item[1])
+        except Exception:  # noqa: BLE001
+            continue
+        if host and 0 < port < 65536:
+            out.append((host, port))
+    return out
+
+
+def save_endpoint(host: str, port: int, limit: int = 6) -> None:
+    """把登录成功的节点记到最前面（去重），供下次直连。"""
+    try:
+        cur = [e for e in load_cached_endpoints() if e != (host, int(port))]
+        cur.insert(0, (str(host), int(port)))
+        CAPTURES.mkdir(parents=True, exist_ok=True)
+        ENDPOINT_CACHE.write_text(
+            json.dumps(cur[:limit], ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class LobbySession:
-    def __init__(self, page: bytes, server_name: str = "") -> None:
+    def __init__(self, page: bytes, server_name: str = "",
+                 endpoints_hint: list[tuple[str, int]] | None = None) -> None:
         self.vars = flashvars_from_page(page)
         self.extra = json.loads(unquote(self.vars["extParams"]))
         self.server_name = server_name
+        # 登录节点直连（对应 StrikeGod 客户端把 LOGIN_SERVER 缓存在 SharedObject
+        # 里的做法）：给了 hint 就跳过 hall_config.xml / resurl 的节点发现，
+        # 少一次 HTTP 往返、少一次 DNS 依赖，登录更快更稳。
+        self.endpoints_hint = list(endpoints_hint or [])
         self.lock = threading.RLock()
         self.main: socket.socket | None = None
         self.channel: socket.socket | None = None
@@ -200,45 +287,81 @@ class LobbySession:
     def connect(self) -> None:
         with self.lock:
             vars = self.vars
-            try:
-                self.hall_config = fetch_hall_config(vars["resurl"])
-                ep_list = self.hall_config.get("endpoints") or endpoints(vars["resurl"])
-            except Exception:
-                ep_list = endpoints(vars["resurl"])
-            errors = []
-            for host, port in ep_list[:4]:
-                conn = None
-                try:
-                    conn = socket.create_connection((host, port), timeout=6)
-                    conn.settimeout(8)
-                    _send(conn, "getUserCharacterState", [vars["username"], vars["timestamp"],
-                                                           int(vars["isadult"]), vars["sign"], self.extra])
-                    state = _await(conn, {"callbackGetUserCharacterState"})
-                    if state.get("parameters") != [True]:
-                        raise LobbyError("character check rejected")
-                    _send(conn, "loginV3", [vars["username"], int(vars["isadult"]),
-                                            vars["timestamp"], vars["sign"], 1, self.extra, ""])
-                    login = _await(conn, {"callBackLoginV3", "callBackLoginFail"})
-                    if login.get("functionName") != "callBackLoginV3" or login.get("parameters") != [1]:
-                        raise LobbyError("lobby login rejected")
-                    _send(conn, "getUserDataByLogin", [])
-                    user_reply = _await(conn, {"callBackGetUserDataByLogin"})
-                    params = user_reply.get("parameters") or []
-                    user = params[0] if params and isinstance(params[0], dict) else {}
-                    self.user_info = user
-                    self.token = str(user.get("token") or "")
-                    if not self.token:
-                        raise LobbyError("channel token missing from login reply")
-                    raw_id = user.get("characterId")
-                    if isinstance(raw_id, (int, float)):
-                        self.user_id = int(raw_id)
-                    self.main = conn
-                    self._last_heartbeat = time.monotonic()
+            errors: list[str] = []
+
+            def _discover() -> list[tuple[str, int]]:
+                resurl = str(vars.get("resurl") or "").strip()
+                if resurl.lower().startswith(("http://", "https://")):
+                    try:
+                        self.hall_config = fetch_hall_config(resurl)
+                        eps = self.hall_config.get("endpoints")
+                        if eps:
+                            return eps
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        return endpoints(resurl)
+                    except Exception:  # noqa: BLE001
+                        pass
+                # resurl 缺失/无效（页面没 flashvars、或网络失败拿到错误页）时，
+                # 退回上次登录成功记住的节点，避免直接抛 FileNotFoundError。
+                cached = load_cached_endpoints()
+                if cached:
+                    print("[login] resurl 无效，改用本地缓存的登录节点", flush=True)
+                    return cached
+                raise LobbyError("大厅配置不可用且无本地节点缓存（检查网络或重新登录）")
+
+            def _try(ep_list: list[tuple[str, int]]) -> bool:
+                for host, port in ep_list[:4]:
+                    conn = None
+                    try:
+                        conn = socket.create_connection((host, port), timeout=6)
+                        conn.settimeout(8)
+                        _send(conn, "getUserCharacterState",
+                              [vars["username"], vars["timestamp"],
+                               int(vars["isadult"]), vars["sign"], self.extra])
+                        state = _await(conn, {"callbackGetUserCharacterState"})
+                        if state.get("parameters") != [True]:
+                            raise LobbyError("character check rejected")
+                        _send(conn, "loginV3", [vars["username"], int(vars["isadult"]),
+                                                vars["timestamp"], vars["sign"], 1,
+                                                self.extra, ""])
+                        login = _await(conn, {"callBackLoginV3", "callBackLoginFail"})
+                        if (login.get("functionName") != "callBackLoginV3"
+                                or login.get("parameters") != [1]):
+                            raise LobbyError("lobby login rejected")
+                        _send(conn, "getUserDataByLogin", [])
+                        user_reply = _await(conn, {"callBackGetUserDataByLogin"})
+                        params = user_reply.get("parameters") or []
+                        user = params[0] if params and isinstance(params[0], dict) else {}
+                        self.user_info = user
+                        self.token = str(user.get("token") or "")
+                        if not self.token:
+                            raise LobbyError("channel token missing from login reply")
+                        raw_id = user.get("characterId")
+                        if isinstance(raw_id, (int, float)):
+                            self.user_id = int(raw_id)
+                        self.main = conn
+                        self._last_heartbeat = time.monotonic()
+                        # 记忆可用登录节点（下次直连，等价 StrikeGod 缓存 LOGIN_SERVER）
+                        save_endpoint(host, port)
+                        return True
+                    except (OSError, ValueError, KeyError, LobbyError) as exc:
+                        errors.append(f"{host}:{port} {type(exc).__name__}")
+                        if conn:
+                            conn.close()
+                return False
+
+            if self.endpoints_hint:
+                # 直连已知登录节点（StrikeGod 形态）：先不解析 hall_config.xml。
+                print("[login] 使用缓存登录节点 %d 个: %s" %
+                      (len(self.endpoints_hint),
+                       ", ".join("%s:%d" % e for e in self.endpoints_hint[:4])), flush=True)
+                if _try(list(self.endpoints_hint)):
                     return
-                except (OSError, ValueError, KeyError, LobbyError) as exc:
-                    errors.append(f"{host}:{port} {type(exc).__name__}")
-                    if conn:
-                        conn.close()
+                print("[login] 缓存节点全部失败，回退节点发现…", flush=True)
+            if _try(_discover()):
+                return
             raise LobbyError("lobby connection failed: " + ", ".join(errors))
 
     def send_heartbeat(self) -> None:
@@ -381,7 +504,16 @@ class LobbySession:
             if not self.main:
                 raise LobbyError("not connected")
             _send(self.main, "getRoomChannel", [])
-            reply = _await(self.main, {"callChannelList"})
+            # 登录后服务端会先推一批业务帧（callbackUpdateRpgTask /
+            # onCheckIllegalPlayerOrTeamName / callbackSyncUnreadWindows 等），
+            # 默认 limit=40 不够，callChannelList 会被挤到后面导致超时。
+            # 这里放宽到 300，并容忍中途推送。
+            try:
+                reply = _await(self.main, {"callChannelList"}, limit=300)
+            except LobbyError:
+                # 极端情况下再补发一次请求
+                _send(self.main, "getRoomChannel", [])
+                reply = _await(self.main, {"callChannelList"}, limit=300)
             params = reply.get("parameters") or []
             rows = params[0] if params and isinstance(params[0], list) else []
             self.channels = {int(row["id"]): row for row in rows
@@ -538,16 +670,17 @@ class LobbySession:
 
     def create_room(
         self,
-        room_name: str = "生死狙击，来战个痛快！",
+        room_name: str = DEFAULT_ROOM_NAME,
         race_type: int = 3,
         sub_race_type: int = 0,
         scene_id: int = 12,
         game_limit: int = 16,
-        observer_flag: bool = True,
+        observer_flag: bool = False,
         password: str = "",
         rule_type: int = 1,
         rule_value: int = 150,
         channel_id: int | None = None,
+        extra_fields: dict | None = None,
     ) -> dict[str, Any]:
         with self.lock:
             cid = int(channel_id) if channel_id else (self.current_channel_id or self.pick_default_channel_id())
@@ -557,8 +690,8 @@ class LobbySession:
                 "$class": "bean.RoomInfo",
                 "roomId": 0,
                 "roomDisplayId": 0,
-                "roomName": room_name[:24] or "生死狙击，来战个痛快！",
-                "password": password,
+                "roomName": normalize_room_name(room_name),
+                "password": str(password or ""),
                 "raceType": int(race_type),
                 "subRaceType": int(sub_race_type),
                 "ruleType": int(rule_type),
@@ -566,21 +699,35 @@ class LobbySession:
                 # Official CreateRoomMediator copies the selected player count
                 # directly into limitNumber. The server fills gameLimitNumber.
                 "limitNumber": int(game_limit),
-                "gameLimitNumber": 0,
                 "sceneId": int(scene_id),
+                "status": 0,
                 "reLiveTime": 0,
+                "createCharacterId": 0,
+                "createCharVipLv": 0,
+                "isGmCreated": False,
+                "onlyGMJoinObserver": False,
+                "createCharName": "",
+                "accessNumber": 0,
+                "battleNumber": 0,
                 "isJoin": True,
                 "observerFlag": bool(observer_flag),
                 "quickStartFlag": False,
+                "gameStatus": 0,
+                "gameLimitNumber": 0,
                 "mateBoomHurtInvalid": False,
                 "botLevel": 1,
                 "botWeapon": 7,
+                "bagDataWeaponSlotScore": 0,
+                "customizeWeaponIndexList": None,
+                "customizeWeaponRoundNum": 0,
                 "isUnlimitedSpeed": False,
             }
+            if extra_fields:
+                room_obj.update(extra_fields)
             _send(self.channel, "createRoom", [room_obj])
             joined = _await(
                 self.channel,
-                {"callBackJoinRoom", "callbackCanNotCreateRoom", "callBackJoinRoomFail"},
+                {"callBackJoinRoom", "callBackCanNotCreateRoom", "callBackJoinRoomFail"},
                 on_other=self._handle_channel_push,
             )
             self._apply_join_reply(joined, fallback_room_id=0)
@@ -600,14 +747,16 @@ class LobbySession:
             self.room_users = _normalize_room_users(raw_users, owner_id, self._my_char_ids())
         else:
             fn = str(joined.get("functionName") or "join failed")
-            err_map = {
-                "callBackRoomFull": "房间人数已满",
-                "callBackRoomNotExist": "房间已解散或不存在",
-                "callBackEnterRoomPasswordFalse": "房间密码错误",
-                "callBackRoomBlackUser": "无法加入该房间",
-                "callbackCanNotCreateRoom": "当前频道不支持创建该模式房间",
-            }
-            self.last_room_error = err_map.get(fn, fn)
+            if fn == "callBackCanNotCreateRoom":
+                self.last_room_error = format_create_room_error(params[0] if params else None)
+            else:
+                err_map = {
+                    "callBackRoomFull": "房间人数已满",
+                    "callBackRoomNotExist": "房间已解散或不存在",
+                    "callBackEnterRoomPasswordFalse": "房间密码错误",
+                    "callBackRoomBlackUser": "无法加入该房间",
+                }
+                self.last_room_error = err_map.get(fn, fn)
 
     def request_rejoin_ticket(self, timeout: float = 4.0, rpc_name: str = "startGame",
                               params: list[Any] | None = None) -> dict[str, Any] | None:
