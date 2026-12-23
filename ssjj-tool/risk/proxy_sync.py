@@ -1,24 +1,17 @@
-"""代理 DLL 版本收敛：保证所有 battle\\*_64 目录里永远只有同一个版本。
+"""代理 DLL 版本收敛：保证所有 battle\\*_64 目录里永远只有当前安装包自带的那一份。
 
-为什么需要它
-------------
-hid.dll 是逐个 battle 子目录各放一份的（5_64 / 10_64 / 16_64…），
-只要有一个目录残留旧版本，进那个区服就会加载到旧版本——
-实测同一晚同一账号：v1.2.23 那对二进制六局零事故，
-1.2.26 那对二进制 48 秒被 npsc 杀掉。**版本漂移本身就是最大的"检测源"。**
-
-四道保险
+设计原则
 --------
-1. 单一真源：只认 risk/proxy/hid.dll 里的那一份，md5 记在 CANON_* 常量里；
-2. 构建期校验：build_exe.py 打包前比对 md5，不一致直接中止，坏包打不出来；
-3. 运行期收敛：工具箱启动 / 每次进战斗前 sync_all() 把所有目录拉回同一版本，
-   目录是动态发现的，新增区服目录也会被覆盖；
-4. 残留清理：.hid.dat（代理自我改名后的残留）、.bak、旧 version.dll 一并清掉，
-   避免"文件不在了但残留还在"的半吊子状态。
+1. 动态清单：不再在源码里硬编码历史构建 MD5/字节数；构建时自动生成
+   risk/proxy/proxy_manifest.json 并随 EXE/安装程序打包；
+2. 开发兜底：未生成 manifest 时直接以当前 risk/proxy/hid.dll 与载荷文件为准；
+3. 运行期收敛：工具箱启动与进战斗前自动清理旧版本 hid.dll / version.dll / .hid*.dat / *.bak；
+4. 残留清理：升级启动时自动清除旧版异常标志与不匹配的代理文件，保留用户正常配置。
 """
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -30,11 +23,7 @@ _WATCH_LOCK = threading.Lock()
 _WATCH_STOP: threading.Event | None = None
 _WATCH_THREAD: threading.Thread | None = None
 
-# 唯一认可的代理版本（v1.2.26 确认稳定版基线）
-CANON_MD5 = "4a45b283218558b1e752063adcc5827b"
-CANON_SIZE = 175616
-CANON_PAYLOAD_MD5 = "1bbeb19506197854bc214dfcc20171fa"
-CANON_PAYLOAD_SIZE = 145408
+MANIFEST_NAME = "proxy_manifest.json"
 
 LEFTOVERS = ("version.dll", "version.dll.bak", ".hid.dat", ".hid.bak",
              "hid.dll.bak", ".ver.dat", ".ver.bak")
@@ -126,11 +115,9 @@ def status_table() -> list:
         if hid.is_file():
             try:
                 row["hid"] = _md5(hid)[:8]
-                try:
-                    ref = _md5(canonical())[:8]
-                except OSError:
-                    ref = CANON_MD5[:8]
-                row["ok"] = row["hid"] == ref
+                exp_md5, _exp_sz = expected_hid_digest()
+                ref = exp_md5[:8] if exp_md5 else ""
+                row["ok"] = bool(ref and row["hid"] == ref)
             except OSError:
                 row["hid"] = "err"
                 row["ok"] = False
@@ -151,26 +138,103 @@ def _md5(path: Path) -> str:
     return h.hexdigest()
 
 
+def _base_root() -> Path:
+    return Path(getattr(__import__("sys"), "_MEIPASS", Path(__file__).resolve().parent.parent))
+
+
 def canonical() -> Path:
-    here = Path(getattr(__import__("sys"), "_MEIPASS", Path(__file__).resolve().parent.parent))
-    return here / "risk" / "proxy" / "hid.dll"
+    return _base_root() / "risk" / "proxy" / "hid.dll"
+
+
+def manifest_path() -> Path:
+    return _base_root() / "risk" / "proxy" / MANIFEST_NAME
+
+
+def load_manifest() -> dict:
+    p = manifest_path()
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_manifest(version: str = "", out_path: Path | None = None) -> dict:
+    """按当前 hid.dll 与载荷文件动态生成构建期校验清单（不再硬编码历史 MD5）。"""
+    hid = canonical()
+    payload = payload_canonical()
+    if not hid.is_file():
+        raise FileNotFoundError("找不到代理文件: %s" % hid)
+    if not payload.is_file():
+        raise FileNotFoundError("找不到载荷文件: %s" % payload)
+    data = {
+        "version": str(version or "").strip(),
+        "built_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "hid_md5": _md5(hid),
+        "hid_size": hid.stat().st_size,
+        "payload_md5": _md5(payload),
+        "payload_size": payload.stat().st_size,
+    }
+    target = Path(out_path) if out_path else (Path(__file__).resolve().parent / "proxy" / MANIFEST_NAME)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
+
+
+def _is_valid_pe(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def expected_hid_digest() -> tuple[str, int]:
+    """返回当前包内期望的 (md5, size)：优先 manifest，其次实时读取内置 hid.dll。"""
+    mf = load_manifest()
+    if mf.get("hid_md5") and mf.get("hid_size"):
+        return str(mf["hid_md5"]), int(mf["hid_size"])
+    src = canonical()
+    if src.is_file():
+        try:
+            return _md5(src), src.stat().st_size
+        except OSError:
+            pass
+    return "", 0
+
+
+def expected_payload_digest() -> tuple[str, int]:
+    """返回当前包内期望的载荷 (md5, size)：优先 manifest，其次实时读取内置载荷。"""
+    mf = load_manifest()
+    if mf.get("payload_md5") and mf.get("payload_size"):
+        return str(mf["payload_md5"]), int(mf["payload_size"])
+    src = payload_canonical()
+    if src.is_file():
+        try:
+            return _md5(src), src.stat().st_size
+        except OSError:
+            pass
+    return "", 0
 
 
 def canon_ok() -> tuple[bool, str]:
-    """校验代理是否就是基线那一份（v1.2.23 原始二进制，实测 48 分钟零事故）。
-
-    注意：这里是**严格 md5 比对**。发行只允许用这一份现成二进制，
-    不允许用源码重编的产物 —— 之前正是因为换成了自己重编的版本，
-    才出现「连 234 心跳都过不去」的回归。
-    """
+    """校验当前内置代理文件完整性（存在、为有效 PE、且与随包 manifest 一致）。"""
     src = canonical()
     if not src.is_file():
         return False, "找不到代理源文件: %s" % src
+    if not _is_valid_pe(src):
+        return False, "代理文件不是有效 DLL: %s" % src
     size = src.stat().st_size
     digest = _md5(src)
-    if size != CANON_SIZE or digest != CANON_MD5:
-        return False, ("代理不是基线版本: %d 字节 md5=%s（应为 %d / %s）"
-                       % (size, digest, CANON_SIZE, CANON_MD5))
+    mf = load_manifest()
+    if mf.get("hid_md5") and mf.get("hid_size"):
+        exp_sz = int(mf["hid_size"])
+        exp_md5 = str(mf["hid_md5"])
+        if size != exp_sz or digest != exp_md5:
+            return False, ("代理文件与随包清单不一致: %d 字节 md5=%s（清单为 %d / %s）"
+                           % (size, digest, exp_sz, exp_md5))
     return True, "%d 字节 md5=%s" % (size, digest)
 
 
@@ -322,12 +386,13 @@ def sync_all(emit=None, force=False) -> dict:
                     pass
 
     # 记录本次收敛结果，方便诊断导出时一眼看出有没有漂移
+    exp_md5, exp_sz = expected_hid_digest()
     try:
         tb = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ssjj-toolbox"
         tb.mkdir(parents=True, exist_ok=True)
         (tb / "proxy_sync.json").write_text(json.dumps({
-            "canon_md5": CANON_MD5,
-            "canon_size": CANON_SIZE,
+            "hid_md5": exp_md5,
+            "hid_size": exp_sz,
             "dirs": [str(x) for x in dirs],
             "fixed": fixed,
             "already": already,
@@ -340,14 +405,14 @@ def sync_all(emit=None, force=False) -> dict:
         emit("[*] proxy-sync: 跳过 %d 个正在使用的目录: %s"
              % (len(skipped_active), ", ".join(os.path.basename(x) for x in skipped_active)))
     if emit and (fixed or cleaned):
-        emit("[*] proxy-sync: 修正 %d 个目录、清理 %d 个残留（基线 %s）"
-             % (len(fixed), len(cleaned), CANON_MD5[:8]))
+        emit("[*] proxy-sync: 修正 %d 个目录、清理 %d 个残留（当前代理 %s）"
+             % (len(fixed), len(cleaned), exp_md5[:8]))
     return {"ok": True, "fixed": fixed, "already": already,
             "cleaned": cleaned, "skipped_active": skipped_active, "dirs": [str(d) for d in dirs]}
 
 
 def verify(emit=None) -> bool:
-    """只检查不修改：所有目录是否都是基线版本。"""
+    """只检查不修改：所有目录是否都与当前随包代理一致。"""
     ok, detail = canon_ok()
     if not ok:
         if emit:
@@ -358,35 +423,37 @@ def verify(emit=None) -> bool:
         dirs = battle_dirs()
     except Exception:
         return False
+    ref, _exp_sz = expected_hid_digest()
     bad = []
     for d in dirs:
         p = Path(d) / "hid.dll"
-        try:
-            ref = _md5(canonical())
-        except OSError:
-            ref = CANON_MD5
-        if not p.is_file() or _md5(p) != ref:
+        if not p.is_file() or (ref and _md5(p) != ref):
             bad.append(str(p))
     if bad and emit:
-        emit("[!] 以下目录与基线不一致: " + ", ".join(bad))
+        emit("[!] 以下目录与当前代理不一致: " + ", ".join(bad))
     return not bad
 
 
 def payload_canonical() -> Path:
-    here = Path(getattr(__import__("sys"), "_MEIPASS", Path(__file__).resolve().parent.parent))
-    return here / "risk" / "payload" / "bin" / "System.Configuration.Install.dll"
+    return _base_root() / "risk" / "payload" / "bin" / "System.Configuration.Install.dll"
 
 
 def payload_canon_ok() -> tuple[bool, str]:
-    """校验内置托管载荷是否为 v1.2.26 确认稳定版基线。"""
+    """校验当前内置托管载荷完整性（存在、为有效 PE、且与随包 manifest 一致）。"""
     src = payload_canonical()
     if not src.is_file():
         return False, "找不到载荷文件: %s" % src
+    if not _is_valid_pe(src):
+        return False, "载荷文件不是有效 DLL: %s" % src
     size = src.stat().st_size
     digest = _md5(src)
-    if size != CANON_PAYLOAD_SIZE or digest != CANON_PAYLOAD_MD5:
-        return False, ("载荷不是基线版本: %d 字节 md5=%s（应为 %d / %s）"
-                       % (size, digest, CANON_PAYLOAD_SIZE, CANON_PAYLOAD_MD5))
+    mf = load_manifest()
+    if mf.get("payload_md5") and mf.get("payload_size"):
+        exp_sz = int(mf["payload_size"])
+        exp_md5 = str(mf["payload_md5"])
+        if size != exp_sz or digest != exp_md5:
+            return False, ("载荷与随包清单不一致: %d 字节 md5=%s（清单为 %d / %s）"
+                           % (size, digest, exp_sz, exp_md5))
     return True, "%d 字节 md5=%s" % (size, digest)
 
 

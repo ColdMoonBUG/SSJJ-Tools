@@ -24,28 +24,34 @@ class V2CleanupAndInstallerTest(unittest.TestCase):
         self.assertTrue(ok, detail)
         pok, pdetail = proxy_sync.payload_canon_ok()
         self.assertTrue(pok, pdetail)
+        exp_md5, exp_sz = proxy_sync.expected_hid_digest()
+        self.assertEqual(len(exp_md5), 32)
+        self.assertGreater(exp_sz, 0)
 
     def test_clean_local_abnormal_preserves_user_configs(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # 异常旧版文件
-            (root / "driver_on.txt").write_text("on", encoding="utf-8")
             (root / "risk_hard.txt").write_text("on", encoding="utf-8")
             (root / "gg_mode.txt").write_text("relay", encoding="utf-8")
-            (root / "driver").mkdir()
-            (root / "driver" / "probe.sys").write_bytes(b"old")
-            # 正常用户配置（必须保留）
+            (root / "drop_rejoin.txt").write_text("1", encoding="utf-8")
+            (root / "risk_payload").mkdir()
+            (root / "risk_payload" / "old.dll").write_bytes(b"old")
+            # 正式功能与正常用户配置（必须保留：含 v2.0.1+ 驱动开关）
+            (root / "driver_on.txt").write_text("on", encoding="utf-8")
             (root / "skin_swap.json").write_text('{"enabled": true, "rules": []}', encoding="utf-8")
             (root / "streamer_mode.json").write_text('{"enabled": false}', encoding="utf-8")
 
             before = cleanup.scan_environment(battle_dirs=[], data_dir=root)
             self.assertFalse(before["clean"])
-            self.assertIn("driver_on.txt", before["abnormal_local"])
-            self.assertIn("driver/", before["abnormal_local"])
+            self.assertIn("risk_hard.txt", before["abnormal_local"])
+            self.assertIn("risk_payload/", before["abnormal_local"])
+            self.assertNotIn("driver_on.txt", before["abnormal_local"])
 
             res = cleanup.clean_local_abnormal_files(data_dir=root)
             self.assertGreaterEqual(len(res["removed_files"]), 3)
             self.assertEqual(len(res["removed_dirs"]), 1)
+            self.assertTrue((root / "driver_on.txt").is_file())
             self.assertTrue((root / "skin_swap.json").is_file())
             self.assertTrue((root / "streamer_mode.json").is_file())
 

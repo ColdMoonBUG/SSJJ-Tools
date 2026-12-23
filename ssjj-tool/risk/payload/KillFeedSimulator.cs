@@ -6,7 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     /// <summary>
     /// 纯客户端本地击杀播报与连杀通报模拟器（零上行网络包）。
@@ -237,6 +237,7 @@ namespace SsjjRisk
         {
             try
             {
+                KillIconMod.OnKillEvent();
                 LogLocalDeathData(killData);
                 // 直播模式独立于换肤规则：无论是否开启换肤均先替换本机击杀/被击杀/助攻昵称
                 StreamerMode.ApplyToKillData(killData, WeaponSwapper.GetLocalPlayerId());
@@ -279,7 +280,10 @@ namespace SsjjRisk
 
         private static void ProcessKillData(object data)
         {
-            if (data == null || !WeaponSwapper.KillFeedSimEnabled) return;
+            bool simOn = WeaponSwapper.KillFeedSimEnabled;
+            bool badgeOn = WeaponSwapper.KillFeedBadgeEnabled;
+            bool tripleOn = WeaponSwapper.KillFeedTripleEnabled;
+            if (data == null || (!simOn && !badgeOn && !tripleOn)) return;
 
             int localId = WeaponSwapper.GetLocalPlayerId();
             int killerId = GetInt(data, _pKillPlayerId);
@@ -303,27 +307,35 @@ namespace SsjjRisk
                                !string.Equals(mappedSkin, origSkin, StringComparison.OrdinalIgnoreCase);
             if (!modelChanged && !skinChanged) return;
 
-            if (modelChanged) SetString(data, _pWeaponName, mappedWeapon);
-            if (skinChanged) SetString(data, _pWeaponSkinName, mappedSkin);
-
-            // 按目标武器/皮肤品质置位，让 KillMessageModel 自动加载 legend/hero/permanent 标与皮肤专属图标
-            string combined = ((mappedWeapon ?? "") + "|" + (mappedSkin ?? "")).ToLowerInvariant();
-            if (combined.IndexOf("legend", StringComparison.Ordinal) >= 0)
+            // 1) 本地模拟击杀播报（替换右上角击杀条武器/皮肤图标）
+            if (simOn)
             {
-                SetBool(data, _pIsLegend, true);
-                SetBool(data, _pPermanent, true);
-            }
-            else if (combined.IndexOf("hero", StringComparison.Ordinal) >= 0)
-            {
-                SetBool(data, _pIsHero, true);
-                SetBool(data, _pPermanent, true);
-            }
-            else if (skinChanged)
-            {
-                SetBool(data, _pPermanent, true);
+                if (modelChanged) SetString(data, _pWeaponName, mappedWeapon);
+                if (skinChanged) SetString(data, _pWeaponSkinName, mappedSkin);
             }
 
-            // 本地三杀及以上连杀聊天通报（纯本地入队，严禁发往服务端）
+            // 2) 专属徽标（按目标武器/皮肤品质置位，让 KillMessageModel 自动加载 legend/hero/permanent 标）
+            if (badgeOn)
+            {
+                string combined = ((mappedWeapon ?? "") + "|" + (mappedSkin ?? "")).ToLowerInvariant();
+                if (combined.IndexOf("legend", StringComparison.Ordinal) >= 0)
+                {
+                    SetBool(data, _pIsLegend, true);
+                    SetBool(data, _pPermanent, true);
+                }
+                else if (combined.IndexOf("hero", StringComparison.Ordinal) >= 0)
+                {
+                    SetBool(data, _pIsHero, true);
+                    SetBool(data, _pPermanent, true);
+                }
+                else if (skinChanged)
+                {
+                    SetBool(data, _pPermanent, true);
+                }
+            }
+
+            // 3) 本地三杀及以上连杀聊天通报（纯本地入队，严禁发往服务端）
+            if (!tripleOn) return;
             int curKillNum = GetInt(data, _pCurKillNum);
             if (curKillNum < 3)
             {

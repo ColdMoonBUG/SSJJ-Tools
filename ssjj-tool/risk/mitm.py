@@ -345,12 +345,73 @@ def _probe_installed():
     return False
 
 
+def _ssjj_thumbprints():
+    """枚举所有 subject 含 SSJJ Toolbox 的根证书，返回 [("CurrentUser"|"LocalMachine", THUMBPRINT)]。
+
+    只枚举不删除：从 Root 存储删证书必须走 certutil（静默），
+    用 PowerShell 的 Remove-Item 会弹系统确认框，无窗口进程会卡死。
+    """
+    ps = (
+        "$out=@();"
+        "foreach($loc in 'CurrentUser','LocalMachine'){"
+        "  $out += Get-ChildItem (\"Cert:\\$loc\\Root\") -ErrorAction SilentlyContinue |"
+        "    Where-Object { $_.Subject -match 'SSJJ Toolbox' } |"
+        "    ForEach-Object { $loc + '|' + $_.Thumbprint }"
+        "}; $out"
+    )
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=25,
+                           creationflags=0x08000000)
+        out = []
+        for line in (r.stdout or "").splitlines():
+            line = line.strip()
+            if "|" in line:
+                loc, tp = line.split("|", 1)
+                if loc in ("CurrentUser", "LocalMachine") and len(tp) >= 32:
+                    out.append((loc, tp))
+        return out
+    except Exception:
+        return []
+
+
+def purge_ca_certs():
+    """删掉证书库里所有同名 CA（不管是不是当前这份文件对应的）。
+
+    历史问题：老版本 uninstall_ca 只删「当前 CA 文件」的指纹，
+    一旦重新生成 CA（或清理过文件），旧证书就永久残留——
+    实测一台机器攒了 18 张，导致别的软件 TLS 校验报 unknown authority。
+    """
+    removed, failed = [], []
+    for loc, tp in _ssjj_thumbprints():
+        args = (["-user", "-delstore", "Root", tp] if loc == "CurrentUser"
+                else ["-delstore", "Root", tp])
+        try:
+            r = subprocess.run(["certutil"] + args, capture_output=True,
+                               creationflags=0x08000000, timeout=20)
+            if r.returncode == 0:
+                removed.append((loc, tp))
+            else:
+                failed.append((loc, tp, r.returncode))
+        except Exception as exc:
+            failed.append((loc, tp, repr(exc)))
+    _INST.update(ts=0.0, val=False)
+    return removed, failed
+
+
 def install_ca():
     """把根 CA 装进 Root 存储。返回 (ok, 日志行)"""
     ensure_ca()
-    if ca_installed(fresh=True):
-        return True, ["[*] 根 CA 已在 Root 存储中（缩略码 %s）" % ca_thumbprint()[:16]]
     lines = []
+    # 先清掉历史遗留的同名 CA，保证库里始终只有一张
+    removed, failed = purge_ca_certs()
+    for loc, tp in removed:
+        lines.append("[*] 已清理旧 CA: %s %s" % (loc, tp[:16]))
+    for loc, tp, why in failed:
+        lines.append("[!] 旧 CA 清理失败: %s %s (%s)" % (loc, tp[:16], why))
+    if ca_installed(fresh=True):
+        return True, lines + ["[*] 根 CA 已在 Root 存储中（%s）" % ca_thumbprint()[:16]]
     store = "Root"
     # 先试「当前用户」Root：AIR/Flash 与 .NET 都会认，且不需要提权
     for args in (["-user", "-addstore", "-f", store, CA_CER],
@@ -370,24 +431,37 @@ def install_ca():
 
 
 def uninstall_ca():
-    ok = True
+    """从 Root 存储移除根 CA —— 按 subject 全量清理，不只删当前那份文件的指纹。
+
+    只删当前指纹会留下历史遗留（每重新生成一次 CA 就多一张），
+    实测有机器攒到 18 张同名根证书，导致别的软件 TLS 校验直接报
+    certificate signed by unknown authority。
+    """
     lines = []
-    tp = ca_thumbprint()
-    if not tp:
-        return False, ["[!] 没有本地 CA 证书文件"]
-    for args in (["-user", "-delstore", "Root", tp], ["-delstore", "Root", tp]):
-        r = subprocess.run(["certutil"] + args, capture_output=True, creationflags=0x08000000)
-        lines.append("[*] certutil %s → %d" % (" ".join(args[:-1]), r.returncode))
-    if ca_installed(fresh=True):
-        ok = False
-        lines.append("[!] 根证书仍在存储里（可能装着两份，用 certmgr.msc 手动删 %s）" % tp[:16])
-    else:
-        lines.append("[OK] 根 CA 已从存储移除")
+    removed, failed = purge_ca_certs()
+    for loc, tp in removed:
+        lines.append("[OK] 已移除 CA: %s %s" % (loc, tp[:16]))
+    for loc, tp, why in failed:
+        lines.append("[!] 移除失败: %s %s (%s)" % (loc, tp[:16], why))
+    if not removed and not failed:
+        lines.append("[*] 证书库里没有 SSJJ Toolbox 根证书")
+    # 再确认一次
+    left = _ssjj_thumbprints()
+    if left:
+        lines.append("[!] 仍有 %d 张残留，请用 certmgr.msc 手动删除" % len(left))
     _INST.update(ts=0.0, val=False)
-    return ok, lines
+    return not left, lines
 
 
 def cleanup():
+    """清掉 CA/叶证书文件 —— 删文件前先把证书从系统库里撤掉。
+
+    顺序很重要：文件一旦删掉，就再也算不出指纹，旧证书会永久留在证书库里。
+    """
+    try:
+        purge_ca_certs()
+    except Exception:
+        pass
     names = [CA_KEY, CA_CRT, CA_CER, LEAF_KEY, LEAF_CRT,
              os.path.join(CA_DIR, "leaf.hosts")]
     n = 0
@@ -712,9 +786,34 @@ def _serve_request(L, tls, head, host, body=b""):
                                      cache_control="no-cache, no-store, max-age=0"))
         record(path, host, 200, len(payload), local=True)
         return keep
+    if cacheable:
+        try:
+            try:
+                import bg_mod as _bg_mod
+            except ModuleNotFoundError:
+                from toolbox import bg_mod as _bg_mod
+            _bg_ov = _bg_mod.resolve_cdn_override(path)
+        except Exception:
+            _bg_ov = None
+        if _bg_ov is not None:
+            _bg_bytes, _bg_ctype = _bg_ov
+            tls.sendall(L.build_response(200, _bg_bytes, _bg_ctype,
+                                         head_only=(method == "HEAD"), keep_alive=keep,
+                                         cache_control="no-cache, no-store, max-age=0"))
+            record(path, host, 200, len(_bg_bytes), local=True)
+            return keep
     dst = L.path_to_file(path) if cacheable else None
     if dst and os.path.isfile(dst) and os.path.getsize(dst) > 0:
         data0 = open(dst, "rb").read()
+        if "/sign_" in path.lower() and path.split("?", 1)[0].lower().endswith(".xml"):
+            try:
+                try:
+                    import bg_mod as _bg_m
+                except ModuleNotFoundError:
+                    from toolbox import bg_mod as _bg_m
+                data0 = _bg_m.patch_sign_manifest(path, data0)
+            except Exception:
+                pass
         ext = os.path.splitext(dst)[1]
         tls.sendall(L.build_response(200, data0, _ctype(ext), head_only=(method == "HEAD"), keep_alive=keep))
         with L._slk:

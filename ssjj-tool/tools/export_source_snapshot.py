@@ -21,14 +21,15 @@ SKIP_DIRS = {
     "versions", "risk_payload", "bin", "obj", "captures", "build",
     "dist", "release", "_analysis", "_backups", "_shots", "_snapshots",
     "_bundle_test", "_extract_backup", "static_backup", "static_mods",
-    "lobby_res_cache", "risk_ca", ".tmp",
+    "lobby_res_cache", "risk_ca", ".tmp", "NP逆向包", "nuget",
 }
 SKIP_SUFFIXES = {
     ".dll", ".exe", ".lib", ".obj", ".sys", ".spec", ".zip",
-    ".log", ".dmp", ".pyc", ".pid", ".swf",
+    ".log", ".dmp", ".pyc", ".pid", ".swf", ".des", ".bin",
+    ".nupkg", ".pdb", ".bsdiff",
 }
 SKIP_NAMES = {"payload_dll.h", "quick_login.json", "toolbox_settings.json",
-              "risk_config.json", "upstream.json"}
+              "risk_config.json", "risk_config_minpatch.json", "upstream.json"}
 
 
 def _git(*args: str) -> str:
@@ -57,10 +58,25 @@ def export() -> dict:
     if DEST.resolve().parent != ROOT.resolve():
         raise RuntimeError("snapshot target is outside the source workspace")
     DEST.mkdir(exist_ok=True)
+    current = set(source_files())
+    previous_manifest = DEST / "SNAPSHOT_MANIFEST.json"
+    if previous_manifest.is_file():
+        previous = json.loads(previous_manifest.read_text(encoding="utf-8"))
+        for item in previous.get("files", []):
+            relative = Path(item["path"])
+            if relative in current or relative.is_absolute() or ".." in relative.parts:
+                continue
+            stale = DEST / relative
+            if stale.is_symlink() or not stale.resolve().is_relative_to(DEST.resolve()):
+                raise RuntimeError("unsafe snapshot path: " + str(stale))
+            if stale.is_file():
+                stale.unlink()
     entries = []
-    for relative in source_files():
+    for relative in sorted(current):
         source = ROOT / relative
         target = DEST / relative
+        if target.is_symlink() or not target.resolve().is_relative_to(DEST.resolve()):
+            raise RuntimeError("unsafe snapshot path: " + str(target))
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
         payload = source.read_bytes()

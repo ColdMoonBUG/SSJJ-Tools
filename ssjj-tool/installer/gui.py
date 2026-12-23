@@ -63,7 +63,7 @@ class InstallerApp(tk.Tk):
         head.pack(fill="x", padx=16, pady=(14, 4))
         ttk.Label(head, text="生死狙击工具箱 v%s" % self.version,
                   font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
-        ttk.Label(head, text="基于 v1.2.26 稳定基线 · 自动识别目录 · 清理旧版异常残留与冲突代理",
+        ttk.Label(head, text="动态随包校验 · 自动识别目录 · 清理旧版异常残留与冲突代理",
                   foreground="#555").pack(anchor="w", pady=(2, 0))
 
         # ---------------- 工具箱安装目录
@@ -88,7 +88,7 @@ class InstallerApp(tk.Tk):
         comp.pack(fill="x", **pad)
         opts = (
             ("结束旧版本进程并清理旧版异常残留文件（推荐）", self.var_clean_old),
-            ("清理战斗目录冲突 DLL 并部署 v1.2.26 基线代理（推荐）", self.var_proxy),
+            ("清理战斗目录冲突 DLL 并部署当前版本代理（推荐）", self.var_proxy),
             ("创建桌面快捷方式", self.var_desktop),
             ("创建开始菜单快捷方式", self.var_startmenu),
             ("安装完成后立即启动工具箱", self.var_launch),
@@ -128,12 +128,8 @@ class InstallerApp(tk.Tk):
         else:
             parts.append("缺少主程序素材")
         if hid.is_file():
-            try:
-                digest = S._md5(hid)
-                ok = hid.stat().st_size == S.CANON_SIZE and digest == S.CANON_MD5
-                parts.append("基线代理 %s（%s）" % (digest[:8], "v1.2.26 校验通过" if ok else "校验不符"))
-            except OSError:
-                parts.append("代理读取失败")
+            ok, info = S.verify_asset_hid(hid)
+            parts.append("内置代理 %s（%s）" % (info[:8] if ok else "异常", "校验通过" if ok else info))
         self.lb_info.config(text="  ·  ".join(parts))
 
     def _browse_install(self) -> None:
@@ -253,11 +249,12 @@ class InstallerApp(tk.Tk):
             startmenu=self.var_startmenu.get(),
             emit=self._emit,
         )
+        hid_ok, hid_info = S.verify_asset_hid(S.assets_dir() / S.HID_NAME)
         (target / "install.json").write_text(json.dumps({
             "app": S.APP_NAME,
             "version": self.version,
             "installed_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            "proxy_md5": S.CANON_MD5,
+            "proxy_md5": hid_info if hid_ok else "",
             "game_dir": str(game_root) if game_root else "",
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         S.write_uninstall_registry(dst, self.version, emit=self._emit)

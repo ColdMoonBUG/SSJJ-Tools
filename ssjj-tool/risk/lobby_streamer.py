@@ -14,11 +14,88 @@ from pathlib import Path
 import swf_fps
 
 
-_BASE_SHA256 = "eccd118a33474dc495104d416493b21b42e8ab69c141d062b5097b60678adef3"
-_TEMPLATE_SHA256 = "4104bf3cc2ac51c64d75fb6c5e9256a4b1de94ab6319f1e2f3f80e44ccc9ee5b"
+_BASE_SHA256 = "52bc2fbb3150c2b0dc194c51aabe4d15953137eddd8ac52eff3a251a8af321ce"
+_TEMPLATE_SHA256 = "591237d015ca324c9c634ab29d89b79e47660171417918907a2fd6723b3b9a92"
 _PLACEHOLDER = b"C:\\__SSJJ_STREAMER_CONFIG__|" + b"~" * 512
-CONFIG_ENDPOINT = "/__ssjj_streamer_config__.json"
-_DELTA = Path(__file__).resolve().parent / "data" / "lobby_streamer_eccd118a_report.bsdiff"
+CONFIG_ENDPOINT = "http://cdn.4399ssjj.com/__ssjj_streamer_config__.json"
+_DATA_DIR = Path(__file__).resolve().parent / "data"
+_DELTA = _DATA_DIR / "lobby_streamer_50e06a54_report.bsdiff"
+
+# 兼容历史与不同区服同步节奏的大厅版本，防止缓存或延迟更新区服失效
+_LEGACY_TARGETS = {
+    # 2026-12-17 (Lobby_74dce453ed9f8ff02c9953a0d1f0d908.swf, 如 s4)
+    "3525adee1a5f983193850ef83bab1595e6b5b22483d2203a2801c433e6db9c77": (
+        "22596343f146a294c66e00f40d807bac5cc0213a6761ffef7f375bcfccdf7830",
+        _DATA_DIR / "lobby_streamer_74dce453_report.bsdiff",
+    ),
+    # 2026-12-14 (Lobby_9cb12ebb9fd9ad56456b88274b842abb.swf)
+    "93fab375304d9567a6b5f275779406914b301b23558bf330de2356ef2928f5ba": (
+        "c449a98a8f9521a78d0dbe48e349c772c234f0e90ab42bd86517872f2ae0a549",
+        _DATA_DIR / "lobby_streamer_9cb12ebb_report.bsdiff",
+    ),
+    # 早期基线 (Lobby_233fffe94db6bd2338e9e2c5c230889d.swf)
+    "eccd118a33474dc495104d416493b21b42e8ab69c141d062b5097b60678adef3": (
+        "4104bf3cc2ac51c64d75fb6c5e9256a4b1de94ab6319f1e2f3f80e44ccc9ee5b",
+        _DATA_DIR / "lobby_streamer_eccd118a_report.bsdiff",
+    ),
+}
+
+
+def _lookup_target(body_sha256):
+    if body_sha256 == _BASE_SHA256:
+        return _TEMPLATE_SHA256, _DELTA
+    return _LEGACY_TARGETS.get(body_sha256)
+
+
+def _known_template_hashes():
+    hashes = {_TEMPLATE_SHA256}
+    for tpl_hash, _delta_path in _LEGACY_TARGETS.values():
+        hashes.add(tpl_hash)
+    return hashes
+
+
+def _template_hash_for_source(source):
+    try:
+        body, _sig = swf_fps.decode(Path(source).read_bytes())
+        hit = _lookup_target(hashlib.sha256(body).hexdigest())
+        if hit:
+            return hit[0]
+    except Exception:
+        pass
+    return _TEMPLATE_SHA256
+
+
+_SUPPORT_CACHE = {}
+
+
+def is_supported_lobby(source):
+    """检查指定大厅 SWF 是否受直播补丁支持（或本身已是已补丁版本）。"""
+    p = Path(source)
+    try:
+        st = p.stat()
+    except OSError:
+        return False, "missing"
+    if not p.is_file():
+        return False, "missing"
+    cache_key = (str(p), st.st_mtime_ns, st.st_size)
+    cached = _SUPPORT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        body, _sig = swf_fps.decode(p.read_bytes())
+    except Exception:
+        result = (False, "invalid-swf")
+        _SUPPORT_CACHE[cache_key] = result
+        return result
+    digest = hashlib.sha256(body).hexdigest()
+    if _lookup_target(digest) is not None:
+        result = (True, "supported")
+    elif CONFIG_ENDPOINT.encode("ascii") in body:
+        result = (True, "already-patched")
+    else:
+        result = (False, "unsupported:" + digest[:12])
+    _SUPPORT_CACHE[cache_key] = result
+    return result
 
 
 def read_config_payload(config_path):
@@ -95,16 +172,21 @@ def prepare_variant(source, output_dir, config_path):
 
     blob = source.read_bytes()
     body, signature = swf_fps.decode(blob)
-    if hashlib.sha256(body).hexdigest() != _BASE_SHA256:
+    target = _lookup_target(hashlib.sha256(body).hexdigest())
+    if target is None:
         raise ValueError("大厅版本不匹配，未生成直播实验版")
-    template = _apply_delta(body, _DELTA.read_bytes())
-    if hashlib.sha256(template).hexdigest() != _TEMPLATE_SHA256:
+    expected_template_sha256, delta_path = target
+    template = _apply_delta(body, delta_path.read_bytes())
+    if hashlib.sha256(template).hexdigest() != expected_template_sha256:
         raise ValueError("直播实验补丁校验失败")
-    if template.count(_PLACEHOLDER) != 1:
-        raise ValueError("直播配置入口校验失败")
     endpoint_bytes = CONFIG_ENDPOINT.encode("ascii")
-    replacement = endpoint_bytes + b"|" + b"~" * (len(_PLACEHOLDER) - len(endpoint_bytes) - 1)
-    patched = template.replace(_PLACEHOLDER, replacement, 1)
+    if template.count(_PLACEHOLDER) == 1:
+        replacement = endpoint_bytes + b"|" + b"~" * (len(_PLACEHOLDER) - len(endpoint_bytes) - 1)
+        patched = template.replace(_PLACEHOLDER, replacement, 1)
+    elif template.count(endpoint_bytes) == 1:
+        patched = template
+    else:
+        raise ValueError("直播配置入口校验失败")
     props = blob[12:17] if signature == "ZWS" else None
     result = swf_fps.encode(patched, signature.encode(), blob[3], props)
     checked, _ = swf_fps.decode(result)
@@ -160,12 +242,16 @@ def install(paras_path, cache_dir, manifest_path, config_path):
             original_name = manifest.get("original")
             if not isinstance(original_name, str) or original_name != os.path.basename(original_name):
                 raise ValueError("实验大厅原文件名无效")
-            if manifest.get("template_sha256") != _TEMPLATE_SHA256:
+            expected_tpl = _template_hash_for_source(cache_dir / original_name)
+            if (manifest.get("template_sha256") != expected_tpl
+                    or manifest.get("config_endpoint") != CONFIG_ENDPOINT):
                 variant = prepare_variant(cache_dir / original_name, cache_dir, config_path)
                 if (_read_json(paras_path).get("lobbyFileName") != current
                         or _read_json(manifest_path) != manifest):
                     raise ValueError("构建期间大厅配置发生变化，请重试")
-                new_manifest = dict(manifest, variant=variant.name, template_sha256=_TEMPLATE_SHA256)
+                new_manifest = dict(manifest, variant=variant.name,
+                                    template_sha256=expected_tpl,
+                                    config_endpoint=CONFIG_ENDPOINT)
                 if current != original_name:
                     new_manifest["previous_variant"] = current
                 _write_json(manifest_path, new_manifest)
@@ -178,13 +264,27 @@ def install(paras_path, cache_dir, manifest_path, config_path):
             if variant_name != expected:
                 raise ValueError("实验大厅文件校验失败，请先恢复大厅")
             return {"original": manifest["original"], "variant": variant_name, "already_active": True}
-        raise ValueError("检测到未恢复的实验大厅记录，请先恢复大厅")
+        # 官方大厅已随版本更新为新文件（paras.dat 不再指向上一版或其实验变体）时，
+        # 自动按当前官方大厅重新生成补丁，避免旧记录卡死升级。
+        original = cache_dir / current
+        variant = prepare_variant(original, cache_dir, config_path)
+        if _read_json(paras_path).get("lobbyFileName") != current:
+            raise ValueError("构建期间大厅配置发生变化，请重试")
+        new_manifest = {
+            "original": current,
+            "variant": variant.name,
+            "config_path": str(Path(config_path)),
+            "template_sha256": _template_hash_for_source(original),
+            "config_endpoint": CONFIG_ENDPOINT,
+        }
+        _write_json(manifest_path, new_manifest)
+        return {"original": current, "variant": variant.name, "already_active": False}
     original = cache_dir / current
     variant = prepare_variant(original, cache_dir, config_path)
     if _read_json(paras_path).get("lobbyFileName") != current:
         raise ValueError("构建期间大厅配置发生变化，请重试")
     manifest = {"original": current, "variant": variant.name, "config_path": str(Path(config_path)),
-                "template_sha256": _TEMPLATE_SHA256}
+                "template_sha256": _template_hash_for_source(original), "config_endpoint": CONFIG_ENDPOINT}
     _write_json(manifest_path, manifest)
     return {"original": current, "variant": variant.name, "already_active": False}
 
@@ -218,7 +318,8 @@ def _prepare_bootstrap_variant(original, manifest_path, cache_dir, config_path,
     variant = prepare_variant(source, cache_dir, config_path)
     manifest = {"original": original, "variant": variant.name,
                 "config_path": str(Path(config_path)),
-                "template_sha256": _TEMPLATE_SHA256}
+                "template_sha256": _template_hash_for_source(source),
+                "config_endpoint": CONFIG_ENDPOINT}
     _write_json(manifest_path, manifest)
     return "prepared"
 
@@ -245,7 +346,8 @@ def rewrite_bootstrap(path, body, headers, manifest_path, cache_dir, config_path
             manifest = {}
         if (manifest.get("original") != advertised
                 or manifest.get("config_path") != str(Path(config_path))
-                or manifest.get("template_sha256") != _TEMPLATE_SHA256
+                or manifest.get("template_sha256") not in _known_template_hashes()
+                or manifest.get("config_endpoint") != CONFIG_ENDPOINT
                 or not isinstance(manifest.get("variant"), str)
                 or not (Path(cache_dir) / manifest["variant"]).is_file()):
             state = _prepare_bootstrap_variant(

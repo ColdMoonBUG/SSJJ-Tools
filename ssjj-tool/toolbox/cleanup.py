@@ -19,21 +19,23 @@ import sys
 import time
 from pathlib import Path
 
-# v1.2.26 确认稳定版二进制基线
-CANON_HID_MD5 = "4a45b283218558b1e752063adcc5827b"
-CANON_HID_SIZE = 175616
-CANON_PAYLOAD_MD5 = "1bbeb19506197854bc214dfcc20171fa"
-CANON_PAYLOAD_SIZE = 145408
+def _expected_hid_digest() -> tuple[str, int]:
+    """从随包代理清单或内置 hid.dll 动态获取当前版本期望的 (md5, size)。"""
+    try:
+        from risk import proxy_sync as _psync
+        return _psync.expected_hid_digest()
+    except Exception:
+        return "", 0
 
 # 旧版本 / 实验版本遗留在 %LOCALAPPDATA%\ssjj-toolbox 的异常文件（白名单外精确清理）
+# 注意：driver_on.txt / driver 目录 / proxy_sync_off.txt 自 2.0.1 起是正式功能，
+# 不再是"实验残留"，清掉会导致驱动文件丢失、开关被重置。
 ABNORMAL_LOCAL_FILES = (
-    "driver_on.txt",
     "risk_hard.txt",
     "gg_mode.txt",
     "drop_delay_ms.txt",
     "drop_rejoin.txt",
     "rejoin_only.txt",
-    "proxy_sync_off.txt",
     "local_client_protocol.log",
     "gg_activity.log",
     "npgg_timeline.log",
@@ -42,7 +44,6 @@ ABNORMAL_LOCAL_FILES = (
 )
 
 ABNORMAL_LOCAL_DIRS = (
-    "driver",
     "risk_payload",
 )
 
@@ -174,8 +175,9 @@ def clean_local_abnormal_files(emit=None, data_dir: Path | None = None) -> dict:
 def clean_battle_leftovers(battle_dirs: list[Path] | None = None,
                            remove_mismatched_hid: bool = True,
                            remove_all_hid: bool = False,
+                           skip_busy: bool = False,
                            emit=None) -> dict:
-    """清理各游戏 battle\\*_64 目录中的冲突 DLL、改名残留与非基线 hid.dll。"""
+    """清理各游戏 battle\\*_64 目录中的冲突 DLL、改名残留与非当前版本 hid.dll。"""
     if battle_dirs is None:
         try:
             from risk.proxy import battle_dirs as _bdirs
@@ -185,12 +187,23 @@ def clean_battle_leftovers(battle_dirs: list[Path] | None = None,
     else:
         dirs = [Path(d) for d in battle_dirs]
 
+    exp_md5, exp_size = _expected_hid_digest()
     removed: list[str] = []
     failed: list[str] = []
+    skipped: list[str] = []
 
     for d in dirs:
         if not d.is_dir():
             continue
+        if skip_busy:
+            try:
+                from risk import proxy_sync as _psync
+                busy, why = _psync.dir_busy(d)
+                if busy:
+                    skipped.append("%s(%s)" % (d.name, why))
+                    continue
+            except Exception:
+                pass
         # 1. 清理固定冲突与残留文件 + .bak-* 临时文件
         candidates = [d / name for name in BATTLE_CONFLICT_FILES]
         try:
@@ -215,13 +228,13 @@ def clean_battle_leftovers(battle_dirs: list[Path] | None = None,
             except OSError as exc:
                 failed.append("%s (%s)" % (fp, exc))
 
-        # 2. 检查 hid.dll
+        # 2. 检查 hid.dll（与当前随包版本不一致则清理，确保升级后不会加载到旧版）
         hid = d / "hid.dll"
         if hid.is_file():
             should_remove = remove_all_hid
-            if not should_remove and remove_mismatched_hid:
+            if not should_remove and remove_mismatched_hid and exp_md5 and exp_size:
                 try:
-                    if hid.stat().st_size != CANON_HID_SIZE or md5_file(hid) != CANON_HID_MD5:
+                    if hid.stat().st_size != exp_size or md5_file(hid) != exp_md5:
                         should_remove = True
                 except OSError:
                     should_remove = True
@@ -234,7 +247,7 @@ def clean_battle_leftovers(battle_dirs: list[Path] | None = None,
 
     if emit and removed:
         emit("[*] 战斗目录已清理 %d 个冲突/旧版文件" % len(removed))
-    return {"removed": removed, "failed": failed, "dirs": [str(d) for d in dirs]}
+    return {"removed": removed, "failed": failed, "skipped": skipped, "dirs": [str(d) for d in dirs]}
 
 
 def scan_environment(battle_dirs: list[Path] | None = None, data_dir: Path | None = None) -> dict:
@@ -258,6 +271,7 @@ def scan_environment(battle_dirs: list[Path] | None = None, data_dir: Path | Non
     else:
         dirs = [Path(d) for d in battle_dirs]
 
+    exp_md5, exp_size = _expected_hid_digest()
     battle_issues = []
     for d in dirs:
         if not d.is_dir():
@@ -268,8 +282,8 @@ def scan_environment(battle_dirs: list[Path] | None = None, data_dir: Path | Non
         hid = d / "hid.dll"
         if hid.is_file():
             try:
-                if hid.stat().st_size != CANON_HID_SIZE or md5_file(hid) != CANON_HID_MD5:
-                    battle_issues.append("%s/hid.dll(非基线:%s)" % (d.name, md5_file(hid)[:8]))
+                if exp_md5 and exp_size and (hid.stat().st_size != exp_size or md5_file(hid) != exp_md5):
+                    battle_issues.append("%s/hid.dll(旧版本:%s)" % (d.name, md5_file(hid)[:8]))
             except OSError:
                 battle_issues.append("%s/hid.dll(读取失败)" % d.name)
 

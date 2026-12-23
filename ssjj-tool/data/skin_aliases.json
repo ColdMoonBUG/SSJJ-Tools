@@ -1,0 +1,5 @@
+{
+ "_comment": "补录层：静态表(weapon_catalog.json)里没有、但游戏里真实存在的皮肤/道具名。skins 里每条: code/name/id/weapons/desc/source/verified。tid_names: 库存 tid -> 名字。可用 python -m protocol_client.mp_bridge discover --apply 自动追加。",
+ "skins": [],
+ "tid_names": {}
+}

@@ -56,15 +56,16 @@ HARNESS = r"""
 using System;
 using System.Collections;
 using System.Reflection;
-namespace SsjjRisk {
+namespace System.Configuration.Internal {
     internal static class Loader { public static void Log(string text) { } }
+    internal static class RoleMod { public static void ApplyToPlayerBasicInfo(object current, bool isMyPlayer) { } }
     internal static class WeaponSwapper {
         public static int LocalId;
         public static int GetLocalPlayerId() { return LocalId; }
     }
 }
 public static class Program {
-    static readonly Type Mode = typeof(SsjjRisk.StreamerMode);
+    static readonly Type Mode = typeof(System.Configuration.Internal.StreamerMode);
     const BindingFlags Private = BindingFlags.Static | BindingFlags.NonPublic;
     static object Call(string method, params object[] args) => Mode.GetMethod(method, Private).Invoke(null, args);
     static void Set(string field, object value) => Mode.GetField(field, Private).SetValue(null, value);
@@ -118,12 +119,12 @@ public static class Program {
         current.GetType().GetProperty("PlayerName").SetValue(current, "actual");
         current.GetType().GetProperty("DName").SetValue(current, "[联一]");
         Call("ResolvePlayerMembers", player.GetType());
-        SsjjRisk.WeaponSwapper.LocalId = 0;
+        System.Configuration.Internal.WeaponSwapper.LocalId = 0;
         Call("ProcessLocalPlayerEntity", player);
         Require((string)Prop(current, "DName") == "[电1]", "battle server abbreviation did not update");
         Require((string)Prop(current, "PlayerName") == "[电1]alias", "entity player name lost server prefix");
         Require((string)Prop(mine, "PlayerName") == "actual", "unknown ID modified a scoreboard row");
-        SsjjRisk.WeaponSwapper.LocalId = 42;
+        System.Configuration.Internal.WeaponSwapper.LocalId = 42;
         Set("_scoreSyncAttempted", false);
         Call("ProcessLocalPlayerEntity", player);
         Require((string)Prop(mine, "PlayerName") == "[电1]alias", "late ID did not add server prefix");
@@ -240,11 +241,13 @@ class StreamerScoreRuntimeTest(unittest.TestCase):
                 '<TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>', encoding="utf-8")
             (fake / "Game.cs").write_text(GAME, encoding="utf-8")
             streamer = escape(str(ROOT / "risk" / "payload" / "StreamerMode.cs"))
+            chat_mute = escape(str(ROOT / "risk" / "payload" / "ChatMute.cs"))
             (main / "main.csproj").write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
                 '<TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType>'
                 '</PropertyGroup><ItemGroup><Compile Include="' + streamer +
-                '" Link="StreamerMode.cs" /></ItemGroup></Project>', encoding="utf-8")
+                '" Link="StreamerMode.cs" /><Compile Include="' + chat_mute +
+                '" Link="ChatMute.cs" /></ItemGroup></Project>', encoding="utf-8")
             (main / "Program.cs").write_text(HARNESS, encoding="utf-8")
             for project in (fake, main):
                 result = subprocess.run(["dotnet", "build", "--nologo", "-v:q"], cwd=project,

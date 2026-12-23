@@ -5,7 +5,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     // 只改变第一人称动画器的显示时间，不改 ViewAnimComponent 或服务端快照。
     internal static class InspectPlayback
@@ -510,13 +510,33 @@ namespace SsjjRisk
             return null;
         }
 
+        private static string FormatParams(MethodInfo m)
+        {
+            if (m == null) return "<null>";
+            ParameterInfo[] ps = m.GetParameters();
+            string[] parts = new string[ps.Length];
+            for (int i = 0; i < ps.Length; i++)
+                parts[i] = ps[i].ParameterType.Name + " " + ps[i].Name;
+            return m.ReturnType.Name + " " + m.Name + "(" + string.Join(", ", parts) + ")";
+        }
+
+        private static Delegate FailCreate(string reason, MethodInfo original)
+        {
+            Loader.Log("[skin] 长检视 Create 失败: " + reason + " | sig=" + FormatParams(original) +
+                       " static=" + (original != null && original.IsStatic));
+            return null;
+        }
+
         internal static Delegate Create(MethodInfo original)
         {
+            if (original == null) return FailCreate("original=null", null);
             ParameterInfo[] ps = original.GetParameters();
+            // 仅挂接已验证 ABI 的 7 参数签名；8 参数含值类型 Nullable<float> 栈参，
+            // Mono DynamicMethod 委托直接替换会导致第一人称手模与武器动画器异常消失。
             if (original.IsStatic || original.ReturnType != typeof(void) || ps.Length != 7 ||
                 ps[3].ParameterType != typeof(int).MakeByRefType() ||
                 ps[4].ParameterType != typeof(int) || ps[6].ParameterType != typeof(float))
-                return null;
+                return FailCreate("PlayHandAnimation 签名不匹配 (len=" + ps.Length + ")", original);
 
             Type animator = ps[0].ParameterType;
             Type view = ps[2].ParameterType;
@@ -531,7 +551,7 @@ namespace SsjjRisk
                         "Assets.Sources.Components.Interface.Info.AnimState.IAnimStateInfo", false);
                     if (stateType != null) break;
                 }
-            if (stateType == null) return null;
+            if (stateType == null) return FailCreate("未找到 IAnimStateInfo", original);
             PropertyInfo loop = Property(stateType, "IsLoop");
             PropertyInfo state = Property(stateType, "StateId");
             PropertyInfo name = Property(view, "AnimationName");
@@ -544,9 +564,25 @@ namespace SsjjRisk
                 getAnimDuration == null || play == null ||
                 loop.PropertyType != typeof(bool) || state.PropertyType != typeof(int) ||
                 name.PropertyType != typeof(string) || getAnimDuration.ReturnType != typeof(float))
-                return null;
+            {
+                string missing =
+                    (loop == null ? "IsLoop=null " : "IsLoop:" + loop.PropertyType.Name + " ") +
+                    (state == null ? "StateId=null " : "StateId:" + state.PropertyType.Name + " ") +
+                    (name == null ? "AnimationName=null " : "AnimationName:" + name.PropertyType.Name + " ") +
+                    (getDuration == null ? "GetViewAnimDuration=null " : "GetViewAnimDuration:ok ") +
+                    (getAnimDuration == null ? "GetAnimDuration=null " : "GetAnimDuration:" + getAnimDuration.ReturnType.Name + " ") +
+                    (play == null ? "PlayAtFixedTime(8)=null " : "PlayAtFixedTime(8):ok ");
+                try
+                {
+                    foreach (MethodInfo cand in animator.GetMethods(All))
+                        if (cand.Name == "PlayAtFixedTime")
+                            missing += " | cand=" + FormatParams(cand);
+                }
+                catch { }
+                return FailCreate("依赖成员不匹配: " + missing, original);
+            }
 
-            Type[] args = new Type[8];
+            Type[] args = new Type[ps.Length + 1];
             args[0] = original.DeclaringType;
             for (int i = 0; i < ps.Length; i++) args[i + 1] = ps[i].ParameterType;
             DynamicMethod dm = new DynamicMethod("SsjjVisualInspectPlayback",

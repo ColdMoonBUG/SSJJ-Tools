@@ -45,7 +45,7 @@ class LanzouUpdateTest(unittest.TestCase):
         ]
         with patch.object(lanzou_update, "list_folder", return_value=entries), \
              patch.object(updater, "APP_VERSION", "1.2.7"):
-            info = updater.check_update()
+            info = updater.check_update_lanzou()
         self.assertTrue(info["ok"])
         self.assertTrue(info["has_update"])
         self.assertEqual(info["latest"], "1.2.8")
@@ -54,12 +54,12 @@ class LanzouUpdateTest(unittest.TestCase):
     def test_open_refreshes_latest_file_and_falls_back_to_share_page(self):
         old = {"file_share_url": "https://lyhc.lanzouc.com/old"}
         fresh = {"file_share_url": "https://lyhc.lanzouc.com/new"}
-        with patch.object(updater, "check_update", return_value=fresh), \
+        with patch.object(updater, "check_update_lanzou", return_value=fresh), \
              patch.object(lanzou_update, "resolve_file_url", return_value="https://dl.example/file") as resolve:
             url, _message = updater.update_open_url(old)
         self.assertEqual(url, "https://dl.example/file")
         resolve.assert_called_once_with(fresh["file_share_url"])
-        with patch.object(updater, "check_update", return_value=fresh), \
+        with patch.object(updater, "check_update_lanzou", return_value=fresh), \
              patch.object(lanzou_update, "resolve_file_url", side_effect=lanzou_update.LanzouError("offline")):
             url, _message = updater.update_open_url(old)
         self.assertEqual(url, fresh["file_share_url"])

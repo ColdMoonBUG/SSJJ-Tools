@@ -33,6 +33,7 @@ MOD_DIR = DATA / "static_mods"
 OVERRIDES = STATE_DIR / "bundle_overrides.json"
 
 _INDEX = None
+_BY_WEAPON = None
 
 
 def _index_path():
@@ -48,11 +49,35 @@ def _index_path():
 
 
 def index():
-    global _INDEX
+    global _INDEX, _BY_WEAPON
     if _INDEX is None:
         p = _index_path()
         _INDEX = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+        _BY_WEAPON = None
     return _INDEX
+
+
+def _weapon_skin_index():
+    global _BY_WEAPON
+    idx = index()
+    if _BY_WEAPON is None:
+        by_w = {}
+        pref = "weaponskin/skin_"
+        for name in idx:
+            low = name.lower()
+            if not low.startswith(pref) or "$" in low:
+                continue
+            rest = name[len(pref):]
+            parts = rest.split("_")
+            # Register every possible prefix boundary so weapon codes with underscores match in O(1).
+            for i in range(1, len(parts)):
+                wcode = "_".join(parts[:i]).lower()
+                short = "_".join(parts[i:])
+                by_w.setdefault(wcode, []).append((short, name))
+        for entries in by_w.values():
+            entries.sort()
+        _BY_WEAPON = by_w
+    return _BY_WEAPON
 
 
 def bundle_path(name):
@@ -64,14 +89,9 @@ def bundle_path(name):
 
 def available_skins(weapon):
     """某把枪在缓存清单里有几个皮肤包：返回 [(皮肤短名, 包名)]。"""
-    pref = ("weaponskin/skin_%s_" % weapon.lower())
-    out = []
-    for name in index():
-        low = name.lower()
-        if low.startswith(pref) and "$" not in low:
-            out.append((name[len(pref):], name))
-    out.sort()
-    return out
+    if not weapon:
+        return []
+    return list(_weapon_skin_index().get(weapon.lower(), ()))
 
 
 _HAS = {}

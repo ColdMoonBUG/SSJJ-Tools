@@ -35,44 +35,25 @@ class CatalogOrderTest(unittest.TestCase):
                          ["new_skin", "old_skin"])
         self.assertEqual(new_arrival_codes(sorted_catalog), {"new", "middle", "old"})
 
-    def test_both_weapon_selectors_expose_new_arrivals(self):
+    def test_skins_page_selectors_follow_catalog_order_and_new_arrivals(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
-        from ui.pages.appearance import AppearancePage
+        from ui.pages.skins import SkinsPage
 
         app = QApplication.instance() or QApplication([])
-
-        class Dummy:
-            pass
-
-        page = AppearancePage(Dummy())
-        page._catalog = ordered_catalog({"weapons": [
-            {"code": "old", "id": 10, "cat": "步枪", "name": "旧枪"},
-            {"code": "new", "id": 20, "cat": "狙击枪", "name": "新枪"},
-        ], "skins": []})
-        page._new_arrivals = {"new"}
-        page.combo_cat.setCurrentText("新上架")
-        page.combo_dst_cat.setCurrentText("新上架")
-        self.assertEqual(page.combo_src.count(), 1)
-        self.assertEqual(page.combo_src.currentData()["code"], "new")
-        self.assertEqual(page.combo_dst.count(), 2)  # Keep-original option + new gun.
-        self.assertEqual(page.combo_dst.itemData(1)["code"], "new")
-        page.deleteLater()
-        app.processEvents()
-
-    def test_oneclick_selectors_follow_catalog_order(self):
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtWidgets import QApplication
-        from ui.pages.oneclick import OneclickPage
-
-        app = QApplication.instance() or QApplication([])
-        page = OneclickPage(object())
-        page._apply({"cat": {"weapons": [
-            {"code": "old", "id": 10, "cat": "步枪", "name": "旧枪"},
-            {"code": "new", "id": 20, "cat": "狙击枪", "name": "新枪"},
-        ], "skins": []}, "st": {}})
-        self.assertEqual([page.cmb_weapon.itemData(i) for i in range(2)],
-                         ["new", "old"])
+        page = SkinsPage(object())
+        page._apply({
+            "cat": {
+                "weapons": [
+                    {"code": "old", "id": 10, "cat": "步枪", "name": "旧枪"},
+                    {"code": "new", "id": 20, "cat": "狙击枪", "name": "新枪"},
+                ],
+                "skins": [],
+            },
+            "rules_cfg": {"rules": []},
+            "mods": [],
+        })
+        self.assertEqual([page.cmb_weapon.itemData(i) for i in range(2)], ["new", "old"])
         page._new_arrivals = {"new"}
         page.cmb_cat.setCurrentText("新上架")
         page.cmb_model_cat.setCurrentText("新上架")

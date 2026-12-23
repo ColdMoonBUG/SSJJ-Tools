@@ -1,0 +1,26 @@
+{
+  "presets": [
+    {
+      "name": "瞬",
+      "description": "右键 -> 左键 -> Q -> Q",
+      "mode": 0,
+      "trigger_vk": 117,
+      "trigger_mods": 0,
+      "steps": [
+        { "kind": 4, "vk": 2,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 8, "vk": 0,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 4 },
+        { "kind": 5, "vk": 2,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 4, "vk": 1,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 8, "vk": 0,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 1 },
+        { "kind": 5, "vk": 1,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 1, "vk": 81, "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 8, "vk": 0,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 1 },
+        { "kind": 2, "vk": 81, "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 1, "vk": 81, "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 8, "vk": 0,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 1 },
+        { "kind": 2, "vk": 81, "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 0 },
+        { "kind": 8, "vk": 0,  "scan": 0, "flags": 0, "x": 0, "y": 0, "wheel": 0, "delay_ms": 500 }
+      ]
+    }
+  ]
+}

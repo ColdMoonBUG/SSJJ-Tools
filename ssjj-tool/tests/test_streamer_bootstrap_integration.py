@@ -57,7 +57,8 @@ class BootstrapIntegrationTest(unittest.TestCase):
             (root / variant).write_bytes(data)
             (root / "streamer_lobby_experiment.json").write_text(json.dumps(
                 {"original": old, "variant": variant, "config_path": str(config),
-                 "template_sha256": lobby_streamer._TEMPLATE_SHA256}), encoding="utf8")
+                 "template_sha256": lobby_streamer._TEMPLATE_SHA256,
+                 "config_endpoint": lobby_streamer.CONFIG_ENDPOINT}), encoding="utf8")
             body = ('{"lobbyFileName":"%s","key":"other"}' % old).encode()
             headers = [("Content-Type", "text/html"), ("Set-Cookie", "session=test"),
                        ("ETag", '"stale"'), ("Content-Length", str(len(body)))]

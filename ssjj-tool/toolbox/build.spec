@@ -8,7 +8,8 @@ a = Analysis(
     [str(TOOLBOX / "ssjj_toolbox.py")],
     pathex=[str(TOOLBOX), str(ROOT)],
     binaries=[],
-    datas=[],
+    datas=[(str(TOOLBOX / "data" / name), "toolbox/data")
+           for name in ("optical-cover.jpg", "chevron-down.svg")],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

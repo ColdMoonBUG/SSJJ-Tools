@@ -10,7 +10,7 @@
  *
  * 导出：hid.dll 全部 44 个导出原样转发到 C:\Windows\System32\hid.dll。
  * 载荷：risk/payload/bin/System.Configuration.Install.dll 以字节数组编进来，
- *       工作线程等 mono-2.0-bdwgc.dll 出现后调用 SsjjRisk.Loader.Load()。
+ *       工作线程等 mono-2.0-bdwgc.dll 出现后调用 System.Configuration.Internal.Loader.Load()。
  *
  * 编译：build_proxy.py（clang + lld-link，/nodefaultlib、/entry:DllMain）。
  */
@@ -60,6 +60,7 @@ __declspec(dllimport) ibool __stdcall MoveFileW(const u16 *from, const u16 *to);
 __declspec(dllimport) ibool __stdcall MoveFileExW(const u16 *from, const u16 *to, u32 flags);
 __declspec(dllimport) u32 __stdcall GetLastError(void);
 __declspec(dllimport) u32 __stdcall GetEnvironmentVariableW(const u16 *name, u16 *buf, u32 size);
+__declspec(dllimport) u32 __stdcall GetFileAttributesW(const u16 *name);
 __declspec(dllimport) HANDLE __stdcall CreateFileW(const u16 *path, u32 access, u32 share, void *sa, u32 disp, u32 attr, HANDLE tmpl);
 __declspec(dllimport) int __stdcall MultiByteToWideChar(u32 cp, u32 flags, const char *src, int srclen, u16 *dst, int dstlen);
 __declspec(dllimport) ibool __stdcall DeleteFileW(const u16 *path);
@@ -374,6 +375,26 @@ HID_FWD(HidP_UsageListDifference)
    「exe 旁边多出来的 hid.dll」这个特征了。失败不影响运行，只记一行日志。 */
 static int hide_self(HMODULE self)
 {
+    /* 实验开关：%LOCALAPPDATA%\ssjj-toolbox\proxy_keepname.txt 存在时不改名。
+       目的：验证「加载后立刻把 hid.dll 改名成 .hid.dat」是否会让 GameGuard
+       核对模块/文件时对不上，从而放弃注入 npgg（表现为 234 无人应答、153 秒被判）。*/
+    {
+        u16 envbuf[400];
+        u32 n = GetEnvironmentVariableW(L"LOCALAPPDATA", envbuf, 400);
+        if (n > 0 && n < 380)
+        {
+            const char *mark = "\\ssjj-toolbox\\proxy_keepname.txt";
+            u16 probe[440];
+            int i;
+            for (i = 0; i < (int)n; i++) probe[i] = envbuf[i];
+            for (i = 0; mark[i] && (u32)(n + i) < 430; i++) probe[n + i] = (u16)(unsigned char)mark[i];
+            probe[n + i] = 0;
+            if (GetFileAttributesW(probe) != 0xFFFFFFFFu)
+            {
+                return 0;   /* 按“已经是最终状态”返回，调用方不再重试 */
+            }
+        }
+    }
     /* 返回：1=本次改名成功；0=已经被别的进程改过（错误码 2）；<0 = 失败（绝对值带 GetLastError） */
     /* 注意：不能用 GetModuleFileNameW —— DllMain 里已把 LDR 里的路径伪装成系统 hid.dll，
        那个 API 读的就是这条路径，会去改名 System32 下的文件（必然失败）。用 g_real_path。 */
@@ -473,6 +494,44 @@ static void diag_stage(const char *stage)
 }
 
 /* 真正干活的那一段：mono 就位后把载荷灌进 AppDomain 并调 Loader.Load()。 */
+static int npgg_present(void)
+{
+    return GetModuleHandleA("npggNT64.des") != 0 || GetModuleHandleA("npggNT.des") != 0;
+}
+
+/* 定时器路径的非阻塞状态（主线程上绝不能 Sleep） */
+static u32 g_np_deadline = 0;
+static u32 g_np_seen = 0;
+static int g_np_timeout_logged = 0;
+static int g_np_ready_logged = 0;
+
+/* 注入时机闸门：必须等 nProtect 用户态模块先就位，再灌载荷。
+ *
+ * 为什么：npgg 被 GameMon 注入后会在战斗端里做首轮完整性扫描。如果我们是
+ * 在它还没进来时就把游戏方法改掉，它加载后一比对就发现，然后卸载自己并在
+ * npgg+0xfb3f 处触发 0xc0000005（事件日志：npggNT64.des_unloaded）。
+ * 实测：第一局 GG 没进进程 → 打满 15 分钟没事；第二局 GG 进来 → 加载阶段必崩。
+ *
+ * 策略：最多等 NP_WAIT_MS；npgg 出现后固定再等 NP_SETTLE_MS 让它首轮扫描跑完；
+ *       始终没出现（本局 GG 未进进程）则按原时机注入，功能不受影响。
+ */
+static void wait_for_npgg_settle(void)
+{
+    const u32 NP_WAIT_MS = 15000;
+    const u32 NP_SETTLE_MS = 700;
+    u32 waited = 0;
+    while (waited < NP_WAIT_MS) {
+        if (GetModuleHandleA("npggNT64.des") || GetModuleHandleA("npggNT.des")) {
+            Sleep(NP_SETTLE_MS);
+            plog("[proxy] npgg 已就位，等首轮扫描结束后再注入");
+            return;
+        }
+        Sleep(50);
+        waited += 50;
+    }
+    plog("[proxy] 等待 npgg 超时（本局可能未启用），按原时机注入");
+}
+
 static void run_payload(HMODULE mono)
 {
     diag_stage("解析 Mono 导出 开始");
@@ -527,9 +586,9 @@ static void run_payload(HMODULE mono)
     }
 
     diag_stage("查找托管入口类 开始");
-    void *klass = p_class(image, "SsjjRisk", "Loader");
+    void *klass = p_class(image, "System.Configuration.Internal", "Loader");
     if (!klass) {
-        plog("[proxy] 找不到 SsjjRisk.Loader");
+        plog("[proxy] 找不到 System.Configuration.Internal.Loader");
         if (p_detach && mthread) p_detach(mthread);
         return;
     }
@@ -543,7 +602,7 @@ static void run_payload(HMODULE mono)
     }
 
     diag_stage("调用托管入口 开始");
-    plog("[proxy] 调用 SsjjRisk.Loader.Load()");
+    plog("[proxy] 调用 System.Configuration.Internal.Loader.Load()");
     void *exc = 0;
     p_invoke(method, 0, 0, &exc);
     if (exc) { diag_stage("调用托管入口 返回异常"); plog("[proxy] Loader.Load 抛异常（详见 risk_inject.log）"); }

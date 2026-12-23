@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""SSJJ 工具箱正式安装包底层引擎（v2.0.0 · v1.2.26 稳定基线）。
+"""SSJJ 工具箱正式安装包底层引擎。
 
 核心能力：
   1. 自动探测官方 4399 生死狙击游戏安装目录（用户配置 → 注册表 URL 协议/卸载项
      → 运行中游戏进程 → 桌面快捷方式 → 全盘常见路径扫描），彻底告别硬编码。
   2. 自动探测已有工具箱安装目录（卸载注册表 → 运行中进程 → 常见安装目录）。
   3. 安装前彻底结束所有跨目录/带版本号的旧版工具箱与守护进程，清除 %LOCALAPPDATA%\\ssjj-toolbox
-     中的旧版异常文件（driver/、risk_hard.txt、gg_mode.txt 等）与 battle\\*_64 冲突 DLL。
-  4. 严格校验并部署 v1.2.26 确认稳定版基线 hid.dll（4a45b283...），写入标准卸载注册表与快捷方式。
+     中的旧版异常文件与 battle\\*_64 旧版/冲突 DLL，保留用户正常配置。
+  4. 按构建期自动生成的 proxy_manifest.json 校验并部署当前安装包自带的 hid.dll，
+     写入标准卸载注册表与快捷方式。
 
 CLI 用法：
     SSJJ工具箱安装程序.exe                        启动图形安装向导
@@ -35,10 +36,36 @@ DISPLAY_NAME = "生死狙击工具箱"
 PUBLISHER = "SSJJ Toolbox"
 TOOLBOX_EXE = "生死狙击工具箱.exe"
 HID_NAME = "hid.dll"
+MANIFEST_NAME = "proxy_manifest.json"
 
-# v1.2.26 确认稳定版基线
-CANON_MD5 = "4a45b283218558b1e752063adcc5827b"
-CANON_SIZE = 175616
+
+def load_proxy_manifest() -> dict:
+    p = assets_dir() / MANIFEST_NAME
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def verify_asset_hid(src: Path) -> tuple[bool, str]:
+    if not src.is_file():
+        return False, "缺少 %s" % HID_NAME
+    try:
+        with src.open("rb") as fh:
+            if fh.read(2) != b"MZ":
+                return False, "%s 不是有效 PE DLL" % HID_NAME
+        size = src.stat().st_size
+        digest = _md5(src)
+    except OSError as exc:
+        return False, "读取失败: %r" % (exc,)
+    mf = load_proxy_manifest()
+    if mf.get("hid_md5") and mf.get("hid_size"):
+        if size != int(mf["hid_size"]) or digest != str(mf["hid_md5"]):
+            return False, "与随包清单不符（%d B / %s）" % (size, digest[:8])
+    return True, digest
 
 INJECT_FILES = (
     "hid.dll",
@@ -443,16 +470,13 @@ def clean_inject(game_root: Path | None = None, emit=log) -> list[str]:
 
 def deploy_hid(game_root: Path | None = None, emit=log) -> bool:
     src = assets_dir() / HID_NAME
-    if not src.is_file():
-        emit("[!] 安装包内缺少 %s，跳过部署" % HID_NAME)
-        return False
-    if src.stat().st_size != CANON_SIZE or _md5(src) != CANON_MD5:
-        emit("[!] 安装包内代理与 v1.2.26 基线不符（%d B / %s），拒绝部署"
-             % (src.stat().st_size, _md5(src)[:8]))
+    ok, info = verify_asset_hid(src)
+    if not ok:
+        emit("[!] 代理校验未通过（%s），跳过部署" % info)
         return False
     dirs = battle_dirs(game_root)
     if not dirs:
-        emit("[!] 未发现 battle\\*_64 目录（进入一次游戏后工具箱将自动同步基线）")
+        emit("[!] 未发现 battle\\*_64 目录（进入一次游戏后工具箱将自动同步）")
         return False
     n = 0
     for d in dirs:
@@ -461,7 +485,7 @@ def deploy_hid(game_root: Path | None = None, emit=log) -> bool:
             n += 1
         except OSError as exc:
             emit("[!] 写入失败 %s: %r" % (d, exc))
-    emit("[*] 已部署 v1.2.26 基线代理到 %d 个战斗目录（md5=%s）" % (n, CANON_MD5[:8]))
+    emit("[*] 已部署当前版本代理到 %d 个战斗目录（md5=%s）" % (n, info[:8]))
     return n > 0
 
 
@@ -619,11 +643,12 @@ def do_install(args) -> int:
         deploy_hid(game_root)
     make_shortcuts(target)
     version = asset_version()
+    hid_ok, hid_info = verify_asset_hid(assets_dir() / HID_NAME)
     (target_dir / "install.json").write_text(json.dumps({
         "app": APP_NAME,
         "version": version,
         "installed_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "proxy_md5": CANON_MD5,
+        "proxy_md5": hid_info if hid_ok else "",
         "game_dir": str(game_root) if game_root else "",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     write_uninstall_registry(target, version)

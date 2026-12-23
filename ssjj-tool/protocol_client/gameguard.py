@@ -53,6 +53,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import time
 
 from .codec import battle_apc, field_bytes
 
@@ -76,8 +77,8 @@ KIND_NAMES = {
 
 MODE_ENV = "SSJJ_GG_MODE"
 CAPTURE_ENV = "SSJJ_GG_CAPTURE"
-DEFAULT_MODE = "observe"
-VALID_MODES = ("observe", "echo", "heartbeat", "check", "relay")
+DEFAULT_MODE = "csauth3"
+VALID_MODES = ("observe", "echo", "heartbeat", "check", "relay", "formula", "csauth3", "multi")
 
 CAPTURE_DIR = Path(__file__).resolve().parent / "captures" / "gg"
 LOG_PATH = CAPTURE_DIR / "gg.log"
@@ -157,6 +158,64 @@ def build_frame(kind: int, body: bytes = b"") -> bytes:
     return battle_apc(METHOD_GAMEGUARD, build_content(kind, body))
 
 
+def load_formula(path: Path | None = None) -> dict | None:
+    """读取应答公式（由 tools/gg_analyze.py 分析真实样本后手写/生成）。
+
+    文件：%LOCALAPPDATA%\\ssjj-toolbox\\gg_formula.json
+    {
+      "reply_kind": 5,
+      "ops": [
+        {"type": "const", "bytes": "00000005"},              // 直接放一段字节
+        {"type": "xor",   "src": 0, "len": 32, "k": 90},     // out = in[src..src+len] ^ k
+        {"type": "copy",  "src": 0, "len": 32},              // 原样搬运
+        {"type": "add",   "src": 0, "len": 32, "k": 3}       // out = in + k (mod 256)
+      ]
+    }
+    ops 按顺序拼接成最终 payload（类型码由 reply_kind 自动放在最前面）。
+    """
+    import json
+    p = path or (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+                 / "ssjj-toolbox" / "gg_formula.json")
+    try:
+        if not p.exists():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data.get("ops"):
+            return None
+        return data
+    except (OSError, ValueError):
+        return None
+
+
+def build_reply(payload: bytes, formula: dict) -> bytes | None:
+    """按公式把挑战变成应答 payload（不含 4 字节类型码）。"""
+    try:
+        out = bytearray()
+        for op in formula.get("ops") or []:
+            kind = str(op.get("type") or "").lower()
+            if kind == "const":
+                out += bytes.fromhex(str(op.get("bytes") or "").replace(" ", ""))
+                continue
+            src = int(op.get("src") or 0)
+            length = int(op.get("len") or 0)
+            if length <= 0:
+                length = len(payload) - src
+            chunk = payload[src:src + length]
+            if kind == "copy":
+                out += chunk
+            elif kind == "xor":
+                k = int(op.get("k") or 0) & 0xFF
+                out += bytes(b ^ k for b in chunk)
+            elif kind == "add":
+                k = int(op.get("k") or 0) & 0xFF
+                out += bytes((b + k) & 0xFF for b in chunk)
+            else:
+                return None
+        return bytes(out)
+    except (TypeError, ValueError):
+        return None
+
+
 def mode() -> str:
     """应答策略。环境变量优先；没设时读热切换文件
     %LOCALAPPDATA%\\ssjj-toolbox\\gg_mode.txt（改文件即生效，不用重启大厅）。"""
@@ -234,10 +293,55 @@ def handle(sock: socket.socket, content: bytes) -> str:
         log(f"234 check payload={len(beat.payload)}B mode=relay {outcome}{where}")
         return f"gameguard=relay:{outcome}"
 
+    if current == "multi":
+        # 一次性试多种帧格式：哪一发被接受就不会被踢。
+        # 这样只花一局就能定位封装，不用逐个试账号。
+        try:
+            from . import csauth3
+            pkt = csauth3.build_reply(beat.payload, counter=0, prev_size=0)
+        except Exception as exc:  # noqa: BLE001
+            log(f"234 multi_error={type(exc).__name__}:{exc}")
+            return "gameguard=multi_error"
+        candidates = [
+            ("t5+pkt", build_frame(C2S_CHECK, pkt)),
+            ("pkt_only", build_frame(METHOD_GAMEGUARD, pkt)),
+            ("t1+pkt", build_frame(S2C_CHECK, pkt)),
+            ("t4+pkt", build_frame(C2S_HEART_BEAT, pkt)),
+            ("t5+proto", build_frame(C2S_CHECK, b"\x0a" + bytes([len(pkt)]) + pkt)),
+        ]
+        sent = []
+        for name, frame in candidates:
+            try:
+                sock.sendall(frame)
+                sent.append(name)
+                time.sleep(0.15)
+            except OSError as exc:
+                log(f"234 multi send_error={type(exc).__name__} at {name}")
+                break
+        log(f"234 check mode=multi sent={','.join(sent)}")
+        return f"gameguard=multi:{','.join(sent)}"
+
     if current == "echo":
         reply = build_frame(C2S_CHECK, beat.payload)
     elif current == "heartbeat":
         reply = build_frame(C2S_HEART_BEAT)
+    elif current == "csauth3":
+        # 按 CSAuth3 协议现场构造合法心跳（首包应答是常量 28 字节）
+        try:
+            from . import csauth3
+            built = csauth3.build_reply(beat.payload, counter=0, prev_size=0)
+        except Exception as exc:  # noqa: BLE001
+            log(f"234 csauth3_error={type(exc).__name__}:{exc}")
+            return "gameguard=csauth3_error"
+        reply = build_frame(C2S_CHECK, built)
+    elif current == "formula":
+        formula = load_formula()
+        built = build_reply(beat.payload, formula) if formula else None
+        if built is None:
+            log("234 check payload=%dB mode=formula 无可用公式，回落 observe" % len(beat.payload))
+            return "gameguard=formula_missing"
+        kind = int(formula.get("reply_kind") or C2S_CHECK)
+        reply = build_frame(kind, built)
     else:  # check
         reply = build_frame(C2S_CHECK)
     try:

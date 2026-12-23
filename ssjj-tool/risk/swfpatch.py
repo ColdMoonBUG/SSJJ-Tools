@@ -147,10 +147,22 @@ def _find_double(doubles, value, tol=1e-9):
     return [(i, off, v) for i, off, v in doubles if abs(v - value) <= tol]
 
 
+_INSPECT_CACHE = {}
+
+
 # ---------------------------------------------------------------- 读现状
 def inspect(path):
     """看一眼大厅 SWF：帧率、ABC 数量、缓动常量在不在"""
-    blob = open(path, "rb").read()
+    try:
+        st = os.stat(path)
+        cache_key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+        cached = _INSPECT_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+    except OSError:
+        cache_key = None
+    with open(path, "rb") as f:
+        blob = f.read()
     body, sig = swf_fps.decode(blob)
     info = {"path": path, "size": len(blob), "body": len(body),
             "sig": sig, "fps": swf_fps.read_fps(path),
@@ -171,6 +183,9 @@ def inspect(path):
         info["backio"] += [{"abc": name, "index": i, "offset": aoff + off, "value": v}
                            for i, off, v in backio]
         info["greensock"] += gs
+    if cache_key is not None:
+        _INSPECT_CACHE[cache_key] = info
+        return dict(info)
     return info
 
 

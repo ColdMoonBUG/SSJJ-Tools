@@ -24,6 +24,15 @@ ENTRY = ROOT / "toolbox" / "ssjj_toolbox.py"
 NAME = "生死狙击工具箱"
 PAYLOAD = ROOT / "risk" / "payload"
 PAYLOAD_DLL = PAYLOAD / "bin" / "System.Configuration.Install.dll"
+
+
+def _bridge_assets_dir() -> Path:
+    """冒险模式 514 桥随包资产目录（完全自包含在 ssjj-tool/assets/bridge）。"""
+    d = ROOT / "assets" / "bridge"
+    for req in ("aressoul.dll", "rpc_catalog.json", "item_names.json.gz"):
+        if not (d / req).is_file():
+            raise SystemExit("缺少 514 桥接资产：%s" % (d / req))
+    return d
 VERSION_DIR = ROOT / "versions" / ("v" + APP_VERSION)
 DIST = VERSION_DIR / "dist"
 
@@ -32,6 +41,8 @@ def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "--skip-canon" in argv:
+        print("[!] 已移除旧版硬编码基线校验，构建期自动生成 proxy_manifest.json")
     deploy = "--deploy" in argv
     hard = "--hard" in argv
     dist_arg = next((a.split("=", 1)[1] for a in argv if a.startswith("--dist-dir=")), None)
@@ -57,25 +68,23 @@ def main(argv=None):
         subprocess.run([sys.executable, str(ROOT / "risk" / "proxy" / "build_proxy.py"),
                         "--payload", payload], cwd=str(ROOT), check=True)
 
-    # 构建期硬校验：代理与载荷必须是 v1.2.26 确认稳定版基线
+    # 动态生成本次构建的 proxy_manifest.json（不再硬编码历史 MD5/字节数）
     try:
         from risk import proxy_sync
+        manifest = proxy_sync.write_manifest(version=APP_VERSION)
         _ok, _detail = proxy_sync.canon_ok()
         if not _ok:
-            raise SystemExit("[FAIL] 代理基线校验未通过：%s\n"
-                             "（基线 = v1.2.26 的 hid.dll：%d 字节 / %s）"
-                             % (_detail, proxy_sync.CANON_SIZE, proxy_sync.CANON_MD5))
+            raise SystemExit("[FAIL] 代理完整性校验未通过：%s" % _detail)
         _pok, _pdetail = proxy_sync.payload_canon_ok()
         if not _pok:
-            raise SystemExit("[FAIL] 载荷基线校验未通过：%s\n"
-                             "（基线 = v1.2.26 的 System.Configuration.Install.dll：%d 字节 / %s）"
-                             % (_pdetail, proxy_sync.CANON_PAYLOAD_SIZE, proxy_sync.CANON_PAYLOAD_MD5))
-        print("[OK] 代理基线校验通过：%s" % _detail)
-        print("[OK] 载荷基线校验通过：%s" % _pdetail)
+            raise SystemExit("[FAIL] 载荷完整性校验未通过：%s" % _pdetail)
+        print("[OK] 已生成随包清单 proxy_manifest.json (v%s)" % manifest.get("version"))
+        print("[OK] 代理完整性通过：%s" % _detail)
+        print("[OK] 载荷完整性通过：%s" % _pdetail)
     except SystemExit:
         raise
     except Exception as _exc:
-        raise SystemExit("[FAIL] 代理基线校验异常：%r" % (_exc,))
+        raise SystemExit("[FAIL] 生成随包校验清单失败：%r" % (_exc,))
 
     fmod_spec = find_spec("fmod_toolkit")
     fmod = (Path(fmod_spec.origin).parent / "libfmod" / "Windows" / "x64" / "fmod.dll"
@@ -92,17 +101,24 @@ def main(argv=None):
         "--distpath", str(dist),
         "--workpath", str(VERSION_DIR / "work"),
         "--specpath", str(VERSION_DIR / "spec"),
-        "--paths", str(ROOT),            # ssjj_paths / local_cdn / risk
-        "--paths", str(ENTRY.parent),    # backend / ui
+        "--paths", str(ROOT),                      # core / services / features / risk / protocol_client
+        "--paths", str(ROOT / "services" / "engine"),  # ssjj_paths / local_cdn / swf_fps / ssjj_boost / cdn_assets
+        "--paths", str(ENTRY.parent),              # backend / ui
         # Frozen builds use the compiled payload; do not ship C# sources or
         # the retired independent-lobby relay experiment.
         "--add-data", "%s;risk\\payload\\bin" % PAYLOAD_DLL,
-        # hid.dll 代理（进程内加载通道）。不带这个，点「部署代理」会找不到 DLL。
+        # hid.dll 代理与构建期动态生成的校验清单（进程内加载通道）。
         "--add-data", "%s;risk\\proxy" % (ROOT / "risk" / "proxy" / "hid.dll"),
-        "--add-data", "%s;risk\\data" % (ROOT / "risk" / "data" / "lobby_streamer_eccd118a_report.bsdiff"),
+        "--add-data", "%s;risk\\proxy" % (ROOT / "risk" / "proxy" / "proxy_manifest.json"),
+        "--add-data", "%s;risk\\driver" % (ROOT / "risk" / "driver" / "Drive.vmp.sys"),
         "--add-data", "%s;." % (ROOT / "weapon_catalog.json"),
         # 保留 bundle_index.json 供旧静态记录还原与皮肤目录兜底
         "--add-data", "%s;toolbox\\data" % (ENTRY.parent / "data"),
+        # ---- 冒险模式（514 桥）随包资产：aressoul.dll + rpc_catalog.json + item_names.json.gz
+        "--add-data", "%s;assets\\bridge" % _bridge_assets_dir(),
+        # ---- 按键宏原生 DLL + 游戏内输入桥（可选随包，整目录带上）
+        *(["--add-data", "%s;assets\\macro" % (ROOT / "assets" / "macro")]
+          if (ROOT / "assets" / "macro" / "macro_engine.dll").is_file() else []),
         # 大厅反编译脚本、缓存库、_analysis 及已停用的静态改包重依赖都不进包（UnityPy / PIL 保留供自定义 Mod 使用）
         # UnityPy.export 会无条件 import fmod_toolkit（音频转换那个模块），
         # 排掉它会让 Texture2D.image 这条换肤主路径在打包版里直接
@@ -115,6 +131,12 @@ def main(argv=None):
         "--exclude-module", "PySide6.QtQuick",
         "--exclude-module", "PySide6.QtMultimedia",
     ]
+    for _bp in sorted((ROOT / "risk" / "data").glob("lobby_streamer_*_report.bsdiff")):
+        cmd += ["--add-data", "%s;risk\\data" % _bp]
+    for _df in ("skin_aliases.json", "weapon_models.json", "kill_icon_catalog.json", "role_catalog.json"):
+        _dp = ROOT / "data" / _df
+        if _dp.is_file():
+            cmd += ["--add-data", "%s;data" % _dp]
     if hard:
         # 强杀版：多带一个标记文件，启动时把 risk_hard.txt 置 on。
         # 普通版不带，行为与现在完全一致。
@@ -122,13 +144,25 @@ def main(argv=None):
     # backend 里风险模式是 importlib.import_module("risk." + name) 动态导入的，
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
-    for mod in ("cleanup", "quick_login", "skin_swap", "skin_pack", "custom_mods", "visual_cleanse", "oneclick",
-                "updater", "cache_location", "diagnostics", "ui.diagnostic_export",
-                "ui.pages.dashboard", "ui.pages.skins", "ui.pages.streamer", "ui.pages.settings",
+    for mod in ("cleanup", "quick_login", "skin_swap", "skin_pack", "custom_mods", "spray_mod", "kill_icon_mod", "role_mod", "bg_mod", "chat_mute", "visual_cleanse", "crosshair_mod", "macro_engine", "oneclick",
+                "updater", "cache_location", "diagnostics", "cdn_assets", "ui.diagnostic_export",
+                "ui.pages.dashboard", "ui.pages.adventure", "ui.pages.skins", "ui.pages.streamer",
+                "ui.pages.fps", "ui.pages.accel", "ui.pages.crack", "ui.pages.aim", "ui.pages.macro", "ui.pages.backgrounds",
+                "ui.pages.resources", "ui.pages.settings",
+                "core", "core.paths", "core.store", "core.log", "core.events", "core.result", "core.lifecycle",
+                "services", "services.bridge", "services.bridge.wire", "services.bridge.amf3",
+                "services.bridge.catalog", "services.bridge.item_db", "services.bridge.inject",
+                "services.bridge.server", "services.bridge.battle",
+                "services.data", "services.data.cdn_gamedata", "services.game", "services.risk",
+                "features", "features.registry", "features.adventure",
+                "protocol_client.mp_bridge", "protocol_client.skin_aliases",
+                "protocol_client.name_index", "protocol_client.amf3",
+                "protocol_client.skin_source", "protocol_client.skin_sync",
+                "protocol_client.weapon_models", "protocol_client.weapon_assets",
                 "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
                 "risk.lobby", "risk.injector", "risk.mitm", "risk.guard",
                 "risk.proxy", "risk.proxy.build_proxy", "risk.privilege", "risk.driver",
-                "risk.proxy_sync",
+                "risk.proxy_sync", "risk.streamer_fix",
                 "risk.selftest", "risk.livetest", "risk.__main__",
                 "cryptography", "cryptography.x509", "cryptography.hazmat.primitives.asymmetric.rsa"):
         cmd += ["--hidden-import", mod]

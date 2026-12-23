@@ -2,12 +2,14 @@
 """系统维护与设置页：旧版残留清理、代理基线校验表、游戏目录识别、软件更新与诊断导出。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QUrl
+import threading
+
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
                                QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QPushButton, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout)
+                               QLineEdit, QProgressBar, QPushButton, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 import backend
 from lanzou_update import FOLDER_PASSWORD, FOLDER_URL
@@ -85,17 +87,171 @@ class LanzouFolderDialog(QDialog):
         QDesktopServices.openUrl(QUrl(FOLDER_URL))
 
 
+class HotUpdateDialog(QDialog):
+    """GitHub 国内加速镜像热更新对话框：并发测速 + 断点续传 + 进度/速度/ETA + 校验后自动重启替换。"""
+
+    _status_sig = Signal(dict)
+    _done_sig = Signal(bool, str, str, str)
+
+    def __init__(self, info, parent=None):
+        super().__init__(parent)
+        self._info = dict(info or {})
+        self._cancel = threading.Event()
+        self._finished = False
+        self._script_path = ""
+        ver = self._info.get("latest") or self._info.get("tag") or "最新版"
+        self.setWindowTitle("热更新至 v%s（GitHub 国内加速）" % ver)
+        self.setModal(True)
+        self.resize(500, 210)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+
+        self.lb_title = QLabel("正在准备下载 v%s…" % ver)
+        self.lb_title.setStyleSheet("font-size: 14px; font-weight: 600;")
+        lay.addWidget(self.lb_title)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(True)
+        self.bar.setMinimumHeight(20)
+        lay.addWidget(self.bar)
+
+        self.lb_detail = dim("正在并发测速中国大陆专属加速线路（gh-proxy.org / gh.catmak.name / hk.gh-proxy.org / gh-proxy.com）…", small=True)
+        self.lb_detail.setWordWrap(True)
+        lay.addWidget(self.lb_detail)
+
+        self.lb_mirrors = dim("", small=True)
+        self.lb_mirrors.setWordWrap(True)
+        lay.addWidget(self.lb_mirrors)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.clicked.connect(self._on_cancel)
+        btns.addWidget(self.btn_cancel)
+        lay.addLayout(btns)
+
+        self._status_sig.connect(self._on_status)
+        self._done_sig.connect(self._on_done)
+        threading.Thread(target=self._run_download, name="ssjj-hot-update", daemon=True).start()
+
+    def _run_download(self):
+        info = self._info
+        url = str(info.get("download_url") or info.get("asset_url") or "")
+        name = str(info.get("asset_name") or "生死狙击工具箱.exe")
+        size = int(info.get("asset_size") or 0)
+        sha = str(info.get("asset_sha256") or "")
+        try:
+            ok, msg, saved, script = backend.download_update(
+                url, name,
+                expected_size=size,
+                expected_sha256=sha,
+                cancel_event=self._cancel,
+                status_cb=lambda payload: self._status_sig.emit(dict(payload)),
+            )
+            self._done_sig.emit(bool(ok), str(msg), str(saved), str(script))
+        except Exception as exc:
+            self._done_sig.emit(False, "热更新异常：%s" % exc, "", "")
+
+    def _on_status(self, s):
+        stage = s.get("stage") or "downloading"
+        mirror = s.get("mirror") or ""
+        pct = int(s.get("pct") or 0)
+        got = float(s.get("got") or 0) / 1048576.0
+        total = float(s.get("total") or 0) / 1048576.0
+        speed = float(s.get("speed") or 0) / 1048576.0
+        eta = float(s.get("eta") if s.get("eta") is not None else -1)
+        if stage == "probing":
+            self.lb_title.setText("正在并发测速中国大陆专属加速线路…")
+            self.bar.setRange(0, 0)
+            return
+        if stage == "probed":
+            stats = s.get("probe_stats") or []
+            lines = []
+            for idx, st in enumerate(stats):
+                if st.get("ok"):
+                    kb = float(st.get("speed_bps") or 0.0) / 1024.0
+                    spd = ("%.2f MB/s" % (kb / 1024.0)) if kb >= 1024.0 else ("%.0f KB/s" % kb)
+                    tag = " ← 已选最快" if idx == 0 else ""
+                    lines.append("✓ %s：%dms · %s%s" % (st.get("name"), int(st.get("latency_ms") or 0), spd, tag))
+                else:
+                    lines.append("× %s：不可达" % st.get("name"))
+            if lines:
+                self.lb_mirrors.setText("\n".join(lines))
+            self.lb_title.setText("测速完成，正在选用最快线路：%s" % (mirror or "国内加速"))
+            return
+        self.bar.setRange(0, 100)
+        self.bar.setValue(pct)
+        if stage == "verifying":
+            self.lb_title.setText("下载完成，正在校验文件完整性…")
+            self.lb_detail.setText("线路：%s · 已接收 %.1f MB" % (mirror, got))
+        elif stage == "done":
+            self.bar.setValue(100)
+            self.lb_title.setText("热更新包校验通过！")
+        else:
+            eta_txt = ("剩余约 %d 秒" % int(eta)) if eta >= 0 else "计算中…"
+            total_txt = ("%.1f MB" % total) if total > 0 else "未知大小"
+            self.lb_title.setText("正在通过 %s 下载更新…" % (mirror or "镜像"))
+            self.lb_detail.setText("%.1f / %s　·　%.2f MB/s　·　%s" % (got, total_txt, speed, eta_txt))
+
+    def _on_done(self, ok, msg, saved, script):
+        self._finished = True
+        self._script_path = script
+        if ok:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(100)
+            self.lb_title.setText("下载完成，即将重启完成热更新")
+            self.lb_detail.setText(msg)
+            self.btn_cancel.setText("完成")
+            if script:
+                backend.launch_update_script(script)
+                self.accept()
+                QApplication.instance().quit()
+                return
+            self.accept()
+        else:
+            self.bar.setRange(0, 100)
+            self.lb_title.setText("热更新未完成")
+            self.lb_detail.setText(msg)
+            self.btn_cancel.setText("关闭")
+
+    def _on_cancel(self):
+        if not self._finished:
+            self._cancel.set()
+            self.btn_cancel.setEnabled(False)
+            self.lb_title.setText("正在取消下载…")
+        else:
+            self.reject()
+
+
 class SettingsPage(ScrollPage):
     TITLE = "系统维护"
 
     def __init__(self, app):
         super().__init__(app)
         self._busy = False
+        self._refreshing = False
+        self._drv_refreshing = False
         self._latest_info = None
 
         self.root.addWidget(page_header(
             "系统维护与设置",
-            "底层的旧版残留清理、代理基线巡检、游戏安装目录自动识别、软件更新与脱敏诊断导出。"))
+            "环境残留自检、游戏目录管理、代理基线收敛、进程与内核驱动控制及脱敏诊断导出。"))
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("EnterpriseTabs")
+        tab_env = QWidget()
+        env_lay = QVBoxLayout(tab_env)
+        env_lay.setContentsMargins(0, 6, 0, 0)
+        env_lay.setSpacing(14)
+
+        tab_sys = QWidget()
+        sys_lay = QVBoxLayout(tab_sys)
+        sys_lay.setContentsMargins(0, 6, 0, 0)
+        sys_lay.setSpacing(14)
 
         # ---------------- 1. 环境自检与一键深度清理
         clean_card = Card("旧版残留清理与环境自检",
@@ -119,7 +275,7 @@ class SettingsPage(ScrollPage):
         rc.addWidget(self.btn_deep_clean)
         rc.addStretch(1)
         clean_card.add_layout(rc)
-        self.root.addWidget(clean_card)
+        env_lay.addWidget(clean_card)
 
         # ---------------- 2. 游戏安装目录自动识别
         gcard = Card("游戏安装目录",
@@ -140,11 +296,11 @@ class SettingsPage(ScrollPage):
         rg.addWidget(self.btn_detect_game)
         rg.addWidget(self.btn_browse_game)
         gcard.add_layout(rg)
-        self.root.addWidget(gcard)
+        env_lay.addWidget(gcard)
 
-        # ---------------- 3. 代理基线状态表（v1.2.26）
-        pcard = Card("代理基线管理（v1.2.26 稳定版）",
-                     "确保所有 battle\\*_64 目录仅存在唯一通过验证的 hid.dll，绝不残留双代理。",
+        # ---------------- 3. 代理状态表（随包动态清单）
+        pcard = Card("代理一致性管理（随包动态清单）",
+                     "确保所有 battle\\*_64 目录仅存在与当前版本一致的 hid.dll，绝不残留双代理或旧版本。",
                      glyph="\uE72E")
         self.badge_proxy = Badge("校验中")
         pcard.add_header_widget(self.badge_proxy)
@@ -164,7 +320,7 @@ class SettingsPage(ScrollPage):
 
         rp = QHBoxLayout()
         rp.setSpacing(8)
-        self.btn_proxy_sync = QPushButton("同步全部区服到基线")
+        self.btn_proxy_sync = QPushButton("同步全部区服到当前版本")
         self.btn_proxy_sync.setObjectName("Primary")
         self.btn_proxy_sync.clicked.connect(self._proxy_sync)
         self.btn_proxy_clean = QPushButton("移除全部注入 DLL")
@@ -174,7 +330,8 @@ class SettingsPage(ScrollPage):
         rp.addWidget(self.btn_proxy_clean)
         rp.addStretch(1)
         pcard.add_layout(rp)
-        self.root.addWidget(pcard)
+        env_lay.addWidget(pcard)
+        env_lay.addStretch(1)
 
         # ---------------- 4. 战斗进程（僵尸/卡死检测与一键清理）
         zcard = Card("战斗进程", "战斗端异常退出会留下僵尸进程，导致大厅一直卡在加载界面",
@@ -194,10 +351,35 @@ class SettingsPage(ScrollPage):
         rz.addWidget(self.btn_proc_kill)
         rz.addStretch(1)
         zcard.add_layout(rz)
-        self.root.addWidget(zcard)
+        sys_lay.addWidget(zcard)
+
+        # ---------------- 3.5 内核保护驱动（默认开启）
+        dcard = Card("内核保护驱动", "挡住反作弊对战斗进程的读取，注入才不会被扫描到。默认开启",
+                     glyph="\uE950")
+        self.badge_drv = Badge("检查中")
+        dcard.add_header_widget(self.badge_drv)
+        self.lb_drv = dim("读取中…", small=True)
+        self.lb_drv.setWordWrap(True)
+        self.lb_drv.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        dcard.add(self.lb_drv)
+        rd = QHBoxLayout()
+        rd.setSpacing(8)
+        self.btn_drv_load = QPushButton("加载驱动")
+        self.btn_drv_load.setObjectName("Primary")
+        self.btn_drv_load.clicked.connect(self._driver_load)
+        self.btn_drv_unload = QPushButton("卸载驱动")
+        self.btn_drv_unload.clicked.connect(self._driver_unload)
+        self.btn_drv_refresh = QPushButton("刷新")
+        self.btn_drv_refresh.clicked.connect(self._driver_refresh)
+        rd.addWidget(self.btn_drv_load)
+        rd.addWidget(self.btn_drv_unload)
+        rd.addWidget(self.btn_drv_refresh)
+        rd.addStretch(1)
+        dcard.add_layout(rd)
+        sys_lay.addWidget(dcard)
 
         # ---------------- 4. 软件更新 & 诊断导出 & 常用目录
-        ucard = Card("软件更新与诊断", "蓝奏云更新检查、脱敏日志导出与目录直达", glyph="\uE895")
+        ucard = Card("软件更新与诊断", "GitHub 国内加速一键热更新（多镜像测速 + 断点续传 + 自动重启替换），保留蓝奏云备用", glyph="\uE895")
         self.badge_upd = Badge("当前 v%s" % backend.app_version())
         ucard.add_header_widget(self.badge_upd)
 
@@ -205,17 +387,25 @@ class SettingsPage(ScrollPage):
         ru.setSpacing(8)
         self.btn_check_upd = QPushButton("检查更新")
         self.btn_check_upd.clicked.connect(self._check_update)
-        self.btn_open_upd = QPushButton("打开蓝奏云目录")
+        self.btn_hot_upd = QPushButton("立即热更新")
+        self.btn_hot_upd.setObjectName("Primary")
+        self.btn_hot_upd.setEnabled(False)
+        self.btn_hot_upd.clicked.connect(self._hot_update)
+        self.btn_probe_mirrors = QPushButton("国内线路测速")
+        self.btn_probe_mirrors.clicked.connect(self._probe_mirrors)
+        self.btn_open_upd = QPushButton("蓝奏云备用")
         self.btn_open_upd.clicked.connect(self._open_update)
         self.btn_export = QPushButton("导出脱敏诊断日志")
         self.btn_export.clicked.connect(self._export_diagnostics)
         ru.addWidget(self.btn_check_upd)
+        ru.addWidget(self.btn_hot_upd)
+        ru.addWidget(self.btn_probe_mirrors)
         ru.addWidget(self.btn_open_upd)
         ru.addWidget(self.btn_export)
         ru.addStretch(1)
         ucard.add_layout(ru)
 
-        self.lb_upd_msg = dim("蓝奏云提取码：%s · 诊断日志不含账号密码等隐私信息。" % FOLDER_PASSWORD, small=True)
+        self.lb_upd_msg = dim("默认走 GitHub 国内加速镜像（gh-proxy.org / gh.catmak.name / hk.gh-proxy.org）一键热更新 · 备用蓝奏云提取码：%s" % FOLDER_PASSWORD, small=True)
         self.lb_upd_msg.setWordWrap(True)
         ucard.add(self.lb_upd_msg)
 
@@ -232,14 +422,31 @@ class SettingsPage(ScrollPage):
             rd.addWidget(b)
         rd.addStretch(1)
         ucard.add_layout(rd)
-        self.root.addWidget(ucard)
+        sys_lay.addWidget(ucard)
+        sys_lay.addStretch(1)
 
+        self.tabs.addTab(tab_env, "环境体检与代理基线")
+        self.tabs.addTab(tab_sys, "进程、驱动与软件更新")
+        self.root.addWidget(self.tabs, 1)
+
+        feedback = dim("反馈 QQ 群  193808764", small=True)
+        feedback.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.root.addWidget(feedback)
         self.root.addStretch(1)
 
     def on_show(self):
         self.refresh()
+        # 驱动状态刷新要等 MainWindow 的 _workers 就绪，所以放在 on_show 而不是 __init__
+        try:
+            self._driver_refresh()
+        except Exception:
+            pass
 
     def refresh(self):
+        if self._refreshing:
+            return
+        self._refreshing = True
+
         def job(_w):
             return {
                 "env": backend.environment_scan(),
@@ -249,6 +456,7 @@ class SettingsPage(ScrollPage):
             }
 
         def done(d):
+            self._refreshing = False
             if not d:
                 return
             self.ed_game_dir.setText(d["game_dir"])
@@ -323,7 +531,7 @@ class SettingsPage(ScrollPage):
 
     def _proxy_sync(self):
         self.app.run(lambda _w: backend.proxy_sync_now(),
-                     on_done=lambda _r: (self.app.notify("已同步全部区服至 v1.2.26 基线"), self.refresh()))
+                     on_done=lambda _r: (self.app.notify("已同步全部区服至当前版本代理"), self.refresh()))
 
     def _proxy_clean(self):
         self.app.run(lambda _w: backend.proxy_remove_all(),
@@ -370,28 +578,160 @@ class SettingsPage(ScrollPage):
 
         self.app.run(job, on_done=done)
 
+    def _driver_refresh(self):
+        if self._drv_refreshing:
+            return
+        self._drv_refreshing = True
+
+        def job(_w):
+            try:
+                import risk.driver as drv
+                st = drv.status()
+            except Exception as exc:
+                return {"error": repr(exc)}
+            import subprocess
+            running = False
+            try:
+                r = subprocess.run(["sc.exe", "query", drv.SERVICE_NAME],
+                                   capture_output=True, text=True, encoding="gbk",
+                                   errors="replace", timeout=4, creationflags=0x08000000)
+                running = "RUNNING" in (r.stdout or "")
+            except Exception:
+                pass
+            st["running"] = running
+            return st
+
+        def done(r):
+            self._drv_refreshing = False
+            if not isinstance(r, dict) or r.get("error"):
+                self.lb_drv.setText("读取失败：%s" % (r or {}).get("error", "未知"))
+                self.badge_drv.state("bad")
+                return
+            running = r.get("running")
+            enabled = r.get("enabled")
+            self.badge_drv.setText("运行中" if running else ("已启用·未加载" if enabled else "已关闭"))
+            self.badge_drv.state("ok" if running else "warn")
+            self.lb_drv.setText(
+                "开关：%s　运行：%s\n驱动文件：%s（%s）\n服务名：%s"
+                % ("开" if enabled else "关",
+                   "运行中" if running else "未运行",
+                   r.get("deployed_path", "-"),
+                   ("已部署" if r.get("deployed") else "未部署"),
+                   "DsmFxHost"))
+
+        self.app.run(job, on_done=done)
+
+    def _driver_load(self):
+        def job(_w):
+            try:
+                import risk.driver as drv
+                drv.set_enabled(True)
+                ok, msg = drv.load()
+                return (ok, msg)
+            except Exception as exc:
+                return (False, repr(exc))
+
+        def done(res):
+            ok, msg = res if isinstance(res, tuple) else (False, "未知")
+            self.app.notify(("驱动：%s" % msg)[:120])
+            self._driver_refresh()
+
+        self.app.run(job, on_done=done)
+
+    def _driver_unload(self):
+        def job(_w):
+            try:
+                import risk.driver as drv
+                drv.set_enabled(False)
+                ok, msg = drv.unload()
+                return (ok, msg)
+            except Exception as exc:
+                return (False, repr(exc))
+
+        def done(res):
+            ok, msg = res if isinstance(res, tuple) else (False, "未知")
+            self.app.notify(("驱动：%s" % msg)[:120])
+            self._driver_refresh()
+
+        self.app.run(job, on_done=done)
+
     def apply_update_info(self, info):
         self._latest_info = info
-        if info and info.get("has_update"):
+        if not isinstance(info, dict) or not info.get("ok"):
+            self.badge_upd.set_state("检查失败", "warn")
+            self.btn_hot_upd.setEnabled(False)
+        elif info.get("has_update"):
             self.badge_upd.set_state("有新版 v%s" % (info.get("latest") or ""), "warn")
+            has_dl = bool(info.get("download_url") or info.get("asset_url")) and info.get("source") != "lanzou"
+            self.btn_hot_upd.setEnabled(has_dl)
+        else:
+            self.badge_upd.set_state("已是最新", "ok")
+            self.btn_hot_upd.setEnabled(False)
 
     def _check_update(self):
-        self.lb_upd_msg.setText("正在检查蓝奏云更新…")
+        self.lb_upd_msg.setText("正在通过 GitHub 国内加速镜像检查更新…")
+        self.btn_check_upd.setEnabled(False)
 
         def job(_w):
             return backend.check_update()
 
         def done(info):
+            self.btn_check_upd.setEnabled(True)
             if not isinstance(info, dict) or not info.get("ok"):
-                self.lb_upd_msg.setText("检查更新失败，可直接点击「打开蓝奏云目录」。")
+                err = (info or {}).get("error") if isinstance(info, dict) else ""
+                self.lb_upd_msg.setText("检查更新失败（%s），可点击「蓝奏云备用」。" % (err or "网络超时"))
+                self.apply_update_info(info)
                 return
             self.apply_update_info(info)
+            src_label = "蓝奏云备用" if info.get("source") == "lanzou" else "GitHub 国内加速"
             if info.get("has_update"):
-                self.lb_upd_msg.setText("发现新版本 v%s（当前 v%s）。" % (info.get("latest"), backend.app_version()))
+                sz_mb = (int(info.get("asset_size") or 0) / 1048576.0)
+                sz_txt = (" · 约 %.1f MB" % sz_mb) if sz_mb > 0 else ""
+                self.lb_upd_msg.setText(
+                    "发现新版本 v%s（当前 v%s，来源：%s%s），点击「立即热更新」即可自动下载并重启替换。"
+                    % (info.get("latest"), backend.app_version(), src_label, sz_txt)
+                )
             else:
-                self.lb_upd_msg.setText("当前已是最新版本 v%s。" % backend.app_version())
+                self.lb_upd_msg.setText("当前已是最新版本 v%s（来源：%s）。" % (backend.app_version(), src_label))
 
         self.app.run(job, on_done=done)
+
+    def _probe_mirrors(self):
+        info = self._latest_info if isinstance(self._latest_info, dict) else {}
+        url = str(info.get("download_url") or info.get("asset_url") or "")
+        if not url:
+            url = "https://github.com/ColdMoonBUG/SSJJ-Tools/releases/download/v2.3.1/SSJJ-Toolbox-Portable-v2.3.1.exe"
+        self.btn_probe_mirrors.setEnabled(False)
+        self.lb_upd_msg.setText("正在并发测速 4 条中国大陆专属加速线路…")
+
+        def job(_w):
+            return backend.probe_update_mirrors(url)
+
+        def done(stats):
+            self.btn_probe_mirrors.setEnabled(True)
+            lines = []
+            for idx, st in enumerate(stats or []):
+                if st.get("ok"):
+                    kb = float(st.get("speed_bps") or 0.0) / 1024.0
+                    spd = ("%.2f MB/s" % (kb / 1024.0)) if kb >= 1024.0 else ("%.0f KB/s" % kb)
+                    tag = "（最快）" if idx == 0 else ""
+                    lines.append("✓ %s：%dms · %s%s" % (st.get("name"), int(st.get("latency_ms") or 0), spd, tag))
+                else:
+                    lines.append("× %s：不可达" % st.get("name"))
+            self.lb_upd_msg.setText("\n".join(lines) if lines else "暂无可用线路")
+
+        self.app.run(job, on_done=done)
+
+    def _hot_update(self):
+        info = self._latest_info
+        if not isinstance(info, dict) or not (info.get("download_url") or info.get("asset_url")):
+            self.lb_upd_msg.setText("请先点击「检查更新」获取新版下载地址。")
+            return
+        if info.get("source") == "lanzou":
+            self._open_update()
+            return
+        dlg = HotUpdateDialog(info, self)
+        dlg.exec()
 
     def _open_update(self):
         def job(_w):

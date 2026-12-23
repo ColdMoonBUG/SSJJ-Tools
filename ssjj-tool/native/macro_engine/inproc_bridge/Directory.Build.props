@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <!--
+      Defaults for the SSJJ battle client. Override from build.cmd / CLI with
+      -p:GameManagedDir=... and -p:AnalysisAssemblyDir=... .
+      Relative paths resolve next to the repository root (five levels up from this file):
+      D:\code\ssjjmeihua\ssjj-tool\native\macro_engine\inproc_bridge -> D:\code
+      e.g. D:\code\SSJJ-4399\battle\5_64\SSJJ_BattleClient_Unity_Data\Managed
+      and  D:\code\.analysis\decrypted\battle_5_64
+    -->
+    <GameManagedDir Condition="'$(GameManagedDir)'==''">$(MSBuildThisFileDirectory)..\..\..\..\..\SSJJ-4399\battle\5_64\SSJJ_BattleClient_Unity_Data\Managed</GameManagedDir>
+    <AnalysisAssemblyDir Condition="'$(AnalysisAssemblyDir)'==''">$(MSBuildThisFileDirectory)..\..\..\..\..\.analysis\decrypted\battle_5_64</AnalysisAssemblyDir>
+  </PropertyGroup>
+</Project>

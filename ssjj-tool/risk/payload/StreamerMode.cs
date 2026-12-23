@@ -11,7 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     /// <summary>
     /// 战斗端纯本地「直播模式」隐私遮蔽引擎（零上行包、零常驻线程、500ms 热更新、退出 100% 还原）。
@@ -149,6 +149,7 @@ namespace SsjjRisk
         private static bool _scoreIdWaitLogged;
         private static bool _scoreSyncedLogged;
         private static int _lastScoreLogTick;
+        private static bool _playerInfoFieldsLogged;
         private static PropertyInfo _pContextsShared;
         private static PropertyInfo _pPlayerCtx;
         private static PropertyInfo _pMyPlayerEntity;
@@ -169,6 +170,7 @@ namespace SsjjRisk
         public static void Install()
         {
             if (_restored) return;
+            ChatMute.DisplayNameResolver = ResolveDisplayName;
             RefreshConfigForce();
             if (TryInstallAll()) return;
 
@@ -442,14 +444,17 @@ namespace SsjjRisk
             if (_pIsMyPlayer == null || _pBasicInfo == null) return;
 
             object isMyObj = _pIsMyPlayer.GetValue(entity, null);
-            if (!(isMyObj is bool) || !(bool)isMyObj) return;
-
-            RefreshConfigIfDue();
+            bool isMy = (isMyObj is bool) && (bool)isMyObj;
 
             object basicInfo = _pBasicInfo.GetValue(entity, null);
             if (basicInfo == null) return;
             object current = GetBasicCurrent(basicInfo);
             if (current == null) return;
+
+            RoleMod.ApplyToPlayerBasicInfo(current, isMy);
+            if (!isMy) return;
+
+            RefreshConfigIfDue();
 
             EnsureEntityDataMembers(current.GetType());
             if (_pEntityPlayerName == null) return;
@@ -606,57 +611,68 @@ namespace SsjjRisk
         private static void ProcessAllKillInfoData(object data)
         {
             if (data == null || _restored) return;
+            ChatMute.DisplayNameResolver = ResolveDisplayName;
             RefreshConfigIfDue();
 
-            if (!_enabled || string.IsNullOrEmpty(_fakeName)) return;
-            if (_pAllKillList == null) return;
-
-            int localId = WeaponSwapper.GetLocalPlayerId();
-            if (localId <= 0) return;
-
-            // 增量包未携带名字时原处理器会从旧条目继承；先同步旧条目，
-            // 防止首次计分包早于本机 ID 时遗留的原名继续传播。
-            EnsureContextsReflection();
-            UpdateBattleRoomScoreName(_fakeName);
-
-            IList list = _pAllKillList.GetValue(data, null) as IList;
-            if (list == null || list.Count == 0) return;
-
-            string fake = _fakeName;
-            for (int i = 0; i < list.Count; i++)
+            try
             {
-                object item = list[i];
-                if (item == null) continue;
-                EnsureOneKillMembers(item.GetType());
-                if (_pOneKillId == null || _pOneKillName == null) return;
+                if (!_enabled || string.IsNullOrEmpty(_fakeName) || _pAllKillList == null)
+                    return;
 
-                int id = GetInt(item, _pOneKillId);
-                if (id != localId) continue;
+                int localId = WeaponSwapper.GetLocalPlayerId();
+                if (localId <= 0 && string.IsNullOrEmpty(_realLocalName)) return;
 
-                bool nameSpec = _pOneKillNameSpec == null || GetBool(item, _pOneKillNameSpec);
-                if (nameSpec)
+                // 增量包未携带名字时原处理器会从旧条目继承；先同步旧条目，
+                // 防止首次计分包早于本机 ID 时遗留的原名继续传播。
+                EnsureContextsReflection();
+                UpdateBattleRoomScoreName(_fakeName);
+
+                IList list = _pAllKillList.GetValue(data, null) as IList;
+                if (list == null || list.Count == 0) return;
+
+                string fake = _fakeName;
+                for (int i = 0; i < list.Count; i++)
                 {
+                    object item = list[i];
+                    if (item == null) continue;
+                    EnsureOneKillMembers(item.GetType());
+                    if (_pOneKillId == null || _pOneKillName == null) return;
+
+                    int id = GetInt(item, _pOneKillId);
                     string origName = GetString(item, _pOneKillName);
-                    string display = ScoreDisplayName(fake);
-                    CaptureRealLocalName(origName, fake, display);
-                    display = ScoreDisplayName(fake);
-                    SetString(item, _pOneKillName, display);
-                }
-                if (_pOneKillTeamName != null &&
-                    (_pOneKillTeamNameSpec == null || GetBool(item, _pOneKillTeamNameSpec)))
-                {
-                    string originalTeam = GetString(item, _pOneKillTeamName);
-                    if (!_realLocalTeamCaptured &&
-                        !string.Equals(originalTeam, _fakeTeam, StringComparison.Ordinal))
+                    bool isLocal = (localId > 0 && id == localId) || IsLocalRealNameVariant(origName);
+                    if (!isLocal) continue;
+
+                    bool nameSpec = _pOneKillNameSpec == null || GetBool(item, _pOneKillNameSpec);
+                    if (nameSpec)
                     {
-                        _realLocalTeam = originalTeam;
-                        _realLocalTeamCaptured = true;
+                        string display = ScoreDisplayName(fake);
+                        CaptureRealLocalName(origName, fake, display);
+                        display = ScoreDisplayName(fake);
+                        SetString(item, _pOneKillName, display);
                     }
-                    if (!string.IsNullOrEmpty(_fakeTeam))
-                        SetString(item, _pOneKillTeamName, _fakeTeam);
+                    if (_pOneKillTeamName != null &&
+                        (_pOneKillTeamNameSpec == null || GetBool(item, _pOneKillTeamNameSpec)))
+                    {
+                        string originalTeam = GetString(item, _pOneKillTeamName);
+                        if (!_realLocalTeamCaptured &&
+                            !string.Equals(originalTeam, _fakeTeam, StringComparison.Ordinal))
+                        {
+                            _realLocalTeam = originalTeam;
+                            _realLocalTeamCaptured = true;
+                        }
+                        if (!string.IsNullOrEmpty(_fakeTeam))
+                            SetString(item, _pOneKillTeamName, _fakeTeam);
+                    }
+                    EnsureVipLevelSynced(fake);
+                    break;
                 }
-                EnsureVipLevelSynced(fake);
-                break;
+            }
+            finally
+            {
+                // 必须在直播模式完成本地名称/区服替换之后再采集对局玩家名单，
+                // 避免把真实名称和替换后名称同时记录为两个玩家。
+                ChatMute.ObserveAllKillData(data, _pAllKillList);
             }
         }
 
@@ -694,7 +710,9 @@ namespace SsjjRisk
                     nameof(BeforeParseChatXml), BindingFlags.Public | BindingFlags.Static);
                 MethodInfo mAfter = typeof(StreamerMode).GetMethod(
                     nameof(AfterParseChatXml), BindingFlags.Public | BindingFlags.Static);
-                if (mRewrite == null || mBefore == null || mAfter == null) return;
+                MethodInfo mShouldBlock = typeof(ChatMute).GetMethod(
+                    nameof(ChatMute.ShouldBlockParsedChat), BindingFlags.Public | BindingFlags.Static);
+                if (mRewrite == null || mBefore == null || mAfter == null || mShouldBlock == null) return;
 
                 // 生成零装箱 DynamicMethod，直接透传 out ChatHistroyData 引用参数
                 DynamicMethod dm = new DynamicMethod(
@@ -707,6 +725,7 @@ namespace SsjjRisk
                 ILGenerator il = dm.GetILGenerator();
                 LocalBuilder locXml = il.DeclareLocal(typeof(string));
                 LocalBuilder locRet = il.DeclareLocal(typeof(bool));
+                Label lblReturn = il.DefineLabel();
 
                 // locXml = RewriteChatXml(xml)
                 il.Emit(OpCodes.Ldarg_1);
@@ -727,6 +746,38 @@ namespace SsjjRisk
                 il.Emit(OpCodes.Call, mAfter);
                 il.EndExceptionBlock();
 
+                // 仅当原方法解析成功时检查是否命中「对局发言屏蔽」名单；命中则清空 out 并返回 false
+                il.Emit(OpCodes.Ldloc, locRet);
+                il.Emit(OpCodes.Brfalse, lblReturn);
+                if (outElemType.IsValueType)
+                {
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldobj, outElemType);
+                    il.Emit(OpCodes.Box, outElemType);
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldind_Ref);
+                }
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Call, mShouldBlock);
+                il.Emit(OpCodes.Brfalse, lblReturn);
+                if (outElemType.IsValueType)
+                {
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Initobj, outElemType);
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldnull);
+                    il.Emit(OpCodes.Stind_Ref);
+                }
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+
+                il.MarkLabel(lblReturn);
                 il.Emit(OpCodes.Ldloc, locRet);
                 il.Emit(OpCodes.Ret);
 
@@ -1060,8 +1111,22 @@ namespace SsjjRisk
             object playerInfo = GetBattleRoomPlayerInfo();
             if (playerInfo == null || _fPlayerInfoAll == null) return;
 
-            IList all = _fPlayerInfoAll.GetValue(playerInfo) as IList;
-            if (all == null || all.Count == 0) return;
+            if (!_playerInfoFieldsLogged)
+            {
+                _playerInfoFieldsLogged = true;
+                try
+                {
+                    List<string> names = new List<string>();
+                    foreach (FieldInfo f in playerInfo.GetType().GetFields(All))
+                    {
+                        if (typeof(IList).IsAssignableFrom(f.FieldType) ||
+                            typeof(IDictionary).IsAssignableFrom(f.FieldType))
+                            names.Add(f.Name + ":" + f.FieldType.Name);
+                    }
+                    Loader.Log("[streamer] playerInfo 集合字段: " + string.Join(", ", names.ToArray()));
+                }
+                catch { }
+            }
 
             int localId = WeaponSwapper.GetLocalPlayerId();
             if (localId <= 0)
@@ -1071,22 +1136,83 @@ namespace SsjjRisk
                     _scoreIdWaitLogged = true;
                     Loader.Log("[streamer] Tab 本机 ID 尚未就绪，等待后续同步");
                 }
+                // 即使本机 ID 尚未就绪，也仅同步观战席列表（不影响主计分板）
+                if (!string.IsNullOrEmpty(_realLocalName))
+                    UpdateSpectatorAndExtraContainers(playerInfo, targetName, 0, null);
                 return;
             }
             _scoreIdWaitLogged = false;
 
-            for (int i = 0; i < all.Count; i++)
+            IList all = _fPlayerInfoAll.GetValue(playerInfo) as IList;
+            UpdateScoreItemList(all, targetName, localId, true);
+            UpdateSpectatorAndExtraContainers(playerInfo, targetName, localId, all);
+        }
+
+        private static void UpdateSpectatorAndExtraContainers(object playerInfo, string targetName, int localId, IList all)
+        {
+            // 同步观战席 / 分队 / 字典字段（ObserverInfoDatas, ObserverList, PlayerInfoDatas, Team1, Team2）
+            try
             {
-                object item = all[i];
+                Type pt = playerInfo.GetType();
+                foreach (string fname in new[] { "ObserverList", "Team1", "Team2" })
+                {
+                    FieldInfo f = pt.GetField(fname, All);
+                    if (f == null) continue;
+                    IList extra = f.GetValue(playerInfo) as IList;
+                    if (extra != null && extra.Count > 0 && !ReferenceEquals(extra, all))
+                        UpdateScoreItemList(extra, targetName, localId, false);
+                }
+                foreach (string dname in new[] { "ObserverInfoDatas", "PlayerInfoDatas" })
+                {
+                    FieldInfo f = pt.GetField(dname, All);
+                    if (f == null) continue;
+                    IDictionary dict = f.GetValue(playerInfo) as IDictionary;
+                    if (dict == null || dict.Count == 0) continue;
+                    foreach (object val in dict.Values)
+                    {
+                        if (val == null) continue;
+                        EnsureOneKillMembers(val.GetType());
+                        if (_pOneKillName == null) continue;
+                        string cur = GetString(val, _pOneKillName);
+                        bool match = (_pOneKillId != null && localId > 0 && GetInt(val, _pOneKillId) == localId) ||
+                                     IsLocalRealNameVariant(cur);
+                        if (!match) continue;
+                        if (!string.Equals(cur, targetName, StringComparison.Ordinal))
+                            SetString(val, _pOneKillName, targetName);
+                        UpdateScoreTeamName(val);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void UpdateScoreItemList(IList list, string targetName, int localId, bool logPrimary)
+        {
+            if (list == null || list.Count == 0) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                object item = list[i];
                 if (item == null) continue;
                 EnsureOneKillMembers(item.GetType());
-                if (_pOneKillId == null || _pOneKillName == null) return;
-                if (GetInt(item, _pOneKillId) == localId)
+                if (_pOneKillName == null)
                 {
-                    bool changed = !string.Equals(GetString(item, _pOneKillName), targetName,
-                                                  StringComparison.Ordinal);
-                    if (changed) SetString(item, _pOneKillName, targetName);
-                    UpdateScoreTeamName(item);
+                    // 非 OneKillInfoData 类型（如纯字符串观战名单）：直接按真实昵称变体替换
+                    if (item is string && IsLocalRealNameVariant((string)item))
+                    {
+                        try { list[i] = targetName; } catch { }
+                    }
+                    continue;
+                }
+                string curItemName = GetString(item, _pOneKillName);
+                bool isLocal = (_pOneKillId != null && localId > 0 && GetInt(item, _pOneKillId) == localId) ||
+                               IsLocalRealNameVariant(curItemName);
+                if (!isLocal) continue;
+
+                bool changed = !string.Equals(curItemName, targetName, StringComparison.Ordinal);
+                if (changed) SetString(item, _pOneKillName, targetName);
+                UpdateScoreTeamName(item);
+                if (logPrimary)
+                {
                     int now = Environment.TickCount;
                     int sinceLog = unchecked(now - _lastScoreLogTick);
                     if ((!_scoreSyncedLogged || (changed && (sinceLog < 0 || sinceLog >= 10000))) &&
@@ -1096,7 +1222,6 @@ namespace SsjjRisk
                         _lastScoreLogTick = now;
                         Loader.Log("[streamer] Tab 本机计分条目已同步（无昵称内容）");
                     }
-                    break;
                 }
             }
         }
@@ -1148,9 +1273,15 @@ namespace SsjjRisk
             if (string.IsNullOrEmpty(real) || string.IsNullOrEmpty(candidate)) return false;
             if (string.Equals(candidate, real, StringComparison.Ordinal)) return true;
             string bareReal = StripLeadingServerTag(real);
-            return !string.IsNullOrEmpty(bareReal) &&
-                   !string.Equals(bareReal, real, StringComparison.Ordinal) &&
-                   string.Equals(candidate, bareReal, StringComparison.Ordinal);
+            string bareCand = StripLeadingServerTag(candidate);
+            if (!string.IsNullOrEmpty(bareReal) &&
+                string.Equals(candidate, bareReal, StringComparison.Ordinal))
+                return true;
+            if (!string.IsNullOrEmpty(bareCand) &&
+                !string.Equals(bareCand, candidate, StringComparison.Ordinal) &&
+                string.Equals(bareCand, bareReal, StringComparison.Ordinal))
+                return true;
+            return false;
         }
 
         private static string ShortServerName(string value)

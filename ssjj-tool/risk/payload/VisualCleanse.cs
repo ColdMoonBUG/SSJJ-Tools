@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     // Hide only local visual components. The bomb site's entity and planting logic remain intact.
     internal static class VisualCleanse

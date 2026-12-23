@@ -10,6 +10,14 @@ import sys
 import threading
 import time
 
+# 源码模式下确保工程根与 services/engine 在导入路径上（打包版由 PyInstaller 内建路径处理）
+if not getattr(sys, "frozen", False):
+    _TB_DIR = os.path.dirname(os.path.abspath(__file__))
+    _ROOT_DIR = os.path.dirname(_TB_DIR)
+    for _p in (_TB_DIR, _ROOT_DIR, os.path.join(_ROOT_DIR, "services", "engine")):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+
 
 class _Null:
     def write(self, s):
@@ -132,15 +140,30 @@ def _selfcheck():
         except Exception:
             import traceback
             lines.append("swap FAIL\n" + traceback.format_exc())
-        # 离屏建一次主窗口，确认默认落在「快速启动」页且外观页可加载目录
+        # 校验核心基础设施 + 冒险模式 514 桥资产
+        from features.adventure import get_service as _adv_svc
+        from services.bridge import item_db as _item_db
+        adv_st = _adv_svc().get_status()
+        lines.append("adventure status ok=%s dll=%s rpc=%s sample_name=%s" % (
+            adv_st.ok,
+            (adv_st.data or {}).get("payload_exists"),
+            (adv_st.data or {}).get("catalog"),
+            _item_db.resolve_name("1", item_type=1),
+        ))
+        # 离屏建一次主窗口，确认全部注册页面可切换且外观页可加载目录
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PySide6.QtWidgets import QApplication
         from ui.main_window import MainWindow
         app = QApplication([])
         win = MainWindow()
-        lines.append("current=%s widget=%s nav=%s" % (
+        lines.append("current=%s widget=%s nav=%s pages=%d" % (
             win._current, type(win.stack.currentWidget()).__name__,
-            [k for k in win.nav_buttons]))
+            [k for k in win.nav_buttons], len(win.pages)))
+        for page_key in win.registry.keys():
+            win.goto(page_key)
+            app.processEvents()
+        win.goto("dashboard")
+        app.processEvents()
         skins_page = win.pages.get("skins")
         if skins_page is not None:
             try:
@@ -513,8 +536,50 @@ def main():
     except Exception:
         pass
 
+    # 内核驱动默认加载：挡住反作弊对战斗进程的读取，注入才不会被扫描到。
+    # 失败不打断启动（可能没提权 / 签名策略拦截），只打印原因。
+    try:
+        import risk.driver as _drv
+        if _drv.enabled():
+            def _load_driver():
+                try:
+                    ok, msg = _drv.load()
+                    print(("[OK] 驱动: " if ok else "[!] 驱动: ") + str(msg))
+                except Exception as exc:
+                    print("[!] 驱动加载异常: %r" % (exc,))
+            threading.Thread(target=_load_driver, name="ssjj-driver-load",
+                             daemon=True).start()
+    except Exception:
+        pass
+
     win = MainWindow()
     win.show()
+
+    # --autostart：启动即用已保存的凭据登录并拉起官方大厅（桌面快捷方式用）。
+    # 凭据来自 quick_login（DPAPI 加密），首次仍需在「快速启动」里登录一次；
+    # 之后双击带该参数的快捷方式就等于「一键进大厅」，不用再输账号、不用选大区。
+    if "--autostart" in argv:
+        def _auto_enter_lobby():
+            import time as _t
+            _t.sleep(1.2)          # 等主窗口与主题就绪
+            try:
+                import backend as _bk
+                prof = _bk.quick_login_load() or {}
+                user = str(prof.get("username") or "")
+                pwd = str(prof.get("password") or "")
+                server = str(prof.get("server") or "")
+                if not (user and pwd):
+                    diagnostics.record("autostart: 未找到已保存的账号，跳过自动进大厅")
+                    return
+                sid = int(prof.get("sid") or 5)
+                # 直接用浏览器打开大厅页面（跳过 WDlauncher 官方外壳）。
+                ok, msg = _bk.quick_login_open_lobby(user, pwd, sid, emit=None)
+                diagnostics.record("autostart: open_lobby ok=%s msg=%s" % (ok, msg))
+            except Exception as exc:  # noqa: BLE001
+                diagnostics.record("autostart 异常: %r" % (exc,))
+        threading.Thread(target=_auto_enter_lobby, name="ssjj-autostart",
+                         daemon=True).start()
+
     result = app.exec()
     try:
         import risk.proxy_sync as _psync

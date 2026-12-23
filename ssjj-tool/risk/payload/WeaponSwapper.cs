@@ -9,7 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     /// <summary>
     /// 战斗端运行时武器建模与武器皮肤替换引擎（零开销 DynamicMethod Inline Hook 版）。
@@ -26,6 +26,8 @@ namespace SsjjRisk
             public string Model;
             public string Skin;
             public string SkinName;
+            public int Worn = -1;
+            public string Dyeing = "";
             public bool Enabled;
         }
 
@@ -83,10 +85,14 @@ namespace SsjjRisk
         private static volatile bool _globalEnabled = true;
         private static volatile bool _selfOnly = true;
         private static volatile bool _killFeedSim = true;
+        private static volatile bool _killFeedBadge = true;
+        private static volatile bool _killFeedTriple = true;
         private static List<SwapRule> _rules = new List<SwapRule>();
 
         public static bool SelfOnly { get { return _selfOnly; } }
         public static bool KillFeedSimEnabled { get { return _globalEnabled && _killFeedSim; } }
+        public static bool KillFeedBadgeEnabled { get { return _globalEnabled && _killFeedBadge; } }
+        public static bool KillFeedTripleEnabled { get { return _globalEnabled && _killFeedTriple; } }
 
         // 供原生 IL Hook 无锁读取的不可变字典引用
         private static volatile Dictionary<string, string> _activeSkins =
@@ -94,6 +100,42 @@ namespace SsjjRisk
 
         private static volatile Dictionary<string, string> _activeModels =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        private static volatile Dictionary<string, int> _activeWorn =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        private static volatile Dictionary<string, string> _activeDyeing =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // PlayerEntity / BaseWeaponData / PlayerEntityData 染色与磨损 Hook 反射缓存
+        private static PropertyInfo _pPeHasBasicInfo;
+        private static PropertyInfo _pPeBasicInfo;
+        private static PropertyInfo _pPeHasCurrentWeapon;
+        private static PropertyInfo _pPeCurrentWeapon;
+        private static PropertyInfo _pPeHasFirstPerson;
+        private static PropertyInfo _pPeFirstPerson;
+        private static FieldInfo _fPeBasicCurrent;
+        private static FieldInfo _fFpWeaponName;
+        private static FieldInfo _fPdId;
+        private static FieldInfo _fPdCurWeaponId;
+        private static FieldInfo _fPdCurWeaponName;
+        private static FieldInfo _fPdDyeingColor;
+        private static FieldInfo _fPdCurWeaponWorn;
+        private static FieldInfo _fPdBackWeapon;
+        private static FieldInfo _fPdBackDyeingColor;
+        private static FieldInfo _fBwdId;
+        private static FieldInfo _fBwdWeaponName;
+        private static FieldInfo _fBwdDyeingColor;
+        private static FieldInfo _fBwdWeaponWorn;
+        private static FieldInfo _fSwedOwnerId;
+        private static FieldInfo _fSwedWeaponName;
+        private static FieldInfo _fSwedDyeingColor;
+        private static FieldInfo _fSwedWeaponWorn;
+        private static FieldInfo _fCwName;
+        private static bool _dyeHitLogged;
+        private static bool _bwdDyeHitLogged;
+        private static readonly object _localWidLock = new object();
+        private static readonly HashSet<int> _localWeaponIds = new HashSet<int>();
 
         // self_only=true 时供本地玩家独享的 WeaponInfo 克隆副本（不改全局 WeaponInfoFactory）
         private static volatile Dictionary<string, object> _localWeaponInfoClones =
@@ -234,6 +276,10 @@ namespace SsjjRisk
                             _activeSkins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         if (_activeModels.Count > 0)
                             _activeModels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        if (_activeWorn.Count > 0)
+                            _activeWorn = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        if (_activeDyeing.Count > 0)
+                            _activeDyeing = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         if (_localWeaponInfoClones.Count > 0)
                             _localWeaponInfoClones = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                         if (_appliedLocalClones.Count > 0)
@@ -416,6 +462,537 @@ namespace SsjjRisk
             if (!IsLocalPlayerComponent(comp))
                 return origWeaponInfo;
             return LookupLocalWeaponInfoClone(weaponName, origWeaponInfo);
+        }
+
+        /// <summary>主线程热路径：解析武器自定义皮肤磨损度（1~1000000，对应 0.000001~1.000000）。</summary>
+        public static int ResolveWorn(string weaponName, int origWorn)
+        {
+            if (!_globalEnabled || string.IsNullOrEmpty(weaponName))
+                return origWorn;
+            Dictionary<string, int> map = _activeWorn;
+            int target;
+            if (map != null && map.TryGetValue(weaponName, out target) && target >= 0)
+                return target;
+            return origWorn;
+        }
+
+        public static int ResolveWornForPlayer(int ownerId, string weaponName, int origWorn)
+        {
+            if (!_globalEnabled || string.IsNullOrEmpty(weaponName))
+                return origWorn;
+            if (_selfOnly)
+            {
+                int localId = GetLocalPlayerId();
+                if (localId <= 0 || ownerId <= 0 || ownerId != localId)
+                    return origWorn;
+            }
+            return ResolveWorn(weaponName, origWorn);
+        }
+
+        public static int ResolveWornForComponent(object comp, string weaponName, int origWorn)
+        {
+            if (!_globalEnabled || string.IsNullOrEmpty(weaponName))
+                return origWorn;
+            if (_selfOnly && !IsLocalPlayerComponent(comp))
+                return origWorn;
+            return ResolveWorn(weaponName, origWorn);
+        }
+
+        /// <summary>主线程热路径：解析武器自定义 9 槽染色盘字符串（#RRGGBB,...）。</summary>
+        public static string ResolveDyeing(string weaponName, string origDyeing)
+        {
+            if (!_globalEnabled || string.IsNullOrEmpty(weaponName))
+                return origDyeing;
+            Dictionary<string, string> map = _activeDyeing;
+            string target;
+            if (map != null && map.TryGetValue(weaponName, out target) && !string.IsNullOrEmpty(target))
+                return target;
+            return origDyeing;
+        }
+
+        public static string ResolveDyeingForPlayer(int ownerId, string weaponName, string origDyeing)
+        {
+            if (!_globalEnabled || string.IsNullOrEmpty(weaponName))
+                return origDyeing;
+            if (_selfOnly)
+            {
+                int localId = GetLocalPlayerId();
+                if (localId <= 0 || ownerId <= 0 || ownerId != localId)
+                    return origDyeing;
+            }
+            return ResolveDyeing(weaponName, origDyeing);
+        }
+
+        public static string ResolveDyeingForComponent(object comp, string weaponName, string origDyeing)
+        {
+            if (!_globalEnabled || string.IsNullOrEmpty(weaponName))
+                return origDyeing;
+            if (_selfOnly && !IsLocalPlayerComponent(comp))
+                return origDyeing;
+            return ResolveDyeing(weaponName, origDyeing);
+        }
+
+        private static int ReadNullableInt(object val)
+        {
+            if (val == null) return 0;
+            if (val is int) return (int)val;
+            try { return Convert.ToInt32(val); }
+            catch { return 0; }
+        }
+
+        private static string GetLocalCurrentWeaponNameSafe()
+        {
+            try
+            {
+                if (_pContextsShared == null || _pPlayerCtx == null || _pMyPlayerEntity == null)
+                    IsLocalPlayerComponent(null);
+                if (_pContextsShared == null || _pPlayerCtx == null || _pMyPlayerEntity == null || _pMyCurrentWeapon == null)
+                    return "";
+                object shared = _pContextsShared.GetValue(null, null);
+                if (shared == null) return "";
+                object pCtx = _pPlayerCtx.GetValue(shared, null);
+                if (pCtx == null) return "";
+                object myPe = _pMyPlayerEntity.GetValue(pCtx, null);
+                if (myPe == null) return "";
+                object cw = _pMyCurrentWeapon.GetValue(myPe, null);
+                if (cw == null) return "";
+                if (_fCwName == null) _fCwName = cw.GetType().GetField("Name", All);
+                return _fCwName != null ? ((_fCwName.GetValue(cw) as string) ?? "") : "";
+            }
+            catch { return ""; }
+        }
+
+        private static void RecordLocalWeaponId(int wid)
+        {
+            if (wid <= 0) return;
+            lock (_localWidLock)
+            {
+                if (_localWeaponIds.Count < 128)
+                    _localWeaponIds.Add(wid);
+            }
+        }
+
+        private static bool IsLocalWeaponId(int wid)
+        {
+            if (wid <= 0) return false;
+            lock (_localWidLock)
+            {
+                if (_localWeaponIds.Contains(wid)) return true;
+            }
+            try
+            {
+                if (_pContextsShared == null || _pPlayerCtx == null || _pMyPlayerEntity == null)
+                    IsLocalPlayerComponent(null);
+                if (_pContextsShared == null || _pPlayerCtx == null || _pMyPlayerEntity == null ||
+                    _pPeHasBasicInfo == null || _pPeBasicInfo == null)
+                    return false;
+                object shared = _pContextsShared.GetValue(null, null);
+                if (shared == null) return false;
+                object pCtx = _pPlayerCtx.GetValue(shared, null);
+                if (pCtx == null) return false;
+                object myPe = _pMyPlayerEntity.GetValue(pCtx, null);
+                if (myPe == null || !(bool)_pPeHasBasicInfo.GetValue(myPe, null)) return false;
+                object bi = _pPeBasicInfo.GetValue(myPe, null);
+                if (bi == null) return false;
+                if (_fPeBasicCurrent == null) _fPeBasicCurrent = bi.GetType().GetField("Current", All);
+                object pd = _fPeBasicCurrent != null ? _fPeBasicCurrent.GetValue(bi) : null;
+                if (pd == null) return false;
+                if (_fPdCurWeaponId == null) _fPdCurWeaponId = pd.GetType().GetField("_currentWeapon", All);
+                if (_fPdCurWeaponId != null)
+                {
+                    int curWid = ReadNullableInt(_fPdCurWeaponId.GetValue(pd));
+                    if (curWid > 0)
+                    {
+                        RecordLocalWeaponId(curWid);
+                        if (curWid == wid) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>NetData.BaseWeaponData.get_DyeingColor() 替代入口。
+        /// 协议层确认 NetData.BaseWeaponData 仅存在于本机 SnapshotData.BagList（First/Secondary/Melee/BombWeapons0~2），
+        /// 其他玩家不下发 BaseWeaponData，因此此处直接解析不会泄漏到其他玩家，并确保雾藤等投掷物开局即生效。</summary>
+        public static string ResolveBaseWeaponDataDyeing(object bwd)
+        {
+            string orig = "";
+            if (bwd == null) return orig;
+            try
+            {
+                if (_fBwdDyeingColor == null) _fBwdDyeingColor = bwd.GetType().GetField("_dyeingColor", All);
+                if (_fBwdDyeingColor != null) orig = (_fBwdDyeingColor.GetValue(bwd) as string) ?? "";
+                if (!_globalEnabled || _activeDyeing == null || _activeDyeing.Count == 0)
+                    return orig;
+                if (_fBwdWeaponName == null) _fBwdWeaponName = bwd.GetType().GetField("_weaponName", All);
+                string wname = _fBwdWeaponName != null ? ((_fBwdWeaponName.GetValue(bwd) as string) ?? "") : "";
+                if (string.IsNullOrEmpty(wname)) return orig;
+                string resolved = ResolveDyeing(wname, orig);
+                if (!string.IsNullOrEmpty(resolved) && !string.Equals(resolved, orig, StringComparison.Ordinal))
+                {
+                    if (!_bwdDyeHitLogged)
+                    {
+                        _bwdDyeHitLogged = true;
+                        Loader.Log("[skin] 武器染色盘首次命中(BaseWeaponData): " + wname + " -> " + resolved);
+                    }
+                }
+                return resolved ?? "";
+            }
+            catch { return orig; }
+        }
+
+        public static bool ResolveBaseWeaponDataDyeingSpecified(object bwd)
+        {
+            if (bwd == null) return false;
+            try
+            {
+                if (_fBwdDyeingColor == null) _fBwdDyeingColor = bwd.GetType().GetField("_dyeingColor", All);
+                if (_fBwdDyeingColor != null && _fBwdDyeingColor.GetValue(bwd) != null) return true;
+                return !string.IsNullOrEmpty(ResolveBaseWeaponDataDyeing(bwd));
+            }
+            catch { return false; }
+        }
+
+        /// <summary>NetData.BaseWeaponData.get_WeaponWorn() 替代入口（BaseWeaponData 仅本机背包拥有）。</summary>
+        public static int ResolveBaseWeaponDataWorn(object bwd)
+        {
+            int orig = 0;
+            if (bwd == null) return orig;
+            try
+            {
+                if (_fBwdWeaponWorn == null) _fBwdWeaponWorn = bwd.GetType().GetField("_weaponWorn", All);
+                if (_fBwdWeaponWorn != null) orig = ReadNullableInt(_fBwdWeaponWorn.GetValue(bwd));
+                if (!_globalEnabled || _activeWorn == null || _activeWorn.Count == 0)
+                    return orig;
+                if (_fBwdWeaponName == null) _fBwdWeaponName = bwd.GetType().GetField("_weaponName", All);
+                string wname = _fBwdWeaponName != null ? ((_fBwdWeaponName.GetValue(bwd) as string) ?? "") : "";
+                if (string.IsNullOrEmpty(wname)) return orig;
+                return ResolveWorn(wname, orig);
+            }
+            catch { return orig; }
+        }
+
+        /// <summary>NetData.PlayerEntityData.get_DyeingColor() 替代入口（严格校验本机 ID，避免染到他人）。</summary>
+        public static string ResolvePlayerEntityDataDyeing(object pd)
+        {
+            string orig = "";
+            if (pd == null) return orig;
+            try
+            {
+                if (_fPdDyeingColor == null) _fPdDyeingColor = pd.GetType().GetField("_dyeingColor", All);
+                if (_fPdDyeingColor != null) orig = (_fPdDyeingColor.GetValue(pd) as string) ?? "";
+                if (!_globalEnabled || _activeDyeing == null || _activeDyeing.Count == 0)
+                    return orig;
+                if (_fPdId == null) _fPdId = pd.GetType().GetField("_id", All);
+                int ownerId = _fPdId != null ? ReadNullableInt(_fPdId.GetValue(pd)) : 0;
+                int localId = GetLocalPlayerId();
+                if (localId > 0 && ownerId == localId)
+                {
+                    if (_fPdCurWeaponId == null) _fPdCurWeaponId = pd.GetType().GetField("_currentWeapon", All);
+                    if (_fPdCurWeaponId != null) RecordLocalWeaponId(ReadNullableInt(_fPdCurWeaponId.GetValue(pd)));
+                }
+                if (_selfOnly)
+                {
+                    if (localId <= 0 || ownerId <= 0 || ownerId != localId)
+                        return orig;
+                }
+                if (_fPdCurWeaponName == null) _fPdCurWeaponName = pd.GetType().GetField("_currentWeaponName", All);
+                string wname = _fPdCurWeaponName != null ? ((_fPdCurWeaponName.GetValue(pd) as string) ?? "") : "";
+                if (string.IsNullOrEmpty(wname) && (!_selfOnly || ownerId == localId))
+                    wname = GetLocalCurrentWeaponNameSafe();
+                if (string.IsNullOrEmpty(wname)) return orig;
+                string resolved = ResolveDyeingForPlayer(ownerId, wname, orig);
+                if (!string.IsNullOrEmpty(resolved) && !string.Equals(resolved, orig, StringComparison.Ordinal))
+                {
+                    if (!_dyeHitLogged)
+                    {
+                        _dyeHitLogged = true;
+                        Loader.Log("[skin] 武器染色盘首次命中(PlayerEntityData): " + wname + " -> " + resolved);
+                    }
+                }
+                return resolved ?? "";
+            }
+            catch { return orig; }
+        }
+
+        public static bool ResolvePlayerEntityDataDyeingSpecified(object pd)
+        {
+            if (pd == null) return false;
+            try
+            {
+                if (_fPdDyeingColor == null) _fPdDyeingColor = pd.GetType().GetField("_dyeingColor", All);
+                if (_fPdDyeingColor != null && _fPdDyeingColor.GetValue(pd) != null) return true;
+                return !string.IsNullOrEmpty(ResolvePlayerEntityDataDyeing(pd));
+            }
+            catch { return false; }
+        }
+
+        public static string ResolvePlayerEntityDataBackDyeing(object pd)
+        {
+            string orig = "";
+            if (pd == null) return orig;
+            try
+            {
+                if (_fPdBackDyeingColor == null) _fPdBackDyeingColor = pd.GetType().GetField("_backWeaponDyeingColor", All);
+                if (_fPdBackDyeingColor != null) orig = (_fPdBackDyeingColor.GetValue(pd) as string) ?? "";
+                if (!_globalEnabled || _activeDyeing == null || _activeDyeing.Count == 0)
+                    return orig;
+                if (_fPdId == null) _fPdId = pd.GetType().GetField("_id", All);
+                int ownerId = _fPdId != null ? ReadNullableInt(_fPdId.GetValue(pd)) : 0;
+                if (_fPdBackWeapon == null) _fPdBackWeapon = pd.GetType().GetField("_backWeapon", All);
+                string wname = _fPdBackWeapon != null ? ((_fPdBackWeapon.GetValue(pd) as string) ?? "") : "";
+                if (string.IsNullOrEmpty(wname)) return orig;
+                return ResolveDyeingForPlayer(ownerId, wname, orig) ?? "";
+            }
+            catch { return orig; }
+        }
+
+        public static string ResolveSceneWeaponDyeing(object swed)
+        {
+            string orig = "";
+            if (swed == null) return orig;
+            try
+            {
+                if (_fSwedDyeingColor == null) _fSwedDyeingColor = swed.GetType().GetField("_dyeingColor", All);
+                if (_fSwedDyeingColor != null) orig = (_fSwedDyeingColor.GetValue(swed) as string) ?? "";
+                if (!_globalEnabled || _activeDyeing == null || _activeDyeing.Count == 0)
+                    return orig;
+                if (_fSwedOwnerId == null) _fSwedOwnerId = swed.GetType().GetField("_ownerId", All);
+                int ownerId = _fSwedOwnerId != null ? ReadNullableInt(_fSwedOwnerId.GetValue(swed)) : 0;
+                if (_fSwedWeaponName == null) _fSwedWeaponName = swed.GetType().GetField("_weaponName", All);
+                string wname = _fSwedWeaponName != null ? ((_fSwedWeaponName.GetValue(swed) as string) ?? "") : "";
+                if (string.IsNullOrEmpty(wname)) return orig;
+                return ResolveDyeingForPlayer(ownerId, wname, orig) ?? "";
+            }
+            catch { return orig; }
+        }
+
+        public static bool ResolveSceneWeaponDyeingSpecified(object swed)
+        {
+            if (swed == null) return false;
+            try
+            {
+                if (_fSwedDyeingColor == null) _fSwedDyeingColor = swed.GetType().GetField("_dyeingColor", All);
+                if (_fSwedDyeingColor != null && _fSwedDyeingColor.GetValue(swed) != null) return true;
+                return !string.IsNullOrEmpty(ResolveSceneWeaponDyeing(swed));
+            }
+            catch { return false; }
+        }
+
+        public static int ResolveSceneWeaponWorn(object swed)
+        {
+            int orig = 0;
+            if (swed == null) return orig;
+            try
+            {
+                if (_fSwedWeaponWorn == null) _fSwedWeaponWorn = swed.GetType().GetField("_weaponWorn", All);
+                if (_fSwedWeaponWorn != null) orig = ReadNullableInt(_fSwedWeaponWorn.GetValue(swed));
+                if (!_globalEnabled || _activeWorn == null || _activeWorn.Count == 0)
+                    return orig;
+                if (_fSwedOwnerId == null) _fSwedOwnerId = swed.GetType().GetField("_ownerId", All);
+                int ownerId = _fSwedOwnerId != null ? ReadNullableInt(_fSwedOwnerId.GetValue(swed)) : 0;
+                if (_fSwedWeaponName == null) _fSwedWeaponName = swed.GetType().GetField("_weaponName", All);
+                string wname = _fSwedWeaponName != null ? ((_fSwedWeaponName.GetValue(swed) as string) ?? "") : "";
+                if (string.IsNullOrEmpty(wname)) return orig;
+                return ResolveWornForPlayer(ownerId, wname, orig);
+            }
+            catch { return orig; }
+        }
+
+        /// <summary>NetData.PlayerEntityData.get_CurrentWeaponWorn() 替代入口（严格校验本机 ID）。</summary>
+        public static int ResolvePlayerEntityDataWorn(object pd)
+        {
+            int orig = 0;
+            if (pd == null) return orig;
+            try
+            {
+                if (_fPdCurWeaponWorn == null) _fPdCurWeaponWorn = pd.GetType().GetField("_currentWeaponWorn", All);
+                if (_fPdCurWeaponWorn != null) orig = ReadNullableInt(_fPdCurWeaponWorn.GetValue(pd));
+                if (!_globalEnabled || _activeWorn == null || _activeWorn.Count == 0)
+                    return orig;
+                if (_fPdId == null) _fPdId = pd.GetType().GetField("_id", All);
+                int ownerId = _fPdId != null ? ReadNullableInt(_fPdId.GetValue(pd)) : 0;
+                if (_selfOnly)
+                {
+                    int localId = GetLocalPlayerId();
+                    if (localId <= 0 || ownerId <= 0 || ownerId != localId)
+                        return orig;
+                }
+                if (_fPdCurWeaponName == null) _fPdCurWeaponName = pd.GetType().GetField("_currentWeaponName", All);
+                string wname = _fPdCurWeaponName != null ? ((_fPdCurWeaponName.GetValue(pd) as string) ?? "") : "";
+                if (string.IsNullOrEmpty(wname) && (!_selfOnly || ownerId == GetLocalPlayerId()))
+                    wname = GetLocalCurrentWeaponNameSafe();
+                if (string.IsNullOrEmpty(wname)) return orig;
+                return ResolveWornForPlayer(ownerId, wname, orig);
+            }
+            catch { return orig; }
+        }
+
+        /// <summary>PlayerEntity.GetCurrentWeaponDyeingColors() 替代入口。</summary>
+        public static string ResolvePlayerEntityDyeing(object playerEntity)
+        {
+            string orig = "";
+            if (playerEntity == null) return orig;
+            try
+            {
+                if (_pPeHasBasicInfo == null || _pPeBasicInfo == null) return orig;
+                if (!(bool)_pPeHasBasicInfo.GetValue(playerEntity, null)) return orig;
+                object bi = _pPeBasicInfo.GetValue(playerEntity, null);
+                if (bi == null) return orig;
+                if (_fPeBasicCurrent == null) _fPeBasicCurrent = bi.GetType().GetField("Current", All);
+                object pd = _fPeBasicCurrent != null ? _fPeBasicCurrent.GetValue(bi) : null;
+                if (pd == null) return orig;
+                // 直接读底层字段 _dyeingColor，避免与 PlayerEntityData.get_DyeingColor Hook 递归
+                if (_fPdDyeingColor == null) _fPdDyeingColor = pd.GetType().GetField("_dyeingColor", All);
+                if (_fPdDyeingColor != null) orig = (_fPdDyeingColor.GetValue(pd) as string) ?? "";
+
+                if (!_globalEnabled || _activeDyeing == null || _activeDyeing.Count == 0)
+                    return orig;
+
+                int ownerId = 0;
+                if (_fPdId == null) _fPdId = pd.GetType().GetField("_id", All);
+                if (_fPdId != null) ownerId = ReadNullableInt(_fPdId.GetValue(pd));
+
+                string wname = "";
+                if (_pPeHasCurrentWeapon != null && _pPeCurrentWeapon != null &&
+                    (bool)_pPeHasCurrentWeapon.GetValue(playerEntity, null))
+                {
+                    object cw = _pPeCurrentWeapon.GetValue(playerEntity, null);
+                    if (cw != null)
+                    {
+                        if (_fCwName == null) _fCwName = cw.GetType().GetField("Name", All);
+                        if (_fCwName != null) wname = (_fCwName.GetValue(cw) as string) ?? "";
+                    }
+                }
+                if (string.IsNullOrEmpty(wname))
+                {
+                    if (_fPdCurWeaponName == null) _fPdCurWeaponName = pd.GetType().GetField("_currentWeaponName", All);
+                    if (_fPdCurWeaponName != null) wname = (_fPdCurWeaponName.GetValue(pd) as string) ?? "";
+                }
+                if (string.IsNullOrEmpty(wname) && _pPeHasFirstPerson != null && _pPeFirstPerson != null &&
+                    (bool)_pPeHasFirstPerson.GetValue(playerEntity, null))
+                {
+                    object fp = _pPeFirstPerson.GetValue(playerEntity, null);
+                    if (fp != null)
+                    {
+                        if (_fFpWeaponName == null) _fFpWeaponName = fp.GetType().GetField("WeaponName", All);
+                        if (_fFpWeaponName != null) wname = (_fFpWeaponName.GetValue(fp) as string) ?? "";
+                    }
+                }
+                if (string.IsNullOrEmpty(wname)) return orig;
+                string resolved = ResolveDyeingForPlayer(ownerId, wname, orig);
+                if (!string.IsNullOrEmpty(resolved) && !string.Equals(resolved, orig, StringComparison.Ordinal))
+                {
+                    if (!_dyeHitLogged)
+                    {
+                        _dyeHitLogged = true;
+                        Loader.Log("[skin] 武器染色盘首次命中(PlayerEntity): " + wname + " -> " + resolved);
+                    }
+                }
+                return resolved ?? "";
+            }
+            catch { return orig; }
+        }
+
+        private static bool InstallGetterHook(Type targetType, string methodName, Type retType, string helperName, string label)
+        {
+            if (targetType == null) return false;
+            MethodInfo m = targetType.GetMethod(methodName,
+                BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (m == null || m.ReturnType != retType) return false;
+            MethodInfo helper = typeof(WeaponSwapper).GetMethod(helperName, BindingFlags.Public | BindingFlags.Static);
+            if (helper == null) return false;
+
+            DynamicMethod dm = new DynamicMethod("Ssjj_" + helperName,
+                retType, new[] { targetType }, typeof(WeaponSwapper).Module, true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, helper);
+            il.Emit(OpCodes.Ret);
+            Type delType = typeof(Func<,>).MakeGenericType(targetType, retType);
+            Delegate del = dm.CreateDelegate(delType);
+            _pinnedDelegates.Add(del);
+            RuntimeHelpers.PrepareMethod(del.Method.MethodHandle);
+            if (InstallJumpHookPtr(m, del.Method.MethodHandle.GetFunctionPointer()))
+            {
+                Loader.Log("[skin] 已安装 IL Hook: " + label);
+                return true;
+            }
+            return false;
+        }
+
+        private static void TryInstallDyeingHook()
+        {
+            try
+            {
+                Type peType = FindType("PlayerEntity");
+                if (peType != null)
+                {
+                    _pPeHasBasicInfo = peType.GetProperty("hasBasicInfo", All);
+                    _pPeBasicInfo = peType.GetProperty("basicInfo", All);
+                    _pPeHasCurrentWeapon = peType.GetProperty("hasCurrentWeapon", All);
+                    _pPeCurrentWeapon = peType.GetProperty("currentWeapon", All);
+                    _pPeHasFirstPerson = peType.GetProperty("hasFirstPersonUnityObjects", All);
+                    _pPeFirstPerson = peType.GetProperty("firstPersonUnityObjects", All);
+                    InstallGetterHook(peType, "GetCurrentWeaponDyeingColors", typeof(string),
+                        nameof(ResolvePlayerEntityDyeing), "PlayerEntity.GetCurrentWeaponDyeingColors()");
+                }
+
+                Type bwdType = FindType("NetData.BaseWeaponData");
+                if (bwdType != null)
+                {
+                    _fBwdId = bwdType.GetField("_id", All);
+                    _fBwdWeaponName = bwdType.GetField("_weaponName", All);
+                    _fBwdDyeingColor = bwdType.GetField("_dyeingColor", All);
+                    _fBwdWeaponWorn = bwdType.GetField("_weaponWorn", All);
+                    InstallGetterHook(bwdType, "get_DyeingColor", typeof(string),
+                        nameof(ResolveBaseWeaponDataDyeing), "BaseWeaponData.get_DyeingColor()");
+                    InstallGetterHook(bwdType, "get_DyeingColorSpecified", typeof(bool),
+                        nameof(ResolveBaseWeaponDataDyeingSpecified), "BaseWeaponData.get_DyeingColorSpecified()");
+                    InstallGetterHook(bwdType, "get_WeaponWorn", typeof(int),
+                        nameof(ResolveBaseWeaponDataWorn), "BaseWeaponData.get_WeaponWorn()");
+                }
+
+                Type pdType = FindType("NetData.PlayerEntityData");
+                if (pdType != null)
+                {
+                    _fPdId = pdType.GetField("_id", All);
+                    _fPdCurWeaponId = pdType.GetField("_currentWeapon", All);
+                    _fPdCurWeaponName = pdType.GetField("_currentWeaponName", All);
+                    _fPdDyeingColor = pdType.GetField("_dyeingColor", All);
+                    _fPdCurWeaponWorn = pdType.GetField("_currentWeaponWorn", All);
+                    _fPdBackWeapon = pdType.GetField("_backWeapon", All);
+                    _fPdBackDyeingColor = pdType.GetField("_backWeaponDyeingColor", All);
+                    InstallGetterHook(pdType, "get_DyeingColor", typeof(string),
+                        nameof(ResolvePlayerEntityDataDyeing), "PlayerEntityData.get_DyeingColor()");
+                    InstallGetterHook(pdType, "get_DyeingColorSpecified", typeof(bool),
+                        nameof(ResolvePlayerEntityDataDyeingSpecified), "PlayerEntityData.get_DyeingColorSpecified()");
+                    InstallGetterHook(pdType, "get_BackWeaponDyeingColor", typeof(string),
+                        nameof(ResolvePlayerEntityDataBackDyeing), "PlayerEntityData.get_BackWeaponDyeingColor()");
+                    InstallGetterHook(pdType, "get_CurrentWeaponWorn", typeof(int),
+                        nameof(ResolvePlayerEntityDataWorn), "PlayerEntityData.get_CurrentWeaponWorn()");
+                }
+
+                Type swedType = FindType("NetData.SceneWeaponEntityData");
+                if (swedType != null)
+                {
+                    _fSwedOwnerId = swedType.GetField("_ownerId", All);
+                    _fSwedWeaponName = swedType.GetField("_weaponName", All);
+                    _fSwedDyeingColor = swedType.GetField("_dyeingColor", All);
+                    _fSwedWeaponWorn = swedType.GetField("_weaponWorn", All);
+                    InstallGetterHook(swedType, "get_DyeingColor", typeof(string),
+                        nameof(ResolveSceneWeaponDyeing), "SceneWeaponEntityData.get_DyeingColor()");
+                    InstallGetterHook(swedType, "get_DyeingColorSpecified", typeof(bool),
+                        nameof(ResolveSceneWeaponDyeingSpecified), "SceneWeaponEntityData.get_DyeingColorSpecified()");
+                    InstallGetterHook(swedType, "get_WeaponWorn", typeof(int),
+                        nameof(ResolveSceneWeaponWorn), "SceneWeaponEntityData.get_WeaponWorn()");
+                }
+            }
+            catch (Exception ex)
+            {
+                Loader.Log("[skin] 武器染色/磨损 Hook 失败: " + ex.GetType().Name + " " + ex.Message);
+            }
         }
 
         private static object LookupLocalWeaponInfoClone(string weaponName, object origWeaponInfo)
@@ -745,6 +1322,7 @@ namespace SsjjRisk
         {
             TryInstallHudIconHook();
             TryInstallWeaponUiHooks();
+            TryInstallDyeingHook();
             try
             {
                 Type binding = FindType("SSJJUIEditor.RunTime.EditorUiBinding");
@@ -1703,7 +2281,59 @@ namespace SsjjRisk
                 EmitSet(il, tComp, "SkinName");
             }
 
-            EmitCopyDirect(il, tComp, "Worn", tPd, "CurrentWeaponWorn", false, null);
+            // comp.Worn / pd.CurrentWeaponWorn = ResolveWornForPlayer(pd.Id, wname, pd.CurrentWeaponWorn)
+            if (MemberType(tComp, "Worn") != null && MemberType(tPd, "CurrentWeaponWorn") != null)
+            {
+                MethodInfo mResolveWorn = typeof(WeaponSwapper).GetMethod(
+                    hasOwnerId ? nameof(ResolveWornForPlayer) : nameof(ResolveWorn),
+                    BindingFlags.Public | BindingFlags.Static);
+                LocalBuilder locWorn = il.DeclareLocal(typeof(int));
+                if (hasOwnerId)
+                {
+                    il.Emit(OpCodes.Ldarg_1);
+                    EmitGet(il, tPd, "Id");
+                }
+                il.Emit(OpCodes.Ldloc, locName);
+                il.Emit(OpCodes.Ldarg_1);
+                EmitGet(il, tPd, "CurrentWeaponWorn");
+                EmitConvert(il, MemberType(tPd, "CurrentWeaponWorn"), typeof(int));
+                il.Emit(OpCodes.Call, mResolveWorn);
+                il.Emit(OpCodes.Stloc, locWorn);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldloc, locWorn);
+                EmitConvert(il, typeof(int), MemberType(tComp, "Worn"));
+                EmitSet(il, tComp, "Worn");
+
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldloc, locWorn);
+                EmitConvert(il, typeof(int), MemberType(tPd, "CurrentWeaponWorn"));
+                EmitSet(il, tPd, "CurrentWeaponWorn");
+            }
+            else
+            {
+                EmitCopyDirect(il, tComp, "Worn", tPd, "CurrentWeaponWorn", false, null);
+            }
+
+            // pd.DyeingColor = ResolveDyeingForPlayer(pd.Id, wname, pd.DyeingColor)
+            if (MemberType(tPd, "DyeingColor") == typeof(string))
+            {
+                MethodInfo mResolveDye = typeof(WeaponSwapper).GetMethod(
+                    hasOwnerId ? nameof(ResolveDyeingForPlayer) : nameof(ResolveDyeing),
+                    BindingFlags.Public | BindingFlags.Static);
+                il.Emit(OpCodes.Ldarg_1);
+                if (hasOwnerId)
+                {
+                    il.Emit(OpCodes.Ldarg_1);
+                    EmitGet(il, tPd, "Id");
+                }
+                il.Emit(OpCodes.Ldloc, locName);
+                il.Emit(OpCodes.Ldarg_1);
+                EmitGet(il, tPd, "DyeingColor");
+                il.Emit(OpCodes.Call, mResolveDye);
+                EmitSet(il, tPd, "DyeingColor");
+            }
+
             EmitCopyDirect(il, tComp, "QuenchId", tPd, "CurrentWeaponQuenchId", false, null);
 
             // comp.WeaponInfo = (IEntitsWeaponInfo)ResolveWeaponInfoForPlayer(pd.Id, wname, WeaponInfoFactory.Instance.GetWeaponInfo(wname))
@@ -1866,7 +2496,49 @@ namespace SsjjRisk
                 EmitSet(il, tData, "WeaponSkinName");
             }
 
-            EmitCopyDirect(il, tComp, "Worn", tData, "WeaponWorn", true, locData);
+            // comp.Worn / data.WeaponWorn = ResolveWornForComponent(comp, wname, data.WeaponWorn)
+            if (MemberType(tComp, "Worn") != null && MemberType(tData, "WeaponWorn") != null)
+            {
+                MethodInfo mResolveWornComp = typeof(WeaponSwapper).GetMethod(
+                    nameof(ResolveWornForComponent), BindingFlags.Public | BindingFlags.Static);
+                LocalBuilder locWorn = il.DeclareLocal(typeof(int));
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldloc, locName);
+                il.Emit(OpCodes.Ldloc, locData);
+                EmitGet(il, tData, "WeaponWorn");
+                EmitConvert(il, MemberType(tData, "WeaponWorn"), typeof(int));
+                il.Emit(OpCodes.Call, mResolveWornComp);
+                il.Emit(OpCodes.Stloc, locWorn);
+
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldloc, locWorn);
+                EmitConvert(il, typeof(int), MemberType(tComp, "Worn"));
+                EmitSet(il, tComp, "Worn");
+
+                il.Emit(OpCodes.Ldloc, locData);
+                il.Emit(OpCodes.Ldloc, locWorn);
+                EmitConvert(il, typeof(int), MemberType(tData, "WeaponWorn"));
+                EmitSet(il, tData, "WeaponWorn");
+            }
+            else
+            {
+                EmitCopyDirect(il, tComp, "Worn", tData, "WeaponWorn", true, locData);
+            }
+
+            // data.DyeingColor = ResolveDyeingForComponent(comp, wname, data.DyeingColor)
+            if (MemberType(tData, "DyeingColor") == typeof(string))
+            {
+                MethodInfo mResolveDyeComp = typeof(WeaponSwapper).GetMethod(
+                    nameof(ResolveDyeingForComponent), BindingFlags.Public | BindingFlags.Static);
+                il.Emit(OpCodes.Ldloc, locData);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldloc, locName);
+                il.Emit(OpCodes.Ldloc, locData);
+                EmitGet(il, tData, "DyeingColor");
+                il.Emit(OpCodes.Call, mResolveDyeComp);
+                EmitSet(il, tData, "DyeingColor");
+            }
+
             EmitCopyDirect(il, tComp, "QuenchId", tData, "QuenchId", true, locData);
 
             il.MarkLabel(lblRet);
@@ -1996,6 +2668,14 @@ namespace SsjjRisk
             Match mKf = Regex.Match(raw, "\"killfeed_sim\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
             if (mKf.Success) killFeedSim = mKf.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
 
+            bool killFeedBadge = killFeedSim;
+            Match mBadge = Regex.Match(raw, "\"killfeed_badge\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+            if (mBadge.Success) killFeedBadge = mBadge.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+
+            bool killFeedTriple = killFeedSim;
+            Match mTriple = Regex.Match(raw, "\"killfeed_triple\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+            if (mTriple.Success) killFeedTriple = mTriple.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+
             List<SwapRule> parsed = new List<SwapRule>();
             int idx = raw.IndexOf("\"rules\"", StringComparison.OrdinalIgnoreCase);
             if (idx >= 0)
@@ -2008,10 +2688,15 @@ namespace SsjjRisk
                     string model = ExtractStr(obj, "model");
                     string skin = ExtractStr(obj, "skin");
                     string skinName = ExtractStr(obj, "skin_name");
+                    int worn = ExtractInt(obj, "worn", -1);
+                    if (worn > 1000000) worn = 1000000;
+                    string dyeing = ExtractStr(obj, "dyeing");
                     bool rEn = true;
                     Match mREn = Regex.Match(obj, "\"enabled\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
                     if (mREn.Success) rEn = mREn.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
-                    if (!string.IsNullOrEmpty(src) && (!string.IsNullOrEmpty(model) || !string.IsNullOrEmpty(skin)))
+                    if (!string.IsNullOrEmpty(src) &&
+                        (!string.IsNullOrEmpty(model) || !string.IsNullOrEmpty(skin) ||
+                         worn >= 0 || !string.IsNullOrEmpty(dyeing)))
                     {
                         parsed.Add(new SwapRule
                         {
@@ -2019,6 +2704,8 @@ namespace SsjjRisk
                             Model = (model ?? "").Trim(),
                             Skin = (skin ?? "").Trim(),
                             SkinName = (skinName ?? "").Trim(),
+                            Worn = worn,
+                            Dyeing = (dyeing ?? "").Trim(),
                             Enabled = rEn
                         });
                     }
@@ -2027,9 +2714,14 @@ namespace SsjjRisk
             _globalEnabled = en;
             _selfOnly = selfOnly;
             _killFeedSim = killFeedSim;
+            _killFeedBadge = killFeedBadge;
+            _killFeedTriple = killFeedTriple;
             _rules = parsed;
             Loader.Log("[skin] 热加载配置: enabled=" + _globalEnabled +
-                       " self_only=" + _selfOnly + " killfeed_sim=" + _killFeedSim +
+                       " self_only=" + _selfOnly +
+                       " killfeed_sim=" + _killFeedSim +
+                       " killfeed_badge=" + _killFeedBadge +
+                       " killfeed_triple=" + _killFeedTriple +
                        " rules=" + _rules.Count);
             return true;
         }
@@ -2039,6 +2731,14 @@ namespace SsjjRisk
             Match m = Regex.Match(jsonObj, "\"" + key + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
             if (!m.Success) return "";
             return m.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\");
+        }
+
+        private static int ExtractInt(string jsonObj, string key, int fallback)
+        {
+            Match m = Regex.Match(jsonObj, "\"" + key + "\"\\s*:\\s*(-?\\d+)");
+            if (!m.Success) return fallback;
+            int val;
+            return int.TryParse(m.Groups[1].Value, out val) ? val : fallback;
         }
 
         private static object GetSkinInfoFactory(out MethodInfo mGetSkin)
@@ -2086,8 +2786,9 @@ namespace SsjjRisk
                 if (HasSkinInfo(factory, mGetSkin, skinCode)) return skinCode;
                 if (HasSkinInfo(factory, mGetSkin, baseSkin)) return baseSkin;
             }
-            // 工厂尚未就绪时，已知双阵营皮肤直接补齐后缀
-            if (baseSkin.IndexOf("awm_legend", StringComparison.OrdinalIgnoreCase) >= 0)
+            // 工厂尚未就绪时，已知双阵营皮肤直接补齐后缀（屠魔 awm_legend / RPK天神 rpk_legend）
+            if (baseSkin.IndexOf("awm_legend", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                baseSkin.IndexOf("rpk_legend", StringComparison.OrdinalIgnoreCase) >= 0)
                 return withSuffix;
             return skinCode;
         }
@@ -2098,7 +2799,8 @@ namespace SsjjRisk
             object skinFactory = GetSkinInfoFactory(out mGetSkin);
             bool factoryReady = (skinFactory != null && mGetSkin != null);
             bool needRefresh = forceLog || (factoryReady && !_skinMapResolvedWithFactory);
-            if (!needRefresh && (_activeSkins.Count > 0 || _activeModels.Count > 0)) return;
+            if (!needRefresh && (_activeSkins.Count > 0 || _activeModels.Count > 0 ||
+                                 _activeWorn.Count > 0 || _activeDyeing.Count > 0)) return;
 
             Dictionary<string, string> next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (SwapRule r in _rules)
@@ -2140,7 +2842,8 @@ namespace SsjjRisk
                     string sCt = ResolveFactionSkin(skinFactory, mGetSkin, skin, "_ct");
                     string sT = ResolveFactionSkin(skinFactory, mGetSkin, skin, "_t");
                     if (!sCt.Equals(skin, StringComparison.OrdinalIgnoreCase) ||
-                        src.IndexOf("awm_legend", StringComparison.OrdinalIgnoreCase) >= 0)
+                        src.IndexOf("awm_legend", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        src.IndexOf("rpk_legend", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         next[src + "_ct"] = sCt;
                         next[src + "_t"] = sT;
@@ -2149,6 +2852,58 @@ namespace SsjjRisk
             }
 
             _activeModels = BuildModelMap();
+
+            Dictionary<string, int> nextWorn = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> nextDyeing = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (SwapRule r in _rules)
+            {
+                if (!r.Enabled || string.IsNullOrEmpty(r.Src)) continue;
+                string src = r.Src;
+                string baseW = src;
+                bool isFaction = false;
+                if (src.EndsWith("_ct", StringComparison.OrdinalIgnoreCase))
+                {
+                    baseW = src.Substring(0, src.Length - 3);
+                    isFaction = true;
+                }
+                else if (src.EndsWith("_t", StringComparison.OrdinalIgnoreCase))
+                {
+                    baseW = src.Substring(0, src.Length - 2);
+                    isFaction = true;
+                }
+                if (r.Worn >= 0)
+                {
+                    nextWorn[src] = r.Worn;
+                    if (isFaction)
+                    {
+                        if (!nextWorn.ContainsKey(baseW)) nextWorn[baseW] = r.Worn;
+                        if (!nextWorn.ContainsKey(baseW + "_ct")) nextWorn[baseW + "_ct"] = r.Worn;
+                        if (!nextWorn.ContainsKey(baseW + "_t")) nextWorn[baseW + "_t"] = r.Worn;
+                    }
+                    else
+                    {
+                        if (!nextWorn.ContainsKey(src + "_ct")) nextWorn[src + "_ct"] = r.Worn;
+                        if (!nextWorn.ContainsKey(src + "_t")) nextWorn[src + "_t"] = r.Worn;
+                    }
+                }
+                if (!string.IsNullOrEmpty(r.Dyeing))
+                {
+                    nextDyeing[src] = r.Dyeing;
+                    if (isFaction)
+                    {
+                        if (!nextDyeing.ContainsKey(baseW)) nextDyeing[baseW] = r.Dyeing;
+                        if (!nextDyeing.ContainsKey(baseW + "_ct")) nextDyeing[baseW + "_ct"] = r.Dyeing;
+                        if (!nextDyeing.ContainsKey(baseW + "_t")) nextDyeing[baseW + "_t"] = r.Dyeing;
+                    }
+                    else
+                    {
+                        if (!nextDyeing.ContainsKey(src + "_ct")) nextDyeing[src + "_ct"] = r.Dyeing;
+                        if (!nextDyeing.ContainsKey(src + "_t")) nextDyeing[src + "_t"] = r.Dyeing;
+                    }
+                }
+            }
+            _activeWorn = nextWorn;
+            _activeDyeing = nextDyeing;
 
             _activeSkins = next;
             if (factoryReady) _skinMapResolvedWithFactory = true;
@@ -2161,7 +2916,8 @@ namespace SsjjRisk
                     if (sb.Length > 0) sb.Append(", ");
                     sb.Append(kv.Key).Append("->").Append(kv.Value);
                 }
-                Loader.Log("[skin] 已更新皮肤绑定表(factory=" + factoryReady + ")，生效条目=" + next.Count + ": " + sb.ToString());
+                Loader.Log("[skin] 已更新皮肤绑定表(factory=" + factoryReady + ")，生效条目=" + next.Count +
+                           " 磨损=" + nextWorn.Count + " 染色=" + nextDyeing.Count + ": " + sb.ToString());
             }
         }
 

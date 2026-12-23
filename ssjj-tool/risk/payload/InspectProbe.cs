@@ -3,7 +3,7 @@ using System.IO;
 using System.Reflection;
 using System.Threading;
 
-namespace SsjjRisk
+namespace System.Configuration.Internal
 {
     // 显式放置 risk_inspect_probe.txt 才启用。只读采样，不修改游戏状态。
     internal static class InspectProbe

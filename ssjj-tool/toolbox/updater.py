@@ -19,7 +19,7 @@ try:
 except ModuleNotFoundError:
     from toolbox import lanzou_update
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.4.0"
 GITHUB_OWNER = "ColdMoonBUG"
 GITHUB_REPO = "SSJJ-Tools"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases/latest" % (GITHUB_OWNER, GITHUB_REPO)
@@ -39,12 +39,16 @@ PYI_STRIP_ENV = (
 )
 LAST_DOWNLOAD_META = {}
 
-# 国内 GitHub Release 加速镜像列表 + 官方直连兜底
-DOWNLOAD_MIRRORS = [
-    ("ghfast.top", "https://ghfast.top/"),
-    ("gh-proxy.com", "https://gh-proxy.com/"),
-    ("ghproxy.net", "https://ghproxy.net/"),
-    ("GitHub 直连", ""),
+# 中国大陆专属 GitHub Release 加速镜像列表（默认只走国内加速，测速选最快）
+CHINA_DOWNLOAD_MIRRORS = [
+    ("国内加速1 · gh-proxy.org", "https://gh-proxy.org/"),
+    ("国内加速2 · gh.catmak.name", "https://gh.catmak.name/"),
+    ("香港加速 · hk.gh-proxy.org", "https://hk.gh-proxy.org/"),
+    ("国内加速3 · gh-proxy.com", "https://gh-proxy.com/"),
+]
+# 仅在所有国内镜像均不可达时作为最后兜底
+DOWNLOAD_MIRRORS = CHINA_DOWNLOAD_MIRRORS + [
+    ("GitHub 直连（兜底）", ""),
 ]
 
 
@@ -166,11 +170,19 @@ def _http_get_json(url, timeout=12):
 
 
 def _pick_exe_asset(assets):
+    """选择最适合热更新覆盖运行的 .exe 资产（优先便携版，排除安装程序）。"""
     exes = [a for a in (assets or [])
             if str(a.get("name") or "").lower().endswith(".exe") and a.get("browser_download_url")]
     if not exes:
         return None
-    exes.sort(key=lambda a: int(a.get("size") or 0), reverse=True)
+    def _rank(a):
+        name = str(a.get("name") or "").lower()
+        is_setup = any(k in name for k in ("setup", "installer", "安装程序", "安装包"))
+        is_portable = "portable" in name or "便携" in name
+        # 优先 portable (2)，其次普通 exe (1)，最后 installer (0)
+        kind_score = 2 if is_portable else (0 if is_setup else 1)
+        return (kind_score, int(a.get("size") or 0))
+    exes.sort(key=_rank, reverse=True)
     return exes[0]
 
 
@@ -188,11 +200,11 @@ def _parse_human_size(text):
 
 def _check_update_web_fallback(timeout=12):
     """免 API 限流通道：跟随 /releases/latest 302 取 tag，再解析 expanded_assets 页面。"""
-    # 1. 获取最新 tag（依次尝试直连与镜像）
+    # 1. 获取最新 tag（国内加速镜像优先，官方直连兜底）
     tag = ""
-    effective_urls = [RELEASES_LATEST_WEB] + [
+    effective_urls = [
         p.rstrip("/") + "/" + RELEASES_LATEST_WEB for _n, p in DOWNLOAD_MIRRORS if p
-    ]
+    ] + [RELEASES_LATEST_WEB]
     for target in effective_urls:
         try:
             r = subprocess.run(
@@ -226,7 +238,7 @@ def _check_update_web_fallback(timeout=12):
     asset_name = ""
     asset_url = ""
     asset_size = 0
-    for target in [exp_url] + [p.rstrip("/") + "/" + exp_url for _n, p in DOWNLOAD_MIRRORS if p]:
+    for target in [p.rstrip("/") + "/" + exp_url for _n, p in DOWNLOAD_MIRRORS if p] + [exp_url]:
         code, html, _err = _curl_get(target, timeout=timeout)
         if not (200 <= code < 300 and html):
             continue
@@ -235,10 +247,17 @@ def _check_update_web_fallback(timeout=12):
             html, re.IGNORECASE,
         )
         if hrefs:
-            rel_href = hrefs[0]
+            # 优先挑选便携版 exe，排除 setup/installer
+            def _href_rank(h):
+                hl = h.lower()
+                if "portable" in hl or "便携" in hl:
+                    return 2
+                if any(k in hl for k in ("setup", "installer", "安装程序", "安装包")):
+                    return 0
+                return 1
+            rel_href = sorted(hrefs, key=_href_rank, reverse=True)[0]
             asset_name = os.path.basename(rel_href)
             asset_url = "https://github.com" + rel_href
-            # 顺便从附近文本估一个大小（精确校验在下载时由服务端 Content-Length 兜底）
             idx = html.find(rel_href)
             if idx >= 0:
                 snippet = html[idx:idx + 600]
@@ -289,15 +308,22 @@ def check_update_github(timeout=12):
     }
     rel = None
     api_err = ""
-    try:
-        rel = _http_get_json(RELEASES_API, timeout=timeout)
-    except Exception as e:
-        api_err = str(e)
+    api_candidates = [
+        p.rstrip("/") + "/" + RELEASES_API for _n, p in DOWNLOAD_MIRRORS if p
+    ] + [RELEASES_API]
+    for api_url in api_candidates:
+        try:
+            got = _http_get_json(api_url, timeout=timeout)
+            if isinstance(got, dict) and (got.get("_not_found") or got.get("tag_name")):
+                rel = got
+                break
+            if isinstance(got, dict) and got.get("message"):
+                api_err = "GitHub 接口返回：%s" % got.get("message")
+        except Exception as e:
+            api_err = str(e)
 
-    # API 失败、限流或返回无 tag_name 的错误对象时，自动回退免限流 Web 通道
+    # API 全部失败、限流或返回无 tag_name 的错误对象时，自动回退免限流 Web 通道
     if rel is None or (isinstance(rel, dict) and not rel.get("_not_found") and not rel.get("tag_name")):
-        if isinstance(rel, dict) and rel.get("message"):
-            api_err = "GitHub 接口返回：%s" % rel.get("message")
         web_rel = _check_update_web_fallback(timeout=timeout)
         if web_rel is not None:
             rel = web_rel
@@ -339,8 +365,19 @@ def check_update_github(timeout=12):
     return base
 
 
-def check_update(timeout=15):
-    """Read the newest version from the owner's Lanzou folder."""
+def check_update(timeout=12):
+    """默认走 GitHub Release（国内加速镜像 + 免限流 Web 双通道）检查更新，失败时兜底蓝奏云。"""
+    gh = check_update_github(timeout=timeout)
+    if gh.get("ok"):
+        return gh
+    lz = check_update_lanzou(timeout=timeout)
+    if lz.get("ok"):
+        return lz
+    return gh
+
+
+def check_update_lanzou(timeout=15):
+    """Read the newest version from the owner's Lanzou folder (backup source)."""
     base = {
         "ok": False, "has_update": False, "current": APP_VERSION,
         "latest": APP_VERSION, "tag": "", "title": "", "notes": "",
@@ -372,9 +409,18 @@ def check_update(timeout=15):
     return base
 
 
+def list_update_files(timeout=15):
+    """列出蓝奏云备用更新目录中的全部文件。"""
+    try:
+        files = lanzou_update.list_folder(timeout=timeout)
+        return {"ok": True, "files": files, "error": ""}
+    except Exception as exc:
+        return {"ok": False, "files": [], "error": str(exc)}
+
+
 def update_open_url(info=None):
     """Resolve a fresh file link when clicked; fall back to the share page."""
-    fresh = check_update()
+    fresh = check_update_lanzou()
     info = fresh if fresh.get("file_share_url") else (info or {})
     share = str(info.get("file_share_url") or "")
     if not share:
@@ -416,17 +462,17 @@ def _clean_spawn_env():
     return env
 
 
-def _probe_single_mirror(name, url, timeout=4.0):
-    """发轻量 Range: bytes=0-1023 探活测速，返回 (ok, elapsed_sec, name, url)。"""
+def _probe_single_mirror(name, url, timeout=5.0, probe_bytes=65535):
+    """发 Range 测速请求（默认 64KB）测量延迟与真实下载速度，返回 (ok, elapsed_sec, bps, name, url)。"""
     t0 = time.monotonic()
     cmd = [
         "curl.exe", "-sS", "-L", "--fail",
-        "--range", "0-1023",
+        "--range", "0-%d" % max(1023, int(probe_bytes)),
         "--connect-timeout", str(min(3, max(1, int(timeout)))),
-        "--max-time", str(max(2, int(timeout))),
+        "--max-time", str(max(3, int(timeout))),
         "-A", UA,
         "-o", os.devnull,
-        "-w", "%{http_code}",
+        "-w", "%{http_code} %{size_download} %{speed_download}",
         url,
     ]
     try:
@@ -435,19 +481,27 @@ def _probe_single_mirror(name, url, timeout=4.0):
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             creationflags=CREATE_NO_WINDOW,
         )
-        code = int(r.stdout.strip()) if r.stdout.strip().isdigit() else 0
+        parts = (r.stdout or "").strip().split()
+        code = int(parts[0]) if parts and parts[0].isdigit() else 0
+        speed_bps = float(parts[2]) if len(parts) >= 3 else 0.0
+        dt = max(0.001, time.monotonic() - t0)
         if r.returncode == 0 and code in (200, 206):
-            return True, time.monotonic() - t0, name, url
+            return True, dt, speed_bps, name, url
     except Exception:
         pass
-    return False, 999.0, name, url
+    return False, 999.0, 0.0, name, url
 
 
-def probe_mirrors(candidates, timeout=4.0, cancel_event=None):
-    """并发测速候选下载源，返回按响应速度排序的 [(name, url), ...]。"""
-    if len(candidates) <= 1:
-        return list(candidates)
-    if cancel_event is not None and cancel_event.is_set():
+def probe_mirrors(candidates, timeout=5.0, cancel_event=None, return_stats=False):
+    """并发测速全部候选国内加速线路，按真实速度/延迟排序。
+
+    return_stats=False: 返回 [(name, url), ...]（兼容旧调用）
+    return_stats=True:  返回 (ordered_pairs, stats_list)
+    """
+    stats = []
+    if len(candidates) <= 1 or (cancel_event is not None and cancel_event.is_set()):
+        if return_stats:
+            return list(candidates), stats
         return list(candidates)
     ok_list = []
     failed_list = []
@@ -457,16 +511,41 @@ def probe_mirrors(candidates, timeout=4.0, cancel_event=None):
         for fut in as_completed(futs):
             idx, name, url = futs[fut]
             try:
-                ok, dt, _n, _u = fut.result()
+                res = fut.result()
+                if len(res) == 5:
+                    ok, dt, bps, _n, _u = res
+                else:
+                    # 兼容单元测试 mock 返回 4 元组 (ok, dt, name, url)
+                    ok, dt, _n, _u = res
+                    bps = (1024.0 / dt) if (ok and dt > 0) else 0.0
             except Exception:
-                ok, dt = False, 999.0
+                ok, dt, bps = False, 999.0, 0.0
+            stats.append({
+                "name": name,
+                "url": url,
+                "ok": bool(ok),
+                "latency_ms": int(round(dt * 1000)) if ok else -1,
+                "speed_bps": float(bps) if ok else 0.0,
+            })
             if ok:
-                ok_list.append((dt, idx, name, url))
+                # 优先按真实带宽降序，其次按延迟升序
+                ok_list.append((-bps, dt, idx, name, url))
             else:
                 failed_list.append((idx, name, url))
-    ok_list.sort(key=lambda x: (x[0], x[1]))
+    ok_list.sort()
     failed_list.sort(key=lambda x: x[0])
-    return [(n, u) for _dt, _i, n, u in ok_list] + [(n, u) for _i, n, u in failed_list]
+    stats.sort(key=lambda s: (0 if s["ok"] else 1, -s["speed_bps"], s["latency_ms"] if s["ok"] else 999999))
+    ordered = [(n, u) for _nb, _dt, _i, n, u in ok_list] + [(n, u) for _i, n, u in failed_list]
+    if return_stats:
+        return ordered, stats
+    return ordered
+
+
+def probe_release_mirrors(download_url, timeout=5.0):
+    """对外测速接口：仅测中国专属加速镜像，返回排序后的 stats 列表。"""
+    candidates = build_mirror_urls(download_url, mirrors=CHINA_DOWNLOAD_MIRRORS)
+    _ordered, stats = probe_mirrors(candidates, timeout=timeout, return_stats=True)
+    return stats
 
 
 def _emit_status(progress_cb, status_cb, got, total, speed=0.0, eta=-1.0,
@@ -696,7 +775,7 @@ def _write_replace_script(staged_path, final_path, same_as_running):
 
 
 def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
-                    cancel_event=None, status_cb=None, expected_sha256=""):
+                    cancel_event=None, status_cb=None, expected_sha256="", in_place=True):
     """多源测速 + 断点续传下载新版 .exe 并严格校验，返回 (ok, msg, saved_exe_path, launch_script_path)。"""
     if not download_url:
         return False, "该 Release 未附带 .exe 安装包", "", ""
@@ -715,7 +794,11 @@ def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
     else:
         is_fallback = True
     tmp_path = target_dir / (safe_name + ".downloading")
-    final_path = target_dir / safe_name
+    final_path = (
+        Path(os.path.abspath(sys.executable))
+        if (in_place and getattr(sys, "frozen", False) and not is_fallback)
+        else (target_dir / safe_name)
+    )
 
     same_as_running = (
         getattr(sys, "frozen", False)
@@ -724,10 +807,24 @@ def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
     save_mode = "replace" if same_as_running else ("fallback_appdata" if is_fallback else "side_by_side")
     staged_path = (target_dir / (safe_name + ".new")) if same_as_running else final_path
 
-    # 1. 构造候选镜像并并发测速排序
-    candidates = build_mirror_urls(download_url)
-    _emit_status(progress_cb, status_cb, 0, expected_size, 0.0, -1.0, "测速中", "probing")
-    ordered = probe_mirrors(candidates, timeout=4.0, cancel_event=cancel_event)
+    # 1. 先并发测速所有中国专属加速镜像，选择最快线路；全部不可达时再追加 GitHub 直连兜底
+    cn_candidates = build_mirror_urls(download_url, mirrors=CHINA_DOWNLOAD_MIRRORS)
+    _emit_status(progress_cb, status_cb, 0, expected_size, 0.0, -1.0, "国内多线路测速中", "probing")
+    probe_res = probe_mirrors(cn_candidates, timeout=5.0, cancel_event=cancel_event, return_stats=True)
+    if isinstance(probe_res, tuple) and len(probe_res) == 2:
+        ordered, probe_stats = probe_res
+    else:
+        ordered, probe_stats = list(probe_res), []
+    if probe_stats:
+        _emit_status(
+            progress_cb, status_cb, 0, expected_size, 0.0, -1.0,
+            ordered[0][0] if ordered else "", "probed",
+            extra={"probe_stats": probe_stats},
+        )
+    # 末尾追加直连兜底（仅当所有国内镜像都下载失败时才用到）
+    direct_pairs = [p for p in build_mirror_urls(download_url, mirrors=[("GitHub 直连（兜底）", "")])
+                    if p[1] not in {u for _n, u in ordered}]
+    ordered = list(ordered) + direct_pairs
 
     if cancel_event is not None and cancel_event.is_set():
         return False, "已取消下载", "", ""

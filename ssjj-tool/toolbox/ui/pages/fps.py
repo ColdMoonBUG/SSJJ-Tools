@@ -24,14 +24,14 @@ class FpsPage(ScrollPage):
         self._busy_hall = False
         self._busy_game = False
         self._busy_quality = False
+        self._refreshing = False
         self._game = {}
 
         self.root.addWidget(page_header(
-            "帧率",
-            "大厅（AIR/SWF）与战斗端（Unity）分开设置，互不影响。改战斗端无需插件。"))
+            "帧率与画质",
+            "分别调整大厅和战斗端的帧率，以及战斗画质。"))
 
-        cols = QHBoxLayout()
-        cols.setSpacing(14)
+        cols = self.responsive_columns(1000)
 
         # ------------------------------------------------ 大厅帧率
         hall = Card("大厅帧率", "只改大厅主 SWF 的帧率，不改任何游戏程序文件。",
@@ -89,7 +89,6 @@ class FpsPage(ScrollPage):
 
         self.lb_msg = dim("", small=True)
         hall.add(self.lb_msg)
-        cols.addWidget(hall, 1)
 
         # ------------------------------------------------ 游戏内帧率
         game = Card("游戏内帧率", "直接写战斗端的 Unity 设置（注册表），不改游戏文件。",
@@ -178,6 +177,7 @@ class FpsPage(ScrollPage):
         game.add(dim("写入后需启动战斗端生效；客户端退出时可能回写设置，先改再进游戏。"
                      "大厅帧率与这里互不影响。", small=True))
         cols.addWidget(game, 1)
+        cols.addWidget(hall, 1)
         self.root.addLayout(cols)
 
 
@@ -280,6 +280,10 @@ class FpsPage(ScrollPage):
         self.refresh()
 
     def refresh(self):
+        if self._refreshing:
+            return
+        self._refreshing = True
+
         def job(_w):
             return {"hall": backend.fps_state(), "game": backend.game_fps_state(),
                     "quality": backend.game_quality_state(),
@@ -288,6 +292,7 @@ class FpsPage(ScrollPage):
         self.run(job, on_done=self._apply)
 
     def _apply(self, d):
+        self._refreshing = False
         if not d:
             return
         st = d.get("hall") or {}
@@ -311,6 +316,24 @@ class FpsPage(ScrollPage):
 
         self._apply_game_state(d.get("game") or {})
         self._apply_quality_state(d.get("quality") or {})
+        self._apply_anim_state(d.get("anim") or {})
+
+    def _apply_anim_state(self, st):
+        if not isinstance(st, dict) or not st:
+            self.badge_anim.set_state("未检测", "")
+            return
+        if st.get("error"):
+            self.badge_anim.set_state("读取异常", "warn")
+            self.lb_anim.setText(str(st["error"]))
+            return
+        active = bool(st.get("patched") or st.get("active") or st.get("override"))
+        preset = st.get("preset") or st.get("ease") or ""
+        if active:
+            self.badge_anim.set_state("已启用" + ((" · " + str(preset)) if preset else ""), "ok")
+        else:
+            self.badge_anim.set_state("官方默认", "")
+        if st.get("summary"):
+            self.lb_anim.setText(str(st["summary"]))
 
     def _apply_game_state(self, st):
         self._game = st or {}

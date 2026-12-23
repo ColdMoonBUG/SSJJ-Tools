@@ -59,7 +59,8 @@ class LobbyStreamerPrototypeTest(unittest.TestCase):
         self.assertIn("streamerOriginalRank = rankTf.text", portrait)
         for source in (portrait, room):
             self.assertEqual(source.count("import flash.utils.getDefinitionByName;"), 1)
-            self.assertIn('getDefinitionByName("flash.filesystem::File")', source)
+            self.assertIn('getDefinitionByName("flash.net::URLLoader")', source)
+            self.assertIn('getDefinitionByName("flash.net::URLRequest")', source)
             self.assertNotIn("flash.utils.getDefinitionByName(", source)
         self.assertIn("!_data.isSelf", room)
         self.assertIn('_data.isSelf ? streamerName(_data.playerName) : _data.playerName', room)
@@ -99,8 +100,8 @@ class LobbyStreamerPrototypeTest(unittest.TestCase):
     def test_diagnostic_build_displays_config_read_failures(self):
         portrait, room = patch_sources(PORTRAIT, ROOM, r"C:\cfg.json", diagnostic=True)
         for source in (portrait, room):
-            self.assertIn("[诊断:配置文件不存在]", source)
-            self.assertIn("[诊断:配置读取异常]", source)
+            self.assertIn('getDefinitionByName("flash.net::URLLoader")', source)
+            self.assertIn("streamerDisplayConfig()", source)
             self.assertIn("cfg.enabled && cfg.lobby_overlay", source)
 
     def test_join_notice_rewrites_only_name_for_matching_character(self):
@@ -124,7 +125,7 @@ class LobbyStreamerPrototypeTest(unittest.TestCase):
         patched = patch_report_source(source, r"C:\cfg.json", "_loc4_")
         self.assertIn("if(!self) return original;", patched)
         self.assertIn("cfg.enabled && cfg.fake_name", patched)
-        self.assertNotIn("cfg.lobby_overlay", patched)
+        self.assertIn("if(cfg && cfg.enabled && cfg.fake_name) return String(cfg.fake_name);", patched)
         self.assertEqual(patched.count("streamerReportName(_loc4_.playerName,_loc4_.isSelf)"), 3)
         self.assertNotIn("_loc4_.playerName =", patched)
         self.assertIn('split("<").join("&lt;")', patched)

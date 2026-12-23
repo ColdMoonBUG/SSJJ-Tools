@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,10 +25,15 @@ def export_diagnostics(destination):
     import diagnostics
     return diagnostics.export(destination)
 
+if not getattr(sys, "frozen", False):
+    _eng = str(Path(__file__).resolve().parents[1] / "services" / "engine")
+    if _eng not in sys.path:
+        sys.path.insert(0, _eng)
+
 import ssjj_paths as P
 import local_cdn as C
 import swf_fps
-import core
+import cdn_assets as core
 import preload_location
 import ssjj_boost
 import exhaustive_fetch as EF
@@ -148,11 +154,13 @@ def accel_running(timeout=2):
     return C._ping(timeout=timeout)
 
 
-def accel_stats():
-    if not accel_running():
+def accel_stats(running=None):
+    if running is None:
+        running = accel_running(timeout=0.5)
+    if not running:
         return None
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", 80, timeout=3)
+        conn = http.client.HTTPConnection("127.0.0.1", 80, timeout=1.5)
         conn.request("GET", "/__stats__")
         return json.loads(conn.getresponse().read().decode("utf-8"))
     except Exception:
@@ -170,10 +178,20 @@ def hosts_marked():
     return C._hosts_has_mark()
 
 
-def log_tail(n=300):
+def log_tail(n=300, max_bytes=131072):
     try:
-        raw = Path(C.LOG).read_text(encoding="utf-8", errors="replace")
-        return "\n".join(raw.splitlines()[-n:])
+        p = Path(C.LOG)
+        with p.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - max_bytes)
+            f.seek(start)
+            data = f.read()
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if start > 0 and len(lines) > 1:
+            lines = lines[1:]
+        return "\n".join(lines[-n:])
     except Exception:
         return ""
 
@@ -1104,6 +1122,14 @@ def shutdown_all(emit=None):
             except Exception:
                 pass
 
+    # 统一停止通过 core.lifecycle 注册的后台服务（含 514 冒险桥等）
+    try:
+        from core import lifecycle as _lifecycle
+        for _svc_name, _svc_ok, _svc_msg in _lifecycle.stop_all():
+            note("生命周期停止 %s: %s (%s)" % (_svc_name, "ok" if _svc_ok else "fail", _svc_msg))
+    except Exception as e:
+        note("停止生命周期服务失败：%r" % (e,))
+
     # 先停掉代理防篡改巡检线程，防止与退出卸载阶段发生竞态回写
     try:
         _risk_mod("proxy_sync").stop_watcher()
@@ -1443,6 +1469,88 @@ def quick_login_launch(username, password, server_name, with_accel=True, emit=No
     return QL.launch_official(emit=emit)
 
 
+def quick_login_open_lobby(username, password, sid=5, emit=None):
+    """跳过官方启动器/微端，直接用默认浏览器打开大厅页面。
+
+    与 `quick_login_launch` 的区别：后者启动 WDlauncher.exe（官方外壳，
+    还要在游戏窗口里登录选区）；本函数拿一次性免登 URL 直接开大厅页面，
+    是「双击就能看到大厅」的路径。
+    """
+    import quick_login as QL
+    return QL.open_lobby_direct(username, password, int(sid or 5), emit=emit)
+
+
+# ---------------------------------------------------------------- 共享大厅会话
+# 4399 是单点登录：同一账号开第二个会话会把第一个踢下线。所以「进大厅」和
+# 「密码房爆破」必须共用同一条会话，否则用户一开爆破就会把自己挤掉线。
+_LOBBY_LOCK = threading.Lock()
+_LOBBY_CACHE: dict = {"key": None, "sess": None}
+
+
+def _lobby_alive(sess) -> bool:
+    try:
+        return sess is not None and sess.main is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _lobby_heartbeat(sess) -> None:
+    """后台心跳，避免共享会话被服务端超时断开。"""
+    ev = threading.Event()
+    while True:
+        if ev.wait(20.0):
+            return
+        if _LOBBY_CACHE.get("sess") is not sess:
+            return
+        try:
+            sess.send_heartbeat()
+        except Exception:  # noqa: BLE001
+            return
+
+
+def get_lobby_session(username, password, sid=5, server_name="联通二区", force=False):
+    """取共享大厅会话：同账号复用，失效才重新登录。
+
+    这是「一个账号同时支持进大厅和爆破」的关键——两边拿到的是同一个
+    LobbySession，不会互相顶掉。
+    """
+    from protocol_client.session import (LobbySession, fetch_lobby_page,
+                                         load_cached_endpoints)
+    key = (str(username), int(sid))
+    with _LOBBY_LOCK:
+        sess = _LOBBY_CACHE.get("sess")
+        if not force and _LOBBY_CACHE.get("key") == key and _lobby_alive(sess):
+            return sess
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _LOBBY_CACHE["sess"] = None
+        page = fetch_lobby_page(str(username), str(password), int(sid))
+        sess = LobbySession(page, server_name=server_name,
+                            endpoints_hint=load_cached_endpoints())
+        sess.connect()
+        _LOBBY_CACHE["key"] = key
+        _LOBBY_CACHE["sess"] = sess
+        threading.Thread(target=_lobby_heartbeat, args=(sess,),
+                         name="ssjj-lobby-heartbeat", daemon=True).start()
+        return sess
+
+
+def close_lobby_session() -> None:
+    """关闭共享会话（退出工具箱时调用）。"""
+    with _LOBBY_LOCK:
+        sess = _LOBBY_CACHE.get("sess")
+        _LOBBY_CACHE["sess"] = None
+        _LOBBY_CACHE["key"] = None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def launch_local_client(*_args, **_kwargs):
     """Compatibility shim for old callers; the independent lobby is retired."""
     return False, "本地客户端已停用，请使用官方客户端"
@@ -1477,7 +1585,10 @@ def skin_load_rules():
     res = SS.load_rules()
     raw = _read_skin_swap_raw(SS.SWAP_CONFIG)
     res["self_only"] = bool(raw.get("self_only", True))
-    res["killfeed_sim"] = bool(raw.get("killfeed_sim", True))
+    kf_sim = bool(raw.get("killfeed_sim", True))
+    res["killfeed_sim"] = kf_sim
+    res["killfeed_badge"] = bool(raw.get("killfeed_badge", kf_sim))
+    res["killfeed_triple"] = bool(raw.get("killfeed_triple", kf_sim))
     return res
 
 
@@ -1486,9 +1597,13 @@ def skin_save_rules(data, allow_empty=False):
     raw_prev = _read_skin_swap_raw(SS.SWAP_CONFIG)
     prev_self_only = bool(raw_prev.get("self_only", True))
     prev_killfeed_sim = bool(raw_prev.get("killfeed_sim", True))
+    prev_killfeed_badge = bool(raw_prev.get("killfeed_badge", prev_killfeed_sim))
+    prev_killfeed_triple = bool(raw_prev.get("killfeed_triple", prev_killfeed_sim))
     d = data if isinstance(data, dict) else {}
     self_only = bool(d.get("self_only", prev_self_only))
     killfeed_sim = bool(d.get("killfeed_sim", prev_killfeed_sim))
+    killfeed_badge = bool(d.get("killfeed_badge", prev_killfeed_badge))
+    killfeed_triple = bool(d.get("killfeed_triple", prev_killfeed_triple))
     ok, msg = SS.save_rules(d, allow_empty=allow_empty)
     if ok:
         try:
@@ -1497,6 +1612,8 @@ def skin_save_rules(data, allow_empty=False):
                 saved = {"enabled": bool(d.get("enabled", True)), "rules": []}
             saved["self_only"] = self_only
             saved["killfeed_sim"] = killfeed_sim
+            saved["killfeed_badge"] = killfeed_badge
+            saved["killfeed_triple"] = killfeed_triple
             tmp = str(SS.SWAP_CONFIG) + ".tmp"
             Path(tmp).write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, str(SS.SWAP_CONFIG))
@@ -1505,8 +1622,8 @@ def skin_save_rules(data, allow_empty=False):
     return ok, msg
 
 
-def skin_set_options(self_only=None, killfeed_sim=None):
-    """单独读写 skin_swap.json 中的 self_only 与 killfeed_sim 布尔开关。"""
+def skin_set_options(self_only=None, killfeed_sim=None, killfeed_badge=None, killfeed_triple=None):
+    """单独读写 skin_swap.json 中的换肤本地开关（self_only / 击杀播报 / 专属徽标 / 三杀通报）。"""
     import skin_swap as SS
     SS.SWAP_DIR.mkdir(parents=True, exist_ok=True)
     saved = _read_skin_swap_raw(SS.SWAP_CONFIG)
@@ -1516,10 +1633,19 @@ def skin_set_options(self_only=None, killfeed_sim=None):
         saved["self_only"] = bool(self_only)
     elif "self_only" not in saved:
         saved["self_only"] = True
+    prev_kf = bool(saved.get("killfeed_sim", True))
     if killfeed_sim is not None:
         saved["killfeed_sim"] = bool(killfeed_sim)
     elif "killfeed_sim" not in saved:
         saved["killfeed_sim"] = True
+    if killfeed_badge is not None:
+        saved["killfeed_badge"] = bool(killfeed_badge)
+    elif "killfeed_badge" not in saved:
+        saved["killfeed_badge"] = prev_kf
+    if killfeed_triple is not None:
+        saved["killfeed_triple"] = bool(killfeed_triple)
+    elif "killfeed_triple" not in saved:
+        saved["killfeed_triple"] = prev_kf
     try:
         tmp = str(SS.SWAP_CONFIG) + ".tmp"
         Path(tmp).write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1560,6 +1686,68 @@ def custom_mods_delete(mod_id):
     return CM.delete_mod(mod_id)
 
 
+# ---------------------------------------------------------------- 自定义喷漆
+def spray_mod_load():
+    import spray_mod as SM
+    return SM.load()
+
+
+def spray_mod_import(src_path, keep_aspect=None, opacity=None, resolution=None):
+    import spray_mod as SM
+    return SM.import_image(
+        src_path,
+        keep_aspect=keep_aspect,
+        opacity=opacity,
+        resolution=resolution,
+    )
+
+
+def spray_mod_set_options(**kwargs):
+    import spray_mod as SM
+    return SM.update_options(**kwargs)
+
+
+def spray_mod_clear():
+    import spray_mod as SM
+    return SM.clear()
+
+
+# ---------------------------------------------------------------- 击杀图标全解锁 & 自定义击杀图标
+def kill_icon_load():
+    import kill_icon_mod as KM
+    return KM.load()
+
+
+def kill_icon_save_options(**kwargs):
+    import kill_icon_mod as KM
+    return KM.save_options(**kwargs)
+
+
+def kill_icon_catalog():
+    import kill_icon_mod as KM
+    return KM.load_catalog()
+
+
+def kill_icon_sync_catalog(channel="s994"):
+    import kill_icon_mod as KM
+    return KM.sync_catalog(channel=channel)
+
+
+def kill_icon_fetch_previews(items, max_workers=8):
+    import kill_icon_mod as KM
+    return KM.fetch_previews(items, max_workers=max_workers)
+
+
+def kill_icon_import_custom(src_path, name=None, slot=None):
+    import kill_icon_mod as KM
+    return KM.import_custom_image(src_path, name=name, slot=slot)
+
+
+def kill_icon_delete_custom(code):
+    import kill_icon_mod as KM
+    return KM.delete_custom_image(code)
+
+
 # ---------------------------------------------------------------- 全局设置持久化与启动自动恢复
 def visual_cleanse_state():
     import visual_cleanse
@@ -1569,6 +1757,66 @@ def visual_cleanse_state():
 def visual_cleanse_set(key, enabled):
     import visual_cleanse
     return visual_cleanse.save_option(key, enabled)
+
+
+def chat_mute_load():
+    import chat_mute
+    return chat_mute.load()
+
+
+def chat_mute_set_enabled(enabled):
+    import chat_mute
+    return chat_mute.set_enabled(enabled)
+
+
+def chat_mute_add(name):
+    import chat_mute
+    return chat_mute.add_player(name)
+
+
+def chat_mute_remove(name):
+    import chat_mute
+    return chat_mute.remove_player(name)
+
+
+def chat_mute_clear():
+    import chat_mute
+    return chat_mute.clear_players()
+
+
+def chat_mute_recent_players():
+    import chat_mute
+    return chat_mute.recent_players()
+
+
+def crosshair_load_config():
+    import crosshair_mod
+    return crosshair_mod.load()
+
+
+def crosshair_save_config(cfg):
+    import crosshair_mod
+    return crosshair_mod.save(cfg)
+
+
+def crosshair_reset_config():
+    import crosshair_mod
+    return crosshair_mod.reset()
+
+
+def crosshair_apply_preset(preset_id, current=None):
+    import crosshair_mod
+    return crosshair_mod.apply_preset(preset_id, current=current)
+
+
+def crosshair_import_image(src_path, kind="main"):
+    import crosshair_mod
+    return crosshair_mod.import_image(src_path, kind=kind)
+
+
+def crosshair_clear_image(kind="main"):
+    import crosshair_mod
+    return crosshair_mod.clear_image(kind=kind)
 
 
 SETTINGS_PATH = Path(DATA) / "toolbox_settings.json"
@@ -1627,6 +1875,11 @@ def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
     )
 
 
+def probe_update_mirrors(download_url):
+    import updater as U
+    return U.probe_release_mirrors(download_url)
+
+
 def launch_update_script(bat_path):
     import updater as U
     return U.launch_update_script(bat_path)
@@ -1644,9 +1897,59 @@ def save_app_setting(key, value):
 
 
 def restore_on_startup():
-    """工具箱启动时自动恢复上次保存的所有状态：加速服务、风险模式注入守护、皮肤替换配置。"""
+    """工具箱启动时自动清理旧版本残留，并恢复上次保存的正常状态。"""
     logs = []
     st = load_app_settings()
+
+    # 0. 自动清理旧版本残留（保留用户正常配置与皮肤/直播/宏等数据，跳过正在战斗中的目录）
+    try:
+        import cleanup
+        local_res = cleanup.clean_local_abnormal_files(emit=logs.append)
+        battle_res = cleanup.clean_battle_leftovers(
+            remove_mismatched_hid=True,
+            remove_all_hid=False,
+            skip_busy=True,
+            emit=logs.append,
+        )
+        tb_dir = cleanup.local_data_dir()
+        tb_dir.mkdir(parents=True, exist_ok=True)
+        # 清理旧版本留下的过期 proxy_sync.json（含已淘汰的 canon_md5 或不同 hid_md5）
+        ps_file = tb_dir / "proxy_sync.json"
+        if ps_file.is_file():
+            try:
+                old_ps = json.loads(ps_file.read_text(encoding="utf-8"))
+                exp_md5, _exp_sz = _risk_mod("proxy_sync").expected_hid_digest()
+                recorded_md5 = old_ps.get("hid_md5") or ""
+                if (not recorded_md5) or (exp_md5 and recorded_md5 != exp_md5):
+                    ps_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+        # 记录版本升级标记（方便诊断与确认自动迁移已执行）
+        cur_ver = app_version()
+        ver_file = tb_dir / "installed_version.txt"
+        prev_ver = ""
+        if ver_file.is_file():
+            try:
+                prev_ver = ver_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                prev_ver = ""
+        if prev_ver != cur_ver:
+            ver_file.write_text(cur_ver + "\n", encoding="utf-8")
+            msg = "已自动清理旧版本残留并切换至 v%s%s（本地 %d 文件/%d 目录，战斗目录 %d 文件）" % (
+                cur_ver,
+                ("（原 v%s）" % prev_ver) if prev_ver else "",
+                len(local_res.get("removed_files") or []),
+                len(local_res.get("removed_dirs") or []),
+                len(battle_res.get("removed") or []),
+            )
+            logs.append(msg)
+            try:
+                import diagnostics
+                diagnostics.record(msg)
+            except Exception:
+                pass
+    except Exception as e:
+        logs.append("启动清理跳过: %r" % (e,))
 
     # 1. 本地加速默认不随软件启动（只有用户在「加速服务」页手动开启才会跑）。
     #    这样软件启动时只做一件事：准备换肤注入守护，不会静默写 hosts、不会偷偷缓存资源。
@@ -1683,6 +1986,13 @@ def restore_on_startup():
         sr = skin_load_rules()
         if sr.get("enabled") and sr.get("rules"):
             logs.append("已自动加载 %d 条武器皮肤/建模替换规则" % len(sr["rules"]))
+    except Exception:
+        pass
+
+    try:
+        ch = crosshair_load_config()
+        if ch.get("enabled") or ch.get("scope_enabled"):
+            logs.append("已加载自定义准星配置（模式=%s）" % ch.get("mode", "cross"))
     except Exception:
         pass
 
@@ -2007,3 +2317,174 @@ def proxy_sync_now(emit=None):
 
 def proxy_remove_all(emit=None):
     return _risk_mod("proxy_sync").remove_all(emit=emit)
+
+# ---------------------------------------------------------------- 皮肤表自动同步
+def skin_sync_line():
+    """一行状态：皮肤表上次同步时间与来源。"""
+    try:
+        from protocol_client import skin_sync
+
+        return skin_sync.status_line()
+    except Exception as exc:  # noqa: BLE001
+        return "皮肤表：同步模块不可用（%s）" % exc
+
+
+def skin_sync_channel():
+    try:
+        from protocol_client import skin_sync
+        return skin_sync.get_channel()
+    except Exception:
+        return "s994"
+
+
+def skin_sync_set_channel(channel):
+    try:
+        from protocol_client import skin_sync
+        return skin_sync.set_channel(channel)
+    except Exception:
+        return "s994"
+
+
+def skin_sync_auto(force=False, channel=None):
+    """工具箱启动或手动点击时调用：优先从 4399 CDN (s994/s3) 实时解包 GameDataBin 同步最新武器与皮肤。"""
+    try:
+        from protocol_client import skin_sync
+
+        res = skin_sync.auto_refresh(force=force, channel=channel)
+        try:
+            import skin_swap
+            skin_swap.clear_catalog_cache()
+        except Exception:
+            pass
+        return res
+    except Exception as exc:  # noqa: BLE001
+        return {"error": repr(exc)}
+
+
+# ---------------------------------------------------------------- 角色解锁 / 建模替换（含变异体）
+def role_mod_status():
+    try:
+        import role_mod
+        return role_mod.status()
+    except Exception as exc:
+        return {"config": {"enabled": False, "role_id": 0, "char_id": 0, "role_name": "", "carrer": "", "res": "", "group": 0}, "count": 0, "error": str(exc)}
+
+
+def role_mod_catalog():
+    try:
+        import role_mod
+        return role_mod.load_catalog()
+    except Exception:
+        return {"channel": "s994", "count": 0, "items": []}
+
+
+def role_mod_set(enabled, role=None, target_mode="self", replace_hand=True):
+    try:
+        import role_mod
+        r = role or {}
+        cfg = role_mod.save_config(
+            enabled=bool(enabled),
+            role_id=int(r.get("id") or 0),
+            char_id=int(r.get("char_id") or r.get("id") or 0),
+            role_name=str(r.get("name") or ""),
+            carrer=str(r.get("carrer") or ""),
+            res=str(r.get("res") or ""),
+            group=int(r.get("group") or 0),
+            target_mode=str(target_mode or "self"),
+            custom_path=str(r.get("custom_path") or ""),
+            replace_hand=bool(replace_hand),
+        )
+        mode_labels = {"self": "仅自己", "enemy": "仅敌方阵营", "ally": "仅己方阵营", "others": "仅他人", "all": "所有人"}
+        ml = mode_labels.get(cfg["target_mode"], cfg["target_mode"])
+        msg = (
+            "已启用角色替换（%s）：%s" % (ml, cfg["role_name"])
+            if (cfg["enabled"] and cfg["role_name"])
+            else ("已启用角色替换（%s）" % ml if cfg["enabled"] else "已关闭角色替换，还原默认")
+        )
+        return True, msg, role_mod.status()
+    except Exception as exc:
+        return False, "保存角色设置失败：%s" % exc, role_mod_status()
+
+
+def role_mod_import_custom(src_path, name=""):
+    try:
+        import role_mod
+        ok, msg, item = role_mod.import_custom_role(src_path, name=name)
+        return ok, msg, role_mod.status(), item
+    except Exception as exc:
+        return False, "导入第三方模型失败：%s" % exc, role_mod_status(), None
+
+
+def role_mod_delete_custom(code):
+    try:
+        import role_mod
+        ok, msg = role_mod.delete_custom_role(code)
+        return ok, msg, role_mod.status()
+    except Exception as exc:
+        return False, "删除第三方模型失败：%s" % exc, role_mod_status()
+
+
+# ---------------------------------------------------------------- 喷漆/击杀图标 URL & 自定义背景图
+def spray_set_image_url(url, auto_enable=True):
+    try:
+        import spray_mod
+        return spray_mod.set_image_from_url(url, auto_enable=auto_enable)
+    except Exception as exc:
+        return False, "拉取喷漆图片失败：%s" % exc, {}
+
+
+def kill_icon_upload_url(url, slot=None, name=""):
+    try:
+        import kill_icon_mod
+        return kill_icon_mod.upload_custom_from_url(url, slot=slot, name=name)
+    except Exception as exc:
+        return False, "拉取击杀图标失败：%s" % exc, {}, None
+
+
+def bg_mod_load():
+    try:
+        import bg_mod
+        return bg_mod.load()
+    except Exception:
+        return {}
+
+
+def bg_mod_set_local(slot, path):
+    try:
+        import bg_mod
+        return bg_mod.set_local_image(slot, path)
+    except Exception as exc:
+        return False, str(exc), bg_mod_load()
+
+
+def bg_mod_set_url(slot, url):
+    try:
+        import bg_mod
+        return bg_mod.set_image_from_url(slot, url)
+    except Exception as exc:
+        return False, str(exc), bg_mod_load()
+
+
+def bg_mod_set_enabled(slot, enabled):
+    try:
+        import bg_mod
+        return bg_mod.set_enabled(slot, enabled)
+    except Exception as exc:
+        return False, str(exc), bg_mod_load()
+
+
+def bg_mod_clear(slot):
+    try:
+        import bg_mod
+        return bg_mod.clear_slot(slot)
+    except Exception as exc:
+        return False, str(exc), bg_mod_load()
+
+
+def role_mod_sync(channel="s994"):
+    try:
+        import role_mod
+        ok, msg, cat = role_mod.sync_catalog(channel=channel)
+        return ok, msg, role_mod.status(), cat
+    except Exception as exc:
+        return False, "同步角色库失败：%s" % exc, role_mod_status(), {"items": []}
