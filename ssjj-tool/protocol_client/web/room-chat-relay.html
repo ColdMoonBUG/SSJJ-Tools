@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>生死狙击 · 观战中继实时聊天室</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      min-height: 100vh;
+      font: 13px/1.55 "Microsoft YaHei", system-ui, sans-serif;
+      background: #0d1522;
+      color: #dce7f5;
+      display: flex;
+      justify-content: center;
+    }
+    .shell {
+      width: 100%;
+      max-width: 720px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card {
+      background: #141f30;
+      border: 1px solid #2c3e56;
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .title {
+      font-size: 15px;
+      font-weight: 800;
+      color: #ffe26b;
+    }
+    .badge {
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      background: #1d2d44;
+      border: 1px solid #385070;
+      color: #9db4cf;
+    }
+    .badge.ok {
+      background: rgba(46, 160, 95, 0.18);
+      border-color: #3da86b;
+      color: #79e7a8;
+    }
+    .badge.warn {
+      background: rgba(230, 162, 60, 0.16);
+      border-color: #c88e32;
+      color: #ffd082;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    input, select, button {
+      height: 34px;
+      border-radius: 7px;
+      font: inherit;
+      padding: 0 10px;
+    }
+    input, select {
+      background: #0e1725;
+      border: 1px solid #344965;
+      color: #eaf2fc;
+    }
+    input:focus, select:focus {
+      outline: none;
+      border-color: #57c8ff;
+    }
+    .grow { flex: 1; min-width: 140px; }
+    button {
+      background: #235889;
+      border: 1px solid #3d79b0;
+      color: #fff;
+      font-weight: 700;
+      cursor: pointer;
+      padding: 0 16px;
+    }
+    button:hover:not(:disabled) { background: #2c6ba4; }
+    button.gold {
+      background: #b8861b;
+      border-color: #e0ad3e;
+      color: #fff9e6;
+    }
+    button:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+    .chat-list {
+      height: min(56vh, 430px);
+      overflow-y: auto;
+      margin: 0;
+      padding: 10px 12px;
+      list-style: none;
+      background: #0b121d;
+      border: 1px solid #25364c;
+      border-radius: 8px;
+    }
+    .chat-item {
+      padding: 5px 0;
+      border-bottom: 1px dashed rgba(62, 86, 116, 0.35);
+      word-break: break-word;
+    }
+    .chat-item:last-child { border-bottom: none; }
+    .ch-tag {
+      display: inline-block;
+      font-size: 11px;
+      padding: 0 5px;
+      margin-right: 6px;
+      border-radius: 4px;
+      background: #1b2b40;
+      color: #7dd3fc;
+    }
+    .sender {
+      font-weight: 700;
+      color: #ffe26b;
+    }
+    .relayed .sender { color: #79e7a8; }
+    .hint {
+      font-size: 12px;
+      color: #8fa5bf;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="card">
+      <div class="head" style="margin-bottom:10px;">
+        <div>
+          <div class="title">生死狙击 · 房间观战实时聊天中继</div>
+          <div class="hint">实时拉取房间/对局发言（格式：玩家名(游戏ID)：内容），发言自动经观战小号代发到房内公屏</div>
+        </div>
+        <span id="room-badge" class="badge">等待连接</span>
+      </div>
+      <form id="connect-form" class="row">
+        <input id="token" class="grow" placeholder="发言昵称或管理员分发的成员口令，如：张三(47247122)" autocomplete="off" />
+        <button type="submit">连接 / 更新身份</button>
+      </form>
+    </div>
+
+    <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+      <ol id="messages" class="chat-list" aria-label="聊天记录">
+        <li class="hint">输入你的昵称（或成员口令）点击「连接」即可实时同步房间聊天…</li>
+      </ol>
+      <form id="send-form" class="row">
+        <select id="channel" aria-label="聊天频道">
+          <option value="auto">自动（推荐）</option>
+          <option value="battle_all">对局全体</option>
+          <option value="current">等待房间</option>
+          <option value="battle_observer_all">仅观战席</option>
+        </select>
+        <input id="message" class="grow" placeholder="输入发言内容（回车发送，房间内显示为：你的名字(ID)说：内容）" maxlength="100" required autocomplete="off" />
+        <button id="submit" class="gold" type="submit" disabled>发送</button>
+      </form>
+      <div id="status" class="hint"></div>
+    </div>
+  </div>
+
+  <script>
+    const get = (id) => document.getElementById(id);
+    const messagesEl = get("messages");
+    const badgeEl = get("room-badge");
+    const statusEl = get("status");
+    function authToken() {
+      // 统一用 URL 编码，避免中文昵称在 HTTP 头里触发 latin-1 编码错误
+      try { return encodeURIComponent(token || ""); } catch { return token || ""; }
+    }
+
+    let token = localStorage.getItem("ssjj_relay_token") || "";
+    let roomId = null;
+    let source = null;
+    let retryTimer = null;
+    let generation = 0;
+    let previousSig = "";
+    let sending = false;
+
+    if (token) get("token").value = token;
+
+    const CHANNEL_LABELS = {
+      battle_all: "全体",
+      current: "房间",
+      roomBattleTeam: "房间",
+      roomBattle: "全体",
+      battle_team: "阵营",
+      battle_observer_all: "观战",
+    };
+
+    function setBadge(text, kind = "") {
+      badgeEl.textContent = text;
+      badgeEl.className = "badge" + (kind ? " " + kind : "");
+    }
+
+    function render(snapshot) {
+      const sameRoom = roomId === snapshot.roomId;
+      roomId = snapshot.roomId || null;
+      if (roomId) {
+        const disp = snapshot.roomDisplayId ? `#${String(snapshot.roomDisplayId).padStart(3, "0")} ` : "";
+        const phase = snapshot.inBattle ? "对局进行中" : "房间等待中";
+        setBadge(`已连接 · ${disp}${snapshot.roomName || "房间 " + roomId} (${phase})`, "ok");
+      } else {
+        setBadge("在线待命 · 观战小号当前不在房间", "warn");
+      }
+      get("submit").disabled = !roomId || sending;
+
+      const list = Array.isArray(snapshot.messages) ? snapshot.messages : [];
+      const sig = JSON.stringify(list);
+      if (sameRoom && sig === previousSig) return;
+      const atBottom = !sameRoom || (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 32);
+      previousSig = sig;
+
+      if (!list.length) {
+        const empty = document.createElement("li");
+        empty.className = "hint";
+        empty.textContent = roomId ? "当前房间暂无新发言…" : "等待大号进入房间后自动同步聊天…";
+        messagesEl.replaceChildren(empty);
+        return;
+      }
+
+      messagesEl.replaceChildren(...list.map((m) => {
+        const li = document.createElement("li");
+        li.className = "chat-item" + (m.relayed ? " relayed" : "");
+        const tag = document.createElement("span");
+        tag.className = "ch-tag";
+        tag.textContent = CHANNEL_LABELS[m.channel] || "公屏";
+        li.appendChild(tag);
+
+        const rawDisp = String(m.display || "");
+        const sepIdx = rawDisp.indexOf("：");
+        if (sepIdx > 0) {
+          const who = document.createElement("span");
+          who.className = "sender";
+          who.textContent = rawDisp.slice(0, sepIdx);
+          li.appendChild(who);
+          li.appendChild(document.createTextNode("：" + rawDisp.slice(sepIdx + 1)));
+        } else {
+          li.appendChild(document.createTextNode(rawDisp));
+        }
+        return li;
+      }));
+      if (atBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function connectStream(attempt) {
+      clearTimeout(retryTimer);
+      if (source) {
+        source.close();
+        source = null;
+      }
+      const qs = new URLSearchParams({ stream: "1", token });
+      fetch("/chat?" + new URLSearchParams({ token }).toString(), {
+        headers: token ? { Authorization: "Bearer " + authToken() } : {},
+      }).then(async (res) => {
+        if (attempt !== generation) return;
+        if (res.status === 401) {
+          setBadge("口令未登记（请填写管理员分发的成员名称）", "warn");
+          statusEl.textContent = "鉴权未通过：该中继开启了成员白名单，请输入登记的成员口令。";
+          return;
+        }
+        if (!res.ok) throw new Error("中继暂不可用");
+        render(await res.json());
+        if (attempt !== generation) return;
+        const es = new EventSource("/chat?" + qs.toString());
+        source = es;
+        es.onmessage = (ev) => {
+          if (attempt === generation) {
+            try { render(JSON.parse(ev.data)); } catch (_) {}
+          }
+        };
+        es.onerror = () => {
+          es.close();
+          if (attempt === generation) {
+            setBadge("连接中断，正在自动重连…", "warn");
+            retryTimer = setTimeout(() => connectStream(attempt), 1200);
+          }
+        };
+      }).catch(() => {
+        if (attempt !== generation) return;
+        setBadge("连接中断，正在自动重连…", "warn");
+        retryTimer = setTimeout(() => connectStream(attempt), 1200);
+      });
+    }
+
+    get("connect-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      token = get("token").value.trim();
+      localStorage.setItem("ssjj_relay_token", token);
+      previousSig = "";
+      statusEl.textContent = "";
+      setBadge("正在连接…");
+      connectStream(++generation);
+    });
+
+    get("send-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (!roomId || sending) return;
+      const input = get("message");
+      const text = input.value.trim();
+      if (!text) return;
+      const attempt = generation;
+      sending = true;
+      get("submit").disabled = true;
+      try {
+        const res = await fetch("/chat?" + new URLSearchParams({ token }).toString(), {
+          method: "POST",
+          headers: {
+            ...(token ? { Authorization: "Bearer " + authToken() } : {}),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            roomId,
+            text,
+            channel: get("channel").value,
+          }),
+        });
+        const data = await res.json();
+        if (attempt !== generation) return;
+        if (!res.ok) throw new Error(data.error || "发送失败");
+        input.value = "";
+        statusEl.textContent = "已交由观战小号发送至房间公屏";
+      } catch (err) {
+        if (attempt === generation) statusEl.textContent = "发送失败：" + err.message;
+      } finally {
+        sending = false;
+        get("submit").disabled = !roomId;
+      }
+    });
+
+    // 页面加载后自动连接
+    connectStream(++generation);
+  </script>
+</body>
+</html>

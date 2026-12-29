@@ -12,6 +12,7 @@ import struct
 import subprocess
 import select
 import threading
+import time
 from typing import Any
 
 from .codec import (
@@ -24,6 +25,32 @@ from .codec import (
     parse_battle_frame,
 )
 from . import gameguard
+
+
+def _focus_battle_window(pid: int, timeout: float = 25.0) -> None:
+    """[已停用] 对战斗端窗口做 Win32 置前会导致 DirectX 初始化阶段闪退（exit 0xFFFFFFFF）。
+
+    保留代码仅作记录，任何路径都不得再调用。
+    """
+    return None
+
+
+def _pid_alive_quick(pid: int) -> bool:
+    try:
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        code = ctypes.c_ulong(0)
+        try:
+            if kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259
+            return False
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:  # noqa: BLE001
+        return True
 
 
 DEFAULT_BATTLE_ROOTS = (
@@ -415,14 +442,19 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def encode_unity_proxy(func: str, key: str, params: list[bytes] | None = None) -> bytes:
-    """NetData.UnityProxyData: Type=1 (CALLMSG), Key, Func, repeated Params."""
+def encode_unity_proxy(func: str, key: str, params: list[bytes] | None = None,
+                       method: int = 23) -> bytes:
+    """NetData.UnityProxyData: Type=1 (CALLMSG), Key, Func, repeated Params.
+
+    method=23 为客户端→服务器上报；method=199 为服务器→客户端下发
+    （UnityProxyHandler.MethodId()==199，战斗端只认 199 上的 packetBattleChatMessage）。
+    """
     payload = bytearray(field_varint(1, 1))
     payload += field_bytes(2, key)
     payload += field_bytes(3, func)
     for param in params or []:
         payload += field_bytes(4, param)
-    return battle_apc(23, bytes(payload))
+    return battle_apc(method, bytes(payload))
 
 
 def handle_battle_proxy_frame(sock: socket.socket, frame: bytes,
@@ -472,7 +504,7 @@ def _close_quietly(sock: socket.socket, tag: str) -> None:
 
 
 def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
-                           key: str, stop: threading.Event) -> None:
+                           key: str, stop: threading.Event, *, on_chat=None) -> None:
     """Keep the Fake lobby socket responsive while the official battle exe runs.
 
     「离线登录」实验：SSJJ_OFFLINE_AFTER_MS=N 时，进局 N 毫秒后主动关掉 Stage-1
@@ -532,6 +564,18 @@ def run_battle_proxy_relay(sock: socket.socket, room_info: dict[str, Any],
             if method == 199:
                 func = next((f.value for f in decode_fields(content) if f.number == 3), b"")
                 name = func.decode("ascii", "ignore") if isinstance(func, bytes) else str(func)
+                if name == "sendBattleChatMessage":
+                    try:
+                        payload = next(f.value for f in decode_fields(content)
+                                       if f.number == 4 and isinstance(f.value, bytes))
+                        trace_protocol_event("battle_chat stage1_received")
+                        if on_chat is not None:
+                            on_chat(payload)
+                        else:
+                            trace_protocol_event("battle_chat stage1_no_handler")
+                    except (StopIteration, ValueError, TypeError, OSError, RuntimeError) as exc:
+                        trace_protocol_event(f"battle_chat stage1_error={type(exc).__name__}")
+                    continue
                 known = name if name in (
                     "getRoomInfo", "getFriendlyFlag", "LoginSucc",
                     "setBattleRaceType", "getConfig") else "other"
@@ -638,6 +682,9 @@ def launch_unity_battle(
                      name="ssjj-battle-exit-watch").start()
     threading.Thread(target=_probe_gg_modules, args=(proc.pid,), daemon=True,
                      name="ssjj-gg-module-probe").start()
+    # 注意：不要对战斗端窗口做任何 Win32 置前/样式操作 —— 官方客户端在 DirectX
+    # 初始化阶段被打断会当场闪退（exit 0xFFFFFFFF，实测 elapsed_s≈10s 与窗口出现
+    # 时机完全吻合，sjsf 历史摘要有同类结论）。
     return {
         "ok": True,
         "pid": proc.pid,

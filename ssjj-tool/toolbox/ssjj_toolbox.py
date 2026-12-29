@@ -222,119 +222,6 @@ def _ensure_hard_default():
 _SINGLETON_MUTEX = None
 
 
-def _kill_other_gui_instances(dry_run=False):
-    """关掉所有别的工具箱 GUI（跨目录），只放行本次父子进程和后台辅助进程。
-
-    以前只认同目录，于是 release\生死工具箱1.1 和 release\生死工具箱last 各起一份，
-    两个 GUI 就有两个注入守护抢同一个战斗端（日志里「已由另一个守护进程接管」）。
-    """
-    import subprocess
-    folder = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
-              else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    env = os.environ.copy()
-    env["SSJJ_TOOLBOX_CLEANUP_DIR"] = folder
-    env["SSJJ_TOOLBOX_CLEANUP_ME"] = str(os.getpid())
-    env["SSJJ_TOOLBOX_CLEANUP_PARENT"] = str(os.getppid())
-    env["SSJJ_TOOLBOX_CLEANUP_DRY_RUN"] = "1" if dry_run else "0"
-    ps = r"""
-$folder = [IO.Path]::GetFullPath($env:SSJJ_TOOLBOX_CLEANUP_DIR).TrimEnd('\')
-$me = [int]$env:SSJJ_TOOLBOX_CLEANUP_ME
-$parent = [int]$env:SSJJ_TOOLBOX_CLEANUP_PARENT
-Get-CimInstance Win32_Process | Where-Object {
-    $_.ProcessId -ne $me -and $_.ProcessId -ne $parent -and
-    (
-        # 同名不同目录的旧版也要杀
-        $_.Name -match '^(生死狙击工具箱|生死工具箱|SSJJ-Toolbox)' -or
-        # 换了名字但放在同一个目录里的旧版
-        ($_.ExecutablePath -and [IO.Path]::GetDirectoryName($_.ExecutablePath).TrimEnd('\') -ieq $folder)
-    ) -and
-    $_.Name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -and
-    # 连旧版本的常驻加速守护（--accel-daemon）和一次性注入助手一起清掉：
-    # 以前特意放过 --accel-daemon，结果每装一个版本就多一个永久驻留的守护，
-    # 各自往 battle\*_64 写自己那份 hid.dll —— 这就是"某个区服行为不一样"的根源。
-    # 本进程要用的守护会在清理之后由自己重新拉起。
-    $true
-} | ForEach-Object {
-    try {
-        if ($env:SSJJ_TOOLBOX_CLEANUP_DRY_RUN -ne '1') {
-            Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
-        }
-        [string]$_.ProcessId
-    } catch {}
-}
-"""
-    try:
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True, text=True, timeout=10, env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return [int(line) for line in result.stdout.splitlines() if line.strip().isdigit()]
-    except Exception:
-        return []
-
-
-# 启动时暴力清理：把所有跟游戏相关的进程全部杀掉，再干净启动。
-# 顺序：先杀游戏侧（战斗端/微端/GameGuard），再杀遗留的工具箱实例。
-_FORCE_KILL_NAMES = (
-    "SSJJ_BattleClient_Unity.exe",
-    "MicroClient.exe",
-    "AirLobbyPreloader.exe",
-    "GameMon64.des",
-    "GameMon.des",
-    "npsc64.des",
-    "npsc.des",
-    "生死狙击工具箱.exe",
-    "生死工具箱.exe",
-    "SSJJ-Toolbox.exe",
-)
-
-
-def _force_kill_all(emit=None):
-    """清掉本机所有工具箱进程（任意版本、任意目录），返回 [(pid, name, path), ...]。
-
-    关键点：以前按**精确进程名**匹配，名单里只有 生死狙击工具箱.exe，
-    于是带版本号的名字（生死狙击工具箱1.2.26.exe）根本杀不到，
-    这些旧实例就一直在后台往 battle\\*_64 写自己那份 hid.dll ——
-    表现为「某个区服行为不一样 / 突然被检测」。现在改成前缀匹配。
-    """
-    import subprocess
-    killed = []
-    try:
-        ps = (
-            "$me=[int]$env:SSJJ_KILL_ME;"
-            "$pa=[int]$env:SSJJ_KILL_PARENT;"
-            "Get-CimInstance Win32_Process | Where-Object {"
-            "  $_.ProcessId -ne $me -and $_.ProcessId -ne $pa -and"
-            "  ($_.Name -like '生死*' -or $_.Name -like 'SSJJ-Toolbox*')"
-            "} | ForEach-Object {"
-            "  $p=$_.ExecutablePath; if (-not $p) { $p='' };"
-            "  try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop;"
-            "        '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $p } catch {}"
-            "}"
-        )
-        env = os.environ.copy()
-        env["SSJJ_KILL_ME"] = str(os.getpid())
-        env["SSJJ_KILL_PARENT"] = str(os.getppid())
-        out = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=25, env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        for line in out.splitlines():
-            parts = line.strip().split("|")
-            if len(parts) >= 2 and parts[0].isdigit():
-                killed.append((int(parts[0]), parts[1], parts[2] if len(parts) > 2 else ""))
-    except Exception as exc:
-        if emit:
-            emit("[!] 清理旧实例异常: %s" % exc)
-    if emit and killed:
-        emit("[*] 已结束 %d 个工具箱进程：" % len(killed))
-        for pid, name, path in killed[:10]:
-            emit("      %s (pid=%d) %s" % (name, pid, path or "路径不可读"))
-    return killed
-
-
 def _ensure_single_instance():
     """取得全局单实例锁；先尝试结束旧版本实例，再获取互斥锁。"""
     global _SINGLETON_MUTEX
@@ -443,7 +330,10 @@ def main():
     argv = sys.argv[1:]
 
     if "--local-client-ui" in argv:
-        return 2  # The standalone lobby is no longer part of the toolbox.
+        import boot
+        boot.bootstrap()
+        from protocol_client.ui_server import main as local_client_main
+        return local_client_main([arg for arg in argv if arg != "--local-client-ui"])
 
     if "--uninstall" in argv:
         sys.exit(_run_uninstall())
@@ -512,48 +402,44 @@ def main():
         diagnostics.finish()
         sys.exit(0)
 
-    # 启动即清理旧版异常残留文件与冲突 DLL
-    try:
-        import cleanup as _cleanup
-        _cleanup.clean_local_abnormal_files()
-        _cleanup.clean_battle_leftovers(remove_mismatched_hid=True, remove_all_hid=False)
-    except Exception:
-        pass
-
-    try:
-        import backend as _bk
-        threading.Thread(target=_bk.startup_housekeeping,
-                         name="ssjj-housekeeping", daemon=True).start()
-    except Exception:
-        pass
     _install_quit_guard(app)
-
-    # 启动即收敛：把所有 battle 目录的代理拉回 v1.2.26 唯一基线，并用可安全终止的巡检线程防护
-    try:
-        import risk.proxy_sync as _psync
-        _psync.sync_all(emit=print)
-        _psync.start_watcher(interval=6.0, emit=print)
-    except Exception:
-        pass
-
-    # 内核驱动默认加载：挡住反作弊对战斗进程的读取，注入才不会被扫描到。
-    # 失败不打断启动（可能没提权 / 签名策略拦截），只打印原因。
-    try:
-        import risk.driver as _drv
-        if _drv.enabled():
-            def _load_driver():
-                try:
-                    ok, msg = _drv.load()
-                    print(("[OK] 驱动: " if ok else "[!] 驱动: ") + str(msg))
-                except Exception as exc:
-                    print("[!] 驱动加载异常: %r" % (exc,))
-            threading.Thread(target=_load_driver, name="ssjj-driver-load",
-                             daemon=True).start()
-    except Exception:
-        pass
 
     win = MainWindow()
     win.show()
+
+    # 将磁盘残留清理、代理收敛与环境维护移至窗口显示后的后台线程，避免冷启动阻塞 2-5 秒
+    def _post_show_init():
+        try:
+            import cleanup as _cleanup
+            _cleanup.clean_local_abnormal_files()
+            _cleanup.clean_battle_leftovers(remove_mismatched_hid=True, remove_all_hid=False)
+        except Exception:
+            pass
+        try:
+            import backend as _bk
+            _bk.startup_housekeeping()
+        except Exception:
+            pass
+        try:
+            import risk.proxy_sync as _psync
+            _psync.sync_all(emit=print)
+            _psync.start_watcher(interval=6.0, emit=print)
+        except Exception:
+            pass
+
+    threading.Thread(target=_post_show_init, name="ssjj-post-show-init", daemon=True).start()
+
+    # 内核驱动默认加载：失败不打断启动，自动复用 risk.driver.ensure_if_enabled 给出只读诊断提示
+    try:
+        import risk.driver as _drv
+        if _drv.enabled():
+            threading.Thread(
+                target=lambda: _drv.ensure_if_enabled(emit=print),
+                name="ssjj-driver-load",
+                daemon=True,
+            ).start()
+    except Exception:
+        pass
 
     # --autostart：启动即用已保存的凭据登录并拉起官方大厅（桌面快捷方式用）。
     # 凭据来自 quick_login（DPAPI 加密），首次仍需在「快速启动」里登录一次；

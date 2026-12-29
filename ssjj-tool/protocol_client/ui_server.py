@@ -17,7 +17,9 @@ import sys
 import threading
 import time
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import Request, urlopen
 import webbrowser
 
 from .amf3 import decode_apc
@@ -25,6 +27,7 @@ from .battle_bridge import find_unity_battle_exe, trace_protocol_event
 from .catalog import OfficialCatalog, RACE_MODE_TABS
 from .lobby_probe import CAPTURES
 from .login_probe import quick_login
+from .seamless_proxy import clear_chat_mirror
 from .session import LobbyError, LobbySession, fetch_lobby_page
 
 
@@ -73,11 +76,58 @@ class ClientState:
         self.last_battle_launch: dict[str, Any] | None = None
         self._launched_ticket_keys: set[str] = set()
         self._stop_event = threading.Event()
+        from .observer_follower import ObserverFollower
+        self.follower = ObserverFollower()
+        obs_saved = quick_login.load_observer_profile() or {}
+        self.remote_relay_url: str = os.environ.get("SSJJ_REMOTE_RELAY_URL", "").strip() or str(obs_saved.get("remoteUrl") or "").strip()
+        self.remote_relay_token: str = os.environ.get("SSJJ_REMOTE_RELAY_TOKEN", "").strip() or str(obs_saved.get("remoteToken") or "").strip()
+        self.remote_relay_inject: bool = True
+        self.remote_relay_room_id: str | None = None
+        self.remote_relay_room_name: str = ""
+        self.remote_relay_in_battle: bool = False
+        self.remote_relay_messages: list[dict[str, Any]] = []
+        self.remote_relay_error: str = ""
+        self._remote_seen_keys: set[str] = set()
+        self._crack_lock = threading.RLock()
+        self._crack_stop: threading.Event | None = None
+        self._crack_status: dict[str, Any] = {"running": False, "ok": False, "tried": 0, "message": "", "password": ""}
         self._bg_thread = threading.Thread(target=self._background_loop, daemon=True)
         self._bg_thread.start()
+        self._configure_observer_from_env()
 
         if replay_capture:
             self._load_capture_replay()
+
+    def _configure_observer_from_env(self) -> None:
+        username = os.environ.get("SSJJ_OBSERVER_USERNAME", "").strip()
+        password = os.environ.get("SSJJ_OBSERVER_PASSWORD", "")
+        accounts_raw = os.environ.get("SSJJ_OBSERVER_ACCOUNTS", "").strip()
+        accounts: list[dict[str, str]] = []
+        if accounts_raw:
+            try:
+                parsed = json.loads(accounts_raw)
+                if isinstance(parsed, list):
+                    accounts = [a for a in parsed if isinstance(a, dict)]
+            except ValueError:
+                accounts = []
+        if (not username or not password) and accounts:
+            username = str(accounts[0].get("username") or "").strip()
+            password = str(accounts[0].get("password") or "")
+        if not username or not password:
+            return
+        self.follower.configure(
+            username,
+            password,
+            int(os.environ.get("SSJJ_OBSERVER_SID") or self.sid),
+            self.server_name,
+            chat_to_game=os.environ.get("SSJJ_OBSERVER_CHAT_TO_GAME") == "1",
+            accounts=accounts,
+        )
+        try:
+            self.follower.start()
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"小号跟随启动失败: {exc}"
+            trace_protocol_event(f"observer env_start_error={type(exc).__name__}")
 
     def _load_capture_replay(self) -> None:
         boot_path = CAPTURES / "user_bootstrap.bin"
@@ -92,9 +142,17 @@ class ClientState:
             except Exception as exc:
                 self.last_error = f"载入本地抓包失败: {exc}"
 
-    def _background_loop(self) -> None:
+    def _background_loop(self, _once: bool = False) -> None:
         while not self._stop_event.is_set():
-            time.sleep(0.6)
+            if _once:
+                self._stop_event.set()
+            else:
+                time.sleep(0.6)
+            if not _once and getattr(self, "remote_relay_url", ""):
+                try:
+                    self._poll_remote_relay_once()
+                except Exception:  # noqa: BLE001
+                    pass
             sess = self.session
             if not sess or not sess.main:
                 continue
@@ -102,6 +160,9 @@ class ClientState:
                 sess.send_heartbeat()
                 if sess.channel:
                     sess.poll_channel_events(timeout=0.04)
+                else:
+                    sess.maintain_channel()
+                self.follower.sync_from_main(sess)
                 with sess.lock:
                     ticket = sess.pending_battle_ticket
                     sess.pending_battle_ticket = None
@@ -109,6 +170,161 @@ class ClientState:
                     self._trigger_battle_launch(sess, ticket)
             except Exception as exc:
                 trace_protocol_event(f"lobby background_error={type(exc).__name__}")
+
+    def _default_relay_token(self) -> str:
+        if self.remote_relay_token:
+            return self.remote_relay_token
+        sess = self.session
+        if sess and sess.user_info:
+            pname = str(sess.user_info.get("playerName") or "").strip()
+            cid = int(sess.user_info.get("characterId") or 0)
+            if pname and cid > 0:
+                return f"{pname}({cid})"
+            if pname:
+                return pname
+        return "队友"
+
+    def configure_remote_relay(self, url: str, token: str = "", inject_to_game: bool = True) -> dict[str, Any]:
+        url = str(url or "").strip().rstrip("/")
+        if url and not url.startswith(("http://", "https://")):
+            url = "http://" + url
+        with self.lock:
+            changed = url != self.remote_relay_url
+            self.remote_relay_url = url
+            self.remote_relay_token = str(token or "").strip()
+            self.remote_relay_inject = bool(inject_to_game)
+            if changed or not url:
+                self.remote_relay_room_id = None
+                self.remote_relay_room_name = ""
+                self.remote_relay_in_battle = False
+                self.remote_relay_messages = []
+                self.remote_relay_error = ""
+                self._remote_seen_keys.clear()
+        try:
+            prof = quick_login.load_observer_profile() or {}
+            quick_login.save_observer_profile(
+                prof.get("username") or "",
+                prof.get("password") or "",
+                prof.get("server") or "联通二区",
+                chat_to_game=bool(prof.get("chatToGame", False)),
+                relay_port=int(prof.get("relayPort") or 8765),
+                members=prof.get("members") or {},
+                accounts=prof.get("accounts") or [],
+                remote_url=self.remote_relay_url,
+                remote_token=self.remote_relay_token,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        if url:
+            self._poll_remote_relay_once()
+        return self.remote_relay_status()
+
+    def remote_relay_status(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "url": self.remote_relay_url,
+                "token": self.remote_relay_token,
+                "effectiveToken": self._default_relay_token(),
+                "injectToGame": self.remote_relay_inject,
+                "roomId": self.remote_relay_room_id,
+                "roomName": self.remote_relay_room_name,
+                "inBattle": self.remote_relay_in_battle,
+                "messages": list(self.remote_relay_messages[-80:]),
+                "error": self.remote_relay_error,
+            }
+
+    def _poll_remote_relay_once(self) -> None:
+        url = self.remote_relay_url
+        if not url:
+            return
+        token = self._default_relay_token()
+        endpoint = url if url.endswith("/chat") else f"{url}/chat"
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + urllib.parse.quote(token, safe="()")
+        try:
+            with urlopen(Request(endpoint, headers=headers), timeout=3.5) as resp:
+                snap = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            self.remote_relay_error = "口令未在服务端登记 (401)" if exc.code == 401 else f"HTTP {exc.code}"
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.remote_relay_error = f"连接中继失败: {type(exc).__name__}"
+            return
+        new_room = snap.get("roomId")
+        msgs = snap.get("messages") if isinstance(snap.get("messages"), list) else []
+        to_inject: list[dict[str, Any]] = []
+        with self.lock:
+            if new_room != self.remote_relay_room_id:
+                self._remote_seen_keys.clear()
+            self.remote_relay_room_id = new_room
+            self.remote_relay_room_name = str(snap.get("roomName") or "")
+            self.remote_relay_in_battle = bool(snap.get("inBattle"))
+            self.remote_relay_messages = msgs
+            self.remote_relay_error = ""
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                mkey = f"{m.get('time')}|{m.get('display')}"
+                if mkey not in self._remote_seen_keys:
+                    self._remote_seen_keys.add(mkey)
+                    if self.remote_relay_inject:
+                        to_inject.append(m)
+        sess = self.session
+        bridge = getattr(sess, "battle_bridge", None) if sess else None
+        if bridge is not None and hasattr(bridge, "relay_chat_to_client") and to_inject:
+            from xml.sax.saxutils import escape, quoteattr
+            for m in to_inject:
+                disp = str(m.get("display") or "")
+                who, sep, body_txt = disp.partition("：")
+                if not sep:
+                    who = str(m.get("sender") or "玩家")
+                    body_txt = disp or str(m.get("text") or "")
+                cid = str(m.get("gameId") or "0")
+                ctype = str(m.get("channel") or "battle_all")
+                xml = (
+                    f'<message from={quoteattr(who)} fromCid="{escape(cid)}" to="" '
+                    f'type="{escape(ctype)}"><body>{escape(body_txt)}</body></message>'
+                )
+                try:
+                    bridge.relay_chat_to_client(xml)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def send_remote_relay_chat(self, text: str, channel: str = "") -> dict[str, Any]:
+        url = self.remote_relay_url
+        if not url:
+            raise LobbyError("尚未连接 FRP 远程聊天中继地址")
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("聊天内容不能为空")
+        if not self.remote_relay_room_id:
+            self._poll_remote_relay_once()
+        room_id = self.remote_relay_room_id
+        if not room_id:
+            raise LobbyError("观战中继小号当前尚未进入任何房间")
+        token = self._default_relay_token()
+        endpoint = url if url.endswith("/chat") else f"{url}/chat"
+        eff_channel = channel or ("battle_all" if self.remote_relay_in_battle else "current")
+        payload: dict[str, Any] = {"roomId": room_id, "text": text, "channel": eff_channel}
+        sess = self.session
+        if sess and sess.user_info and sess.user_info.get("characterId"):
+            payload["callerGameId"] = str(int(sess.user_info["characterId"]))
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if token:
+            headers["Authorization"] = "Bearer " + urllib.parse.quote(token, safe="()")
+        req = Request(endpoint, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers)
+        try:
+            with urlopen(req, timeout=5.0) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            try:
+                err_body = json.loads(exc.read().decode("utf-8"))
+                raise LobbyError(str(err_body.get("error") or f"中继返回 HTTP {exc.code}")) from exc
+            except ValueError:
+                raise LobbyError(f"中继返回 HTTP {exc.code}") from exc
+        self._poll_remote_relay_once()
+        return {"ok": True, "result": res}
 
     def _trigger_battle_launch(self, sess: LobbySession, ticket: dict[str, Any]) -> dict[str, Any]:
         tkey = f"{ticket.get('roomId')}:{ticket.get('timestamp')}:{ticket.get('serverPort')}"
@@ -123,13 +339,16 @@ class ClientState:
             with self.lock:
                 self.last_battle_launch = {**res, "time": time.time()}
                 if res.get("ok"):
-                    self.status_message = f"已拉起官方战斗端 ({res.get('server')})，PID={res.get('pid')}"
+                    self.status_message = (
+                        f"已拉起官方战斗端 ({res.get('server')})，PID={res.get('pid')} · 无感重连/房内聊天已就绪"
+                    )
                 else:
                     self.last_error = str(res.get("error") or "拉起战斗端失败")
             return res
 
     def close(self) -> None:
         self._stop_event.set()
+        self.follower.stop_follower()
         self.logout()
 
     def logout(self) -> None:
@@ -147,12 +366,24 @@ class ClientState:
                 self.replay_mode = False
                 self.status_message = "已退出登录"
 
-    def login(self, username: str, password: str, sid: int, server_name: str = "") -> dict[str, Any]:
+    def login(
+        self,
+        username: str,
+        password: str,
+        sid: int,
+        server_name: str = "",
+        captcha_code: str = "",
+        captcha_session: str = "",
+    ) -> dict[str, Any]:
         with self._login_lock:
-            return self._login_serialized(username, password, sid, server_name)
+            return self._login_serialized(
+                username, password, sid, server_name,
+                captcha_code=captcha_code, captcha_session=captcha_session,
+            )
 
     def _login_serialized(self, username: str, password: str, sid: int,
-                          server_name: str) -> dict[str, Any]:
+                          server_name: str, captcha_code: str = "",
+                          captcha_session: str = "") -> dict[str, Any]:
         username = username.strip()
         if not username or not password:
             raise LobbyError("请输入 4399 账号和密码")
@@ -175,7 +406,13 @@ class ClientState:
             self.status_message = f"正在登录 4399 ({server_name})…"
 
         try:
-            page = fetch_lobby_page(username, password, sid)
+            if captcha_code or captcha_session:
+                page = fetch_lobby_page(
+                    username, password, sid,
+                    captcha_code=captcha_code, captcha_session=captcha_session,
+                )
+            else:
+                page = fetch_lobby_page(username, password, sid)
             sess = LobbySession(page, server_name=server_name)
             sess.connect()
             try:
@@ -189,6 +426,30 @@ class ClientState:
                 self._account_username = ""
                 self.status_message = "官服登录失败"
             raise
+
+        def _relay_from_unity(text_msg: str, _kind: str) -> bool:
+            if self.remote_relay_url and self.remote_relay_room_id:
+                try:
+                    self.send_remote_relay_chat(text_msg, "battle_all")
+                    return True
+                except Exception:  # noqa: BLE001
+                    pass
+            obs_sess = self.follower.session
+            if obs_sess is not None and obs_sess.joined_room:
+                pname = str(sess.user_info.get("playerName") or "玩家")
+                cid_int = int(sess.user_info.get("characterId") or 0)
+                label = f"{pname}({cid_int})" if cid_int > 0 else pname
+                obs_line = f"{label}说：{text_msg.strip()}"[:120]
+                try:
+                    from .room_chat_relay import echo_relayed_chat_to_host
+                    obs_sess.send_room_chat(obs_line, channel="battle_all", native=True, local_echo=False)
+                    echo_relayed_chat_to_host(obs_sess, obs_line)
+                    return True
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+
+        sess.external_battle_chat_sender = _relay_from_unity
 
         with self.lock:
             self.session = sess
@@ -298,6 +559,7 @@ class ClientState:
             "channelName": ch_name,
             "room": formatted_room,
             "users": sess.room_users,
+            "chatMessages": sess.get_room_chat(),
             "error": sess.last_room_error,
             "lastBattleLaunch": self.last_battle_launch,
         }
@@ -336,6 +598,23 @@ class ClientState:
             "channelId": ch_id,
             "channelName": ch_name,
         }
+
+
+def _battle_chat_payload(sess: LobbySession | None) -> dict[str, Any]:
+    if sess is None or not sess.main:
+        return {"chatMessages": [], "chatCaptureActive": False}
+    bridge = sess.battle_bridge
+    stop_ev = getattr(bridge, "stop", None) if bridge is not None else None
+    stopped = bool(stop_ev.is_set()) if isinstance(stop_ev, threading.Event) else False
+    ended = getattr(bridge, "match_ended", False) is True
+    active = bridge is not None and not stopped and not ended and (
+        getattr(bridge, "up_tcp", None) is not None
+        or isinstance(getattr(bridge, "entered_map", None), threading.Event)
+    )
+    return {
+        "chatMessages": sess.get_room_chat() if sess.joined_room or active else [],
+        "chatCaptureActive": active,
+    }
 
 
 def make_handler(state: ClientState):
@@ -381,6 +660,28 @@ def make_handler(state: ClientState):
             path = parsed.path
             qs = parse_qs(parsed.query)
 
+            if path == "/api/observer/status":
+                return self._send_json({
+                    "ok": True,
+                    "observer": state.follower.status(),
+                    "remoteRelay": state.remote_relay_status(),
+                })
+
+            if path == "/api/relay/remote/status":
+                return self._send_json({"ok": True, "remoteRelay": state.remote_relay_status()})
+
+            if path == "/api/room/crack/status":
+                with state._crack_lock:
+                    return self._send_json({"ok": True, "crack": dict(state._crack_status)})
+
+            if path == "/api/login/captcha":
+                try:
+                    user_q = (qs.get("username") or [""])[0].strip()
+                    cap = quick_login.fetch_ptlogin_captcha(user_q)
+                    return self._send_json({"ok": True, **cap})
+                except Exception as exc:
+                    return self._send_json({"ok": False, "error": str(exc)}, status=400)
+
             if path == "/api/state":
                 return self._send_json(state.get_bootstrap_payload())
 
@@ -395,18 +696,28 @@ def make_handler(state: ClientState):
                 except Exception as exc:
                     return self._send_json({"ok": False, "error": str(exc)}, status=400)
 
+            if path == "/api/battle/chat":
+                return self._send_json(_battle_chat_payload(state.session))
+
             if path == "/api/room/state":
                 sess = state.session
                 if not sess or not sess.main:
-                    return self._send_json({"inRoom": False, "room": None, "users": []})
+                    return self._send_json({
+                        "inRoom": False, "room": None, "users": [],
+                        **_battle_chat_payload(None),
+                    })
                 if sess.channel:
                     sess.poll_channel_events(timeout=0.05)
+                else:
+                    sess.maintain_channel()
                 with sess.lock:
                     ticket = sess.pending_battle_ticket
                     sess.pending_battle_ticket = None
                 if ticket:
                     state._trigger_battle_launch(sess, ticket)
-                return self._send_json(state._room_state_dict(sess))
+                payload = state._room_state_dict(sess)
+                payload.update(_battle_chat_payload(sess))
+                return self._send_json(payload)
 
             if path.startswith("/assets/official/"):
                 root = state.catalog.preview_root
@@ -453,8 +764,44 @@ def make_handler(state: ClientState):
                             str(body.get("password") or ""),
                             int(body.get("sid") or 5),
                             str(body.get("serverName") or ""),
+                            captcha_code=str(body.get("captchaCode") or ""),
+                            captcha_session=str(body.get("captchaSession") or ""),
                         )
                     return self._send_json({"ok": True, "state": payload})
+
+                if path == "/api/observer/configure":
+                    raw_accounts = body.get("accounts")
+                    acc_list = [a for a in raw_accounts if isinstance(a, dict)] if isinstance(raw_accounts, list) else None
+                    state.follower.configure(
+                        str(body.get("username") or ""),
+                        str(body.get("password") or ""),
+                        int(body.get("sid") or state.sid),
+                        str(body.get("serverName") or state.server_name),
+                        chat_to_game=bool(body.get("chatToGame", False)),
+                        accounts=acc_list,
+                    )
+                    if body.get("start", True):
+                        state.follower.start()
+                    return self._send_json({"ok": True, "observer": state.follower.status()})
+
+                if path == "/api/observer/stop":
+                    state.follower.stop_follower()
+                    return self._send_json({"ok": True, "observer": state.follower.status()})
+
+                if path == "/api/relay/remote/configure":
+                    res = state.configure_remote_relay(
+                        str(body.get("url") or ""),
+                        str(body.get("token") or ""),
+                        inject_to_game=bool(body.get("injectToGame", True)),
+                    )
+                    return self._send_json({"ok": True, "remoteRelay": res})
+
+                if path == "/api/relay/remote/send":
+                    res = state.send_remote_relay_chat(
+                        str(body.get("text") or ""),
+                        str(body.get("channel") or ""),
+                    )
+                    return self._send_json({"ok": True, **res, "remoteRelay": state.remote_relay_status()})
 
                 if path == "/api/logout":
                     state.logout()
@@ -470,11 +817,15 @@ def make_handler(state: ClientState):
 
                 if path == "/api/bag/equip":
                     res = sess.equip_item(int(body.get("bagIndex") or 0), str(body.get("storageId") or ""))
-                    return self._send_json({"ok": bool(res.get("ok")), "result": res, "state": state.get_bootstrap_payload()})
+                    return self._send_json({
+                        "ok": bool(res.get("ok")),
+                        "error": res.get("error") or "",
+                        "result": res, "state": state.get_bootstrap_payload(),
+                    }, status=200 if res.get("ok") else 400)
 
                 if path == "/api/bag/unequip":
                     res = sess.unequip_item(int(body.get("bagIndex") or 0), str(body.get("storageId") or ""))
-                    return self._send_json({"ok": bool(res.get("ok")), "result": res, "state": state.get_bootstrap_payload()})
+                    return self._send_json({"ok": True, "result": res, "state": state.get_bootstrap_payload()})
 
                 if path == "/api/role/team":
                     res = sess.change_role_team(int(body.get("team") or 1))
@@ -508,6 +859,63 @@ def make_handler(state: ClientState):
                         "roomState": rs,
                     })
 
+                if path == "/api/room/crack/stop":
+                    with state._crack_lock:
+                        if state._crack_stop is not None:
+                            state._crack_stop.set()
+                        state._crack_status["message"] = "正在停止爆破…"
+                    return self._send_json({"ok": True})
+
+                if path == "/api/room/crack":
+                    target_rid = int(body.get("roomId") or 0)
+                    target_cid = int(body.get("channelId") or (target_rid // (1 << 38) if target_rid >= (1 << 38) else sess.current_channel_id or 0))
+                    mode = str(body.get("mode") or "common")
+                    if target_rid <= 0:
+                        return self._send_json({"ok": False, "error": "房间 ID 无效"}, status=400)
+                    with state._crack_lock:
+                        if state._crack_status.get("running"):
+                            return self._send_json({"ok": False, "error": "已有爆破任务正在运行"}, status=409)
+                        stop_ev = threading.Event()
+                        state._crack_stop = stop_ev
+                        state._crack_status = {
+                            "running": True, "ok": False, "roomId": target_rid,
+                            "mode": mode, "tried": 0, "password": "",
+                            "message": "正在尝试常用密码并连接房间…",
+                        }
+
+                    def _crack_worker() -> None:
+                        try:
+                            import room_crack
+                            res = room_crack.crack(
+                                username="", password="",
+                                sid=state.sid, server_name=state.server_name,
+                                channel=target_cid, room_id=target_rid,
+                                mode=mode, lobby_in=sess,
+                                stop_event=stop_ev,
+                                log=lambda msg: state._crack_status.__setitem__("message", str(msg)),
+                                progress=lambda done, _tot, _msg="": state._crack_status.__setitem__("tried", int(done)),
+                            )
+                            with state._crack_lock:
+                                state._crack_status.update({
+                                    "running": False,
+                                    "ok": bool(res.get("ok")),
+                                    "password": str(res.get("password") or ""),
+                                    "tried": int(res.get("tried") or state._crack_status.get("tried") or 0),
+                                    "message": (
+                                        f"爆破成功，密码：{res.get('password')}"
+                                        if res.get("ok") else str(res.get("reason") or "未命中密码")
+                                    ),
+                                })
+                        except Exception as exc:  # noqa: BLE001
+                            with state._crack_lock:
+                                state._crack_status.update({
+                                    "running": False, "ok": False,
+                                    "message": f"爆破异常：{exc}",
+                                })
+
+                    threading.Thread(target=_crack_worker, name="ssjj-room-crack", daemon=True).start()
+                    return self._send_json({"ok": True, "crack": dict(state._crack_status)})
+
                 if path == "/api/room/create":
                     joined = sess.create_room(
                         room_name=str(body.get("roomName") or "生死狙击，来战个痛快！"),
@@ -528,6 +936,44 @@ def make_handler(state: ClientState):
                         "error": rs.get("error") or ("" if sess.joined_room else "创建房间失败"),
                         "roomState": rs,
                     })
+
+                if path == "/api/room/chat":
+                    text = str(body.get("text") or "")
+                    chat_type = body.get("chatType", 1)
+                    bridge = getattr(sess, "battle_bridge", None)
+                    in_battle = bridge is not None and getattr(bridge, "up_tcp", None) is not None
+                    # 若大号已进局退房：优先走远程 FRP 中继或本机观战小号代发到房内公屏
+                    if in_battle and not sess.joined_room:
+                        if state.remote_relay_url and state.remote_relay_room_id:
+                            res = state.send_remote_relay_chat(text, "battle_all")
+                            return self._send_json({"ok": True, "channel": "remote-relay", "result": res})
+                        obs_sess = state.follower.session
+                        if obs_sess is not None and obs_sess.joined_room:
+                            pname = str(sess.user_info.get("playerName") or "玩家")
+                            cid = int(sess.user_info.get("characterId") or 0)
+                            label = f"{pname}({cid})" if cid > 0 else pname
+                            obs_msg = f"{label}说：{text.strip()}"[:120]
+                            from .room_chat_relay import echo_relayed_chat_to_host
+                            res = obs_sess.send_room_chat(obs_msg, channel="battle_all", native=True, local_echo=False)
+                            echo_relayed_chat_to_host(obs_sess, obs_msg)
+                            return self._send_json({"ok": True, "channel": "observer-relay", "result": res})
+                    if in_battle:
+                        res = bridge.send_battle_chat(text, chat_type)
+                        return self._send_json({"ok": True, "channel": "battle", "result": res})
+                    res = sess.send_room_chat(text, channel=str(body.get("channel") or "current"))
+                    return self._send_json({"ok": True, "channel": "room", "result": res, "roomState": state._room_state_dict(sess)})
+
+                if path == "/api/battle/chat":
+                    bridge = getattr(sess, "battle_bridge", None)
+                    if bridge is None:
+                        return self._send_json({"ok": False, "error": "对局未进行"}, status=400)
+                    res = bridge.send_battle_chat(
+                        str(body.get("text") or ""),
+                        body.get("chatType", 1),
+                        to=str(body.get("to") or ""),
+                        to_cid=str(body.get("toCid") or ""),
+                    )
+                    return self._send_json({"ok": True, "result": res})
 
                 if path == "/api/room/leave":
                     sess.leave_room()
@@ -599,21 +1045,36 @@ def run_ui_server(
     initial_login: dict[str, Any] | None = None,
     status_file: str = "",
 ) -> int:
+    clear_chat_mirror()
     state = ClientState(replay_capture=replay_capture)
+    relay = None
+    server = None
     try:
+        relay_port = os.environ.get("SSJJ_CHAT_RELAY_PORT", "")
+        if relay_port:
+            from .room_chat_relay import parse_members, start_chat_relay
+
+            port_number = int(relay_port)
+            if not 1 <= port_number <= 65535:
+                raise ValueError("中继端口必须在 1–65535 之间")
+            relay_members = parse_members(os.environ.get("SSJJ_CHAT_RELAY_MEMBERS", ""))
         if initial_login:
             # The toolbox already has the credentials and selected server.
-            # Finish authentication before showing the lobby window.
+            # Finish authentication before showing the lobby window; never open bare captcha.do!
             state.login(
-                    str(initial_login.get("username") or ""),
-                    str(initial_login.get("password") or ""),
-                    int(initial_login.get("sid") or 5),
-                    str(initial_login.get("serverName") or ""),
+                str(initial_login.get("username") or ""),
+                str(initial_login.get("password") or ""),
+                int(initial_login.get("sid") or 5),
+                str(initial_login.get("serverName") or ""),
             )
         elif auto_login_profile:
             state.login_from_saved_profile(sid_override=sid_override)
         server = ThreadingHTTPServer((host, port), make_handler(state))
+        if relay_port:
+            relay = start_chat_relay(lambda: state.follower.session, port_number, relay_members)
     except Exception as exc:
+        if server is not None:
+            server.server_close()
         state.close()
         _write_startup_status(status_file, {"ok": False, "error": str(exc)})
         return 1
@@ -635,6 +1096,9 @@ def run_ui_server(
         _write_startup_status(status_file, {"ok": False, "error": str(exc)})
         return 1
     finally:
+        if relay is not None:
+            relay.shutdown()
+            relay.server_close()
         server.server_close()
         state.close()
     return 0

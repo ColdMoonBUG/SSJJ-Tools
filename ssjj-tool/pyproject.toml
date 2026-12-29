@@ -1,6 +1,6 @@
 [project]
 name = "ssjj-toolbox"
-version = "2.3.1"
+version = "2.4.1"
 description = "生死狙击桌面工具箱（企业级分层架构）"
 readme = "README.md"
 requires-python = ">=3.11"

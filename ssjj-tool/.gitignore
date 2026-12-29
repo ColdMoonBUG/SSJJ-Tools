@@ -18,6 +18,8 @@ _snapshots/
 _bundle_test/
 _extract_backup/
 _tools/
+!tools/lanzou_upload.py
+%SystemDrive%/
 static_backup/
 static_mods/
 *.exe
@@ -75,7 +77,9 @@ installer/assets/*.exe
 installer/assets/hid.dll
 captures/
 NP逆向包/
-tools/nuget/
+tools/
+!tools/lanzou_upload.py
+%SystemDrive%/nuget/
 
 # ---- 不公开：反作弊逆向 / 第三方驱动 / 内部沟通记录 ----
 protocol_client/csauth3.py
@@ -100,6 +104,8 @@ installer/work*/
 installer/spec*/
 installer/dist/
 tools/
+!tools/lanzou_upload.py
+%SystemDrive%/
 docs/diagnostics/
 installer/work*/
 installer/spec*/

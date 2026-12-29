@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -1458,6 +1459,22 @@ def quick_login_save(username, password, server_name, remember=True):
     return QL.save_profile(username, password, server_name, remember=remember)
 
 
+def observer_profile_load():
+    import quick_login as QL
+    return QL.load_observer_profile()
+
+
+def observer_profile_save(username, password, server_name, *, chat_to_game=False,
+                          relay_port=8765, members=None, accounts=None,
+                          remote_url="", remote_token=""):
+    import quick_login as QL
+    return QL.save_observer_profile(
+        username, password, server_name, chat_to_game=chat_to_game,
+        relay_port=relay_port, members=members, accounts=accounts,
+        remote_url=remote_url, remote_token=remote_token,
+    )
+
+
 def quick_login_launch(username, password, server_name, with_accel=True, emit=None):
     """首页主按钮：开启换肤，再按官方流程打开游戏。"""
     import quick_login as QL
@@ -1551,9 +1568,219 @@ def close_lobby_session() -> None:
                 pass
 
 
-def launch_local_client(*_args, **_kwargs):
-    """Compatibility shim for old callers; the independent lobby is retired."""
-    return False, "本地客户端已停用，请使用官方客户端"
+def start_chat_relay_frpc(emit=None, frpc_dir=None, popen=None, auto_start=True):
+    """启动第三方网页大厅后，复用现有 frpc-webproxy.toml 把 8765 中继端口映射到公网。"""
+    if not auto_start:
+        return True, "已跳过 FRP 映射"
+    frpc_dir = Path(frpc_dir or r"D:\code\frp_0.65.0_windows_amd64")
+    spawn = popen or subprocess.Popen
+    exe = frpc_dir / "frpc.exe"
+    cfg = frpc_dir / "frpc-webproxy.toml"
+    if not exe.is_file() or not cfg.is_file():
+        msg = "未找到 FRP 客户端或 frpc-webproxy.toml，跳过中继端口映射"
+        if emit:
+            emit("[!] " + msg)
+        return False, msg
+    if spawn is subprocess.Popen:
+        try:
+            import psutil
+            running = []
+            for p in psutil.process_iter(["name", "exe", "cmdline"]):
+                if (p.info.get("name") or "").lower() != "frpc.exe":
+                    continue
+                args = p.info.get("cmdline") or []
+                if any("frpc-webproxy.toml" in str(a).lower() for a in args):
+                    running.append(p)
+            if running:
+                msg = "frpc-webproxy.toml 已在运行，复用现有中继映射"
+                if emit:
+                    emit(msg)
+                return True, msg
+        except (ImportError, OSError, psutil.Error):
+            pass
+    if spawn is subprocess.Popen:
+        wrapped = subprocess.Popen
+    else:
+        wrapped = spawn
+    log_path = frpc_dir / "frpc-webproxy.log"
+    try:
+        with log_path.open("a", encoding="utf-8") as log:
+            wrapped(
+                [str(exe), "-c", str(cfg)],
+                cwd=str(frpc_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                creationflags=0x08000000,
+            )
+    except OSError as exc:
+        msg = "启动 frpc 中继映射失败：%s" % exc
+        if emit:
+            emit("[!] " + msg)
+        return False, msg
+    msg = "聊天中继 FRP 映射已启动（本机 8765 → zjc.rainplay.cn:25578）"
+    if emit:
+        emit(msg)
+    return True, msg
+
+
+def launch_local_client(username="", password="", server_name="", remember=True,
+                        with_skin_inject=True, emit=None, observer=None):
+    """首页双启动入口：启动第三方客户端（本地 HTTP 服务 + 纯网页大厅 + 五层无感重连战斗桥）。"""
+    import quick_login as QL
+
+    username = (username or "").strip()
+    server_name = (server_name or "").strip() or "联通二区"
+    sid = next((s for n, s in QL.SERVERS if n == server_name), 5)
+
+    prof = QL.load_profile() or {}
+    if not username and prof.get("username"):
+        username = str(prof["username"]).strip()
+    if not password and username and username == str(prof.get("username") or "").strip():
+        password = str(prof.get("password") or "")
+
+    has_creds = bool(username and password)
+    if has_creds:
+        ok_save, msg_save = QL.save_profile(username, password, server_name, remember=remember)
+        if emit:
+            emit(msg_save)
+        if not ok_save:
+            return False, msg_save
+
+    if with_skin_inject:
+        try:
+            _ok_inj, msg_inj = risk_inject_start()
+            if emit and msg_inj:
+                emit(msg_inj)
+        except Exception as exc:
+            if emit:
+                emit(f"换肤注入未启动（可继续使用第三方客户端）：{exc}")
+
+    repo_root = HERE.parent
+    if not IS_FROZEN:
+        pkg_dir = repo_root / "protocol_client"
+        if not pkg_dir.is_dir():
+            return False, f"未找到第三方客户端模块：{pkg_dir}"
+
+    cmd = ([sys.executable, "--local-client-ui"] if IS_FROZEN
+           else [sys.executable, "-m", "protocol_client.ui_server"])
+    DATA.mkdir(parents=True, exist_ok=True)
+    status_file = DATA / f"local-client-start-{uuid.uuid4().hex}.json"
+    cmd += ["--sid", str(sid), "--status-file", str(status_file)]
+    if has_creds:
+        cmd.append("--login-stdin")
+
+    # 仅关闭当前工具箱此前拉起的本地客户端实例，不影响其他进程
+    try:
+        import psutil
+        previous = []
+        for candidate in psutil.process_iter(["pid", "exe", "cmdline", "cwd"]):
+            try:
+                if candidate.pid == os.getpid():
+                    continue
+                args = candidate.info.get("cmdline") or []
+                if "--local-client-ui" in args or "protocol_client.ui_server" in args:
+                    candidate.terminate()
+                    previous.append(candidate)
+            except (psutil.Error, OSError):
+                continue
+        if previous:
+            psutil.wait_procs(previous, timeout=2)
+    except (ImportError, OSError):
+        pass
+
+    try:
+        child_env = os.environ.copy()
+        child_env["SSJJ_CHAT_RELAY_STATUS"] = str(status_file)
+        observer = observer or {}
+        obs_accounts = observer.get("accounts") if isinstance(observer.get("accounts"), list) else []
+        obs_user = str(observer.get("username") or "").strip()
+        obs_pwd = str(observer.get("password") or "")
+        if (not obs_user or not obs_pwd) and obs_accounts:
+            obs_user = str(obs_accounts[0].get("username") or "").strip()
+            obs_pwd = str(obs_accounts[0].get("password") or "")
+        obs_sid = int(observer.get("sid") or QL.SERVER_BY_NAME.get(str(observer.get("server") or ""), sid) or sid)
+        if obs_user and obs_pwd:
+            child_env["SSJJ_OBSERVER_USERNAME"] = obs_user
+            child_env["SSJJ_OBSERVER_PASSWORD"] = obs_pwd
+            child_env["SSJJ_OBSERVER_SID"] = str(obs_sid)
+            child_env["SSJJ_OBSERVER_CHAT_TO_GAME"] = "1" if observer.get("chatToGame") else "0"
+        if obs_accounts:
+            child_env["SSJJ_OBSERVER_ACCOUNTS"] = json.dumps(obs_accounts, ensure_ascii=False)
+        if observer.get("relayPort"):
+            child_env["SSJJ_CHAT_RELAY_PORT"] = str(int(observer["relayPort"]))
+        members = observer.get("members")
+        if isinstance(members, dict) and members:
+            child_env["SSJJ_CHAT_RELAY_MEMBERS"] = json.dumps(members, ensure_ascii=False)
+        remote_url = str(observer.get("remoteUrl") or "").strip()
+        remote_token = str(observer.get("remoteToken") or "").strip()
+        if remote_url:
+            child_env["SSJJ_REMOTE_RELAY_URL"] = remote_url
+        if remote_token:
+            child_env["SSJJ_REMOTE_RELAY_TOKEN"] = remote_token
+        if IS_FROZEN:
+            for key in PYI_ENV:
+                child_env.pop(key, None)
+        else:
+            extra_paths = [
+                str(repo_root),
+                str(HERE),
+                str(repo_root / "services" / "engine"),
+            ]
+            cur_pp = child_env.get("PYTHONPATH") or ""
+            merged = extra_paths + ([cur_pp] if cur_pp else [])
+            child_env["PYTHONPATH"] = os.pathsep.join(merged)
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(repo_root if not IS_FROZEN else Path(sys.executable).resolve().parent),
+            creationflags=CREATE_FLAGS,
+            env=child_env,
+            stdin=subprocess.PIPE if has_creds else subprocess.DEVNULL,
+        )
+        if has_creds and proc.stdin:
+            proc.stdin.write((json.dumps({
+                "username": username,
+                "password": password,
+                "sid": sid,
+                "serverName": server_name,
+            }, ensure_ascii=False) + "\n").encode("utf-8"))
+            proc.stdin.close()
+    except OSError as exc:
+        status_file.unlink(missing_ok=True)
+        return False, f"启动第三方客户端失败：{exc}"
+
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if status_file.is_file():
+            try:
+                result = json.loads(status_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = {}
+            finally:
+                status_file.unlink(missing_ok=True)
+            if result.get("ok"):
+                start_chat_relay_frpc(emit=emit, auto_start=bool(observer and observer.get("relayPort")))
+                url = result.get("url") or ""
+                if has_creds:
+                    msg = f"第三方客户端已登录 {server_name}（{url} · PID={proc.pid}）"
+                else:
+                    msg = f"第三方客户端已启动（{url} · PID={proc.pid}），请在网页大厅内登录账号"
+                if emit:
+                    emit(msg)
+                return True, msg
+            return False, f"第三方客户端登录失败：{result.get('error') or '未知错误'}"
+        if proc.poll() is not None:
+            status_file.unlink(missing_ok=True)
+            return False, f"第三方客户端启动失败（退出码 {proc.returncode}），请查看诊断日志"
+        time.sleep(0.2)
+
+    status_file.unlink(missing_ok=True)
+    proc.terminate()
+    msg = "第三方客户端登录超时，请检查官服连接后重试"
+    if emit:
+        emit(msg)
+    return False, msg
 
 # ---------------------------------------------------------------- 武器皮肤与建模替换
 def skin_catalog(force=False):
@@ -1863,7 +2090,7 @@ def update_open_url(info=None):
 
 
 def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
-                    cancel_event=None, status_cb=None, expected_sha256=""):
+                    cancel_event=None, status_cb=None, expected_sha256="", source=""):
     import updater as U
     return U.download_update(
         download_url, asset_name,
@@ -1872,6 +2099,7 @@ def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
         cancel_event=cancel_event,
         status_cb=status_cb,
         expected_sha256=expected_sha256,
+        source=source,
     )
 
 

@@ -36,7 +36,6 @@ ABNORMAL_LOCAL_FILES = (
     "drop_delay_ms.txt",
     "drop_rejoin.txt",
     "rejoin_only.txt",
-    "local_client_protocol.log",
     "gg_activity.log",
     "npgg_timeline.log",
     "System.Configuration.Install.dll",
@@ -79,13 +78,40 @@ def kill_other_toolbox_processes(emit=None, exclude_pids=None) -> list[dict]:
         excludes.update(int(p) for p in exclude_pids if p)
 
     killed: list[dict] = []
+    # 优先使用 psutil 直接枚举进程（毫秒级，避免每次启动拉起 PowerShell/CIM 阻塞 1-3 秒）
+    try:
+        import psutil
+        for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                pid = int(proc.info.get("pid") or 0)
+                if pid <= 0 or pid in excludes:
+                    continue
+                name = str(proc.info.get("name") or "")
+                cmdline = " ".join(str(a) for a in (proc.info.get("cmdline") or []))
+                if "--local-client-ui" in cmdline:
+                    continue
+                name_hit = name.startswith(("生死狙击工具箱", "生死工具箱", "SSJJ-Toolbox"))
+                cmd_hit = any(k in cmdline for k in ("ssjj_toolbox.py", "--accel-daemon", "--risk-inject"))
+                if not (name_hit or cmd_hit):
+                    continue
+                proc.kill()
+                item = {"pid": pid, "name": name, "path": str(proc.info.get("exe") or "")}
+                killed.append(item)
+                if emit:
+                    emit("[*] 已终止旧实例: %s (PID %d)" % (item["name"], item["pid"]))
+            except (psutil.Error, OSError):
+                continue
+        return killed
+    except Exception:
+        pass
+
     ps = (
         "$ex = @(" + ",".join(str(p) for p in sorted(excludes)) + ");"
         "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {"
         "  ($ex -notcontains [int]$_.ProcessId) -and ("
         "    $_.Name -match '^(生死狙击工具箱|生死工具箱|SSJJ-Toolbox)' -or "
         "    ($_.CommandLine -and $_.CommandLine -match 'ssjj_toolbox\\.py|--accel-daemon|--risk-inject')"
-        "  )"
+        "  ) -and (-not $_.CommandLine -or $_.CommandLine -notmatch '--local-client-ui')"
         "} | ForEach-Object {"
         "  $p = if ($_.ExecutablePath) { $_.ExecutablePath } else { '' };"
         "  try {"

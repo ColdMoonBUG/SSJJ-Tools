@@ -30,6 +30,16 @@ WEAPON_QUALITY: dict[int, tuple[str, str, str]] = {
 }
 OTHER_QUALITY = ("其它品质", "standard", "rmb_layer.png")
 
+# 个人仓库展示排序：传说 → 彩金(黄金NEW) → 英雄 → 黄金 → 卓越 → 普通/其它
+QUALITY_SORT_RANK: dict[str, int] = {
+    "传说品质": 0,
+    "黄金（NEW）": 1,
+    "英雄品质": 2,
+    "黄金品质": 3,
+    "卓越品质": 4,
+    "其它品质": 5,
+}
+
 ASSET_ROOTS = (
     Path(__file__).parent / "assets" / "official_lobby",
     Path(r"D:\code\sjsf\lobby-launcher\swf-rebuild\dist\SSJJ-Flash-Lobby\data\previews\official_lobby"),
@@ -451,6 +461,7 @@ class OfficialCatalog:
             "ruleText": rule_text,
             "ownerId": int(row.get("createCharacterId") or 0),
             "ownerName": str(row.get("createCharName") or ""),
+            "ownerVipLv": int(row.get("createCharVipLv") or 0),
         }
 
     def hydrate_user_state(self, user_info: dict[str, Any], server_name: str = "") -> dict[str, Any]:
@@ -526,6 +537,15 @@ class OfficialCatalog:
             }
             warehouse.append(item_obj)
             storage_by_id[storage_id] = item_obj
+
+        # 武器按 传说 → 彩金(黄金NEW) → 英雄 → 黄金 → 卓越 → 其它品质 排序；同品质按 tid 从大到小（发布时间由新到旧）
+        warehouse.sort(
+            key=lambda it: (
+                0 if it["category"] == "weapons" else 1,
+                QUALITY_SORT_RANK.get(it.get("quality") or "", 5) if it["category"] == "weapons" else 0,
+                -_to_int(it.get("tid")),
+            )
+        )
 
         raw_bags = user_info.get("bagArray")
         if not isinstance(raw_bags, list):

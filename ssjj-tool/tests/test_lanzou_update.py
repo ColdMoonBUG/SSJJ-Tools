@@ -24,7 +24,7 @@ class LanzouUpdateTest(unittest.TestCase):
             files = lanzou_update.list_folder()
         self.assertEqual([file["name"] for file in files], ["SSJJ-Toolbox-1.2.7.exe"])
         self.assertEqual(files[0]["url"], "https://lyhc.lanzouc.com/abc")
-        self.assertEqual(read.call_args_list[1].args[2]["pwd"], "75ne")
+        self.assertEqual(read.call_args_list[1].args[2]["pwd"], "")
 
     def test_file_page_resolves_direct_link_on_demand(self):
         page = '<iframe src="/fn?abc"></iframe>'
@@ -63,6 +63,48 @@ class LanzouUpdateTest(unittest.TestCase):
              patch.object(lanzou_update, "resolve_file_url", side_effect=lanzou_update.LanzouError("offline")):
             url, _message = updater.update_open_url(old)
         self.assertEqual(url, fresh["file_share_url"])
+
+    def test_check_update_prefers_lanzou_and_falls_back_to_github(self):
+        lz_ok = {"ok": True, "source": "lanzou", "latest": "2.5.0"}
+        gh_ok = {"ok": True, "source": "api", "latest": "2.4.0"}
+        with patch.object(updater, "check_update_lanzou", return_value=lz_ok) as lz, \
+             patch.object(updater, "check_update_github", return_value=gh_ok) as gh:
+            res = updater.check_update()
+        self.assertEqual(res["source"], "lanzou")
+        lz.assert_called_once()
+        gh.assert_not_called()
+
+        lz_fail = {"ok": False, "source": "lanzou", "error": "timeout"}
+        with patch.object(updater, "check_update_lanzou", return_value=lz_fail), \
+             patch.object(updater, "check_update_github", return_value=gh_ok) as gh:
+            res = updater.check_update()
+        self.assertEqual(res["source"], "api")
+        gh.assert_called_once()
+
+    def test_download_update_lanzou_resolves_direct_url_and_skips_exact_size(self):
+        import tempfile
+
+        def fake_curl(url, tmp_path, mirror_name, **kwargs):
+            self.assertEqual(url, "https://dl.lanrar.com/file/direct-token")
+            self.assertEqual(kwargs.get("referer"), "https://lyhc.lanzouc.com/new")
+            self.assertEqual(mirror_name, "蓝奏云高速直链")
+            tmp_path.write_bytes(b"MZ" + b"\x00" * (1024 * 1024 + 16))
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(updater, "_writable_target_dir", return_value=Path(td)), \
+             patch.object(lanzou_update, "resolve_file_url", return_value="https://dl.lanrar.com/file/direct-token") as resolve, \
+             patch.object(updater, "_download_via_curl", side_effect=fake_curl), \
+             patch.object(updater, "probe_mirrors") as probe:
+            ok, msg, saved, _script = updater.download_update(
+                "https://lyhc.lanzouc.com/new",
+                "SSJJ-Toolbox-2.5.0.exe",
+                expected_size=60 * 1024 * 1024,  # 蓝奏云人类可读大小不精确，不应拦截
+                source="lanzou",
+            )
+            self.assertTrue(ok, msg)
+            self.assertTrue(Path(saved).is_file())
+            resolve.assert_called_once_with("https://lyhc.lanzouc.com/new")
+            probe.assert_not_called()
 
 
 if __name__ == "__main__":

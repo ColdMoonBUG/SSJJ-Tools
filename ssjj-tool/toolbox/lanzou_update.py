@@ -9,13 +9,16 @@ import gzip
 import http.cookiejar
 import json
 import re
+import time
 import urllib.parse
 import urllib.error
 import urllib.request
 
 
-FOLDER_URL = "https://lyhc.lanzouc.com/b0umplw4f"
-FOLDER_PASSWORD = "75ne"
+FOLDER_URL = "https://lyhc.lanzouc.com/s/ssjjtool"
+FOLDER_PASSWORD = ""
+INSTALLER_FOLDER_URL = "https://lyhc.lanzouc.com/s/ssjjtoolinstall"
+INSTALLER_FOLDER_PASSWORD = ""
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
               "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
@@ -37,19 +40,39 @@ def _opener():
 
 
 def _read(opener, url, data=None, referer="", timeout=15):
-    headers = {"User-Agent": USER_AGENT,
-               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    base_headers = {"User-Agent": USER_AGENT,
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                    "Accept-Encoding": "gzip, identity"}
     if referer:
-        headers["Referer"] = referer
+        base_headers["Referer"] = referer
+    body_bytes = None
     if data is not None:
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
-        data = urllib.parse.urlencode(data).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            return response.read(1_000_000).decode("utf-8", "replace")
-    except Exception as exc:
-        raise LanzouError("无法连接蓝奏云：%s" % exc) from exc
+        base_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        body_bytes = urllib.parse.urlencode(data).encode("utf-8")
+    acw_cookie = ""
+    text = ""
+    for _ in range(3):
+        headers = dict(base_headers)
+        if acw_cookie:
+            headers["Cookie"] = "acw_sc__v2=" + acw_cookie
+        request = urllib.request.Request(url, data=body_bytes, headers=headers)
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                raw = response.read(1_000_000)
+                if raw[:2] == b"\x1f\x8b" or "gzip" in (response.headers.get("Content-Encoding") or "").lower():
+                    try:
+                        raw = gzip.decompress(raw)
+                    except OSError:
+                        pass
+                text = raw.decode("utf-8", "replace")
+        except Exception as exc:
+            raise LanzouError("无法连接蓝奏云：%s" % exc) from exc
+        cookie = _acw_cookie(text)
+        if cookie and cookie != acw_cookie and len(text) < 20000:
+            acw_cookie = cookie
+            continue
+        return text
+    return text
 
 
 def _same_host_url(base, path):
@@ -60,7 +83,7 @@ def _same_host_url(base, path):
     return url
 
 
-def _folder_fields(page):
+def _folder_fields(page, password=None):
     fid = _required(r"filemoreajax\.php\?file=(\d+)", page, "文件夹编号")
     t_var = _required(r"'t'\s*:\s*(\w+)", page, "文件夹令牌")
     k_var = _required(r"'k'\s*:\s*(\w+)", page, "文件夹校验码")
@@ -69,24 +92,26 @@ def _folder_fields(page):
     uid = _required(r"'uid'\s*:\s*'?(\d+)'?", page, "用户编号")
     puid = re.search(r"'puid'\s*:\s*'([^']*)'", page)
     lx = re.search(r"'lx'\s*:\s*(\d+)", page)
+    pwd = FOLDER_PASSWORD if password is None else str(password)
     fields = {"lx": lx.group(1) if lx else "2", "fid": fid, "uid": uid,
               "pg": "1", "rep": "0", "t": t, "k": k, "up": "1", "ls": "1",
-              "pwd": FOLDER_PASSWORD}
+              "pwd": pwd}
     if puid:
         fields["puid"] = puid.group(1)
     return fid, fields
 
 
-def list_folder(timeout=15):
-    """Return file entries (newest page first) from the configured share folder."""
+def list_folder(timeout=15, folder_url=None, password=None):
+    """Return file entries (newest page first) from a share folder."""
+    base_url = str(folder_url or FOLDER_URL)
     opener = _opener()
-    page = _read(opener, FOLDER_URL, timeout=timeout)
-    fid, fields = _folder_fields(page)
-    endpoint = _same_host_url(FOLDER_URL, "/filemoreajax.php?file=" + fid)
+    page = _read(opener, base_url, timeout=timeout)
+    fid, fields = _folder_fields(page, password=password)
+    endpoint = _same_host_url(base_url, "/filemoreajax.php?file=" + fid)
     files = []
     for page_number in range(1, 11):
         fields["pg"] = str(page_number)
-        raw = _read(opener, endpoint, fields, FOLDER_URL, timeout)
+        raw = _read(opener, endpoint, fields, base_url, timeout)
         try:
             result = json.loads(raw)
         except ValueError as exc:
@@ -102,11 +127,17 @@ def list_folder(timeout=15):
             ident = str(item.get("id") or item.get("id_") or "")
             name = html.unescape(re.sub(r"<[^>]+>", "", str(item.get("name_all") or item.get("name") or ""))).strip()
             if ident and name:
-                files.append({"name": name, "url": _same_host_url(FOLDER_URL, "/" + ident.lstrip("/")),
+                files.append({"name": name, "url": _same_host_url(base_url, "/" + ident.lstrip("/")),
                               "size": str(item.get("size") or ""), "time": str(item.get("time") or "")})
         if len(entries) < 50:
             break
     return files
+
+
+def list_installer_folder(timeout=15):
+    """Return file entries from the dedicated installer share folder."""
+    return list_folder(timeout=timeout, folder_url=INSTALLER_FOLDER_URL,
+                       password=INSTALLER_FOLDER_PASSWORD)
 
 
 def resolve_file_url(share_url, timeout=15):
@@ -158,13 +189,45 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _solve_confirm_page(opener, page_url, html_text, acw_cookie, timeout):
+    """Handle Lanzou's 'down_r(el)' ajax.php confirmation page (requires ~2s wait + XHR header)."""
+    fm = re.search(r"'file'\s*:\s*'([^']+)'", html_text)
+    sm = re.search(r"'sign'\s*:\s*'([^']+)'", html_text)
+    if not fm or not sm or "ajax.php" not in html_text:
+        return ""
+    time.sleep(2.2)
+    ajax_url = urllib.parse.urljoin(page_url, "ajax.php")
+    data = urllib.parse.urlencode({"file": fm.group(1), "el": "2", "sign": sm.group(1)}).encode("utf-8")
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Referer": page_url,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept-Encoding": "gzip, identity",
+    }
+    if acw_cookie:
+        headers["Cookie"] = "acw_sc__v2=" + acw_cookie
+    try:
+        response = opener.open(urllib.request.Request(ajax_url, data=data, headers=headers), timeout=timeout)
+        with response:
+            raw = response.read(16000)
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            res = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return ""
+    target = str(res.get("url") or "")
+    parsed = urllib.parse.urlsplit(target)
+    return target if (str(res.get("zt")) == "1" and parsed.scheme == "https" and parsed.hostname) else ""
+
+
 def _final_redirect(direct, referer, timeout):
-    """Follow only the first redirect; never download the executable here."""
+    """Follow redirects and solve acw_sc__v2 / ajax.php confirm page without downloading the EXE."""
     opener = urllib.request.build_opener(_NoRedirect())
     cookie = ""
     for _ in range(3):
         headers = {"User-Agent": USER_AGENT, "Referer": referer,
-                   "Accept-Encoding": "identity"}
+                   "Accept-Encoding": "gzip, identity"}
         if cookie:
             headers["Cookie"] = "acw_sc__v2=" + cookie
         request = urllib.request.Request(direct, headers=headers)
@@ -181,13 +244,19 @@ def _final_redirect(direct, referer, timeout):
                 return target if parsed.scheme == "https" and parsed.hostname else ""
             if "text/html" not in response.headers.get("Content-Type", ""):
                 return direct
-            body = response.read(10000)
+            body = response.read(16000)
             if body[:2] == b"\x1f\x8b":
                 try:
                     body = gzip.decompress(body)
                 except OSError:
                     return ""
-            cookie = _acw_cookie(body.decode("utf-8", "replace"))
-            if not cookie:
-                return ""
+            html_text = body.decode("utf-8", "replace")
+            new_cookie = _acw_cookie(html_text)
+            if new_cookie:
+                cookie = new_cookie
+                continue
+            confirmed = _solve_confirm_page(opener, direct, html_text, cookie, timeout)
+            if confirmed:
+                return confirmed
+            return ""
     return ""

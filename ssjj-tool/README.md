@@ -1,8 +1,8 @@
-# 生死狙击工具箱（SSJJ Toolbox v2.3.1）
+# 生死狙击工具箱（SSJJ Toolbox v2.4.1）
 
 面向《生死狙击》（4399 / Wooduan 微端）的**企业级分层架构桌面工具箱**，采用左侧 4 大业务域分组导航栏、顶部实时健康状态栏、亮/暗双主题语义设计系统与统一模块化注册表。
 
-> **当前版本**：`v2.3.1`（提供**图形安装程序**与**单文件绿色便携版**双发行包，见 [Releases](https://github.com/ColdMoonBUG/SSJJ-Tools/releases/latest)）。所有 Python/Qt 运行时、最新 `s994` 武器皮肤库（1,283 武器 / 477 皮肤 / 377 官方染色色卡）、514 桥接资产及 `v2.3.1` 代理载荷基线均已自包含内嵌。
+> **当前版本**：`v2.4.1`（提供**图形安装程序**与**单文件绿色便携版**双发行包，见 [Releases](https://github.com/ColdMoonBUG/SSJJ-Tools/releases/latest) 及蓝奏云 [本体目录](https://lyhc.lanzouc.com/s/ssjjtool) / [安装器目录](https://lyhc.lanzouc.com/s/ssjjtoolinstall)）。所有 Python/Qt 运行时、最新 `s994` 武器皮肤库（1,283 武器 / 477 皮肤 / 377 官方染色色卡）、514 桥接资产及代理载荷基线均已自包含内嵌。
 
 ---
 

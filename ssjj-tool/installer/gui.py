@@ -234,7 +234,6 @@ class InstallerApp(tk.Tk):
 
         target.mkdir(parents=True, exist_ok=True)
         dst = target / S.TOOLBOX_EXE
-        time.sleep(0.8)
         if not S.replace_file(src, dst, emit=self._emit):
             self._emit("[!] 主程序写入失败，安装中止")
             return

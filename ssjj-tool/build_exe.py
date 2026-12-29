@@ -114,6 +114,11 @@ def main(argv=None):
         "--add-data", "%s;." % (ROOT / "weapon_catalog.json"),
         # 保留 bundle_index.json 供旧静态记录还原与皮肤目录兜底
         "--add-data", "%s;toolbox\\data" % (ENTRY.parent / "data"),
+        # "--local-client-ui" 第三方本地网页大厅随包资源与协议目录表
+        "--add-data", "%s;protocol_client\\web" % (ROOT / "protocol_client" / "web"),
+        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "official_names.json"),
+        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "weapon_slots.json"),
+        "--add-data", "%s;protocol_client" % (ROOT / "protocol_client" / "weapon_speciality.json"),
         # ---- 冒险模式（514 桥）随包资产：aressoul.dll + rpc_catalog.json + item_names.json.gz
         "--add-data", "%s;assets\\bridge" % _bridge_assets_dir(),
         # ---- 按键宏原生 DLL + 游戏内输入桥（可选随包，整目录带上）
@@ -144,7 +149,7 @@ def main(argv=None):
     # backend 里风险模式是 importlib.import_module("risk." + name) 动态导入的，
     # PyInstaller 静态分析看不到，必须在命令行里逐个点名，否则打包版点「风险」页
     # 直接 ModuleNotFoundError。
-    for mod in ("cleanup", "quick_login", "skin_swap", "skin_pack", "custom_mods", "spray_mod", "kill_icon_mod", "role_mod", "bg_mod", "chat_mute", "visual_cleanse", "crosshair_mod", "macro_engine", "oneclick",
+    for mod in ("cleanup", "room_crack", "quick_login", "skin_swap", "skin_pack", "custom_mods", "spray_mod", "kill_icon_mod", "role_mod", "bg_mod", "chat_mute", "visual_cleanse", "crosshair_mod", "macro_engine", "oneclick",
                 "updater", "cache_location", "diagnostics", "cdn_assets", "ui.diagnostic_export",
                 "ui.pages.dashboard", "ui.pages.adventure", "ui.pages.skins", "ui.pages.streamer",
                 "ui.pages.fps", "ui.pages.accel", "ui.pages.crack", "ui.pages.aim", "ui.pages.macro", "ui.pages.backgrounds",
@@ -157,6 +162,10 @@ def main(argv=None):
                 "features", "features.registry", "features.adventure",
                 "protocol_client.mp_bridge", "protocol_client.skin_aliases",
                 "protocol_client.name_index", "protocol_client.amf3",
+                "protocol_client.battle_bridge", "protocol_client.catalog",
+                "protocol_client.codec", "protocol_client.lobby_probe",
+                "protocol_client.login_probe", "protocol_client.seamless_proxy",
+                "protocol_client.session", "protocol_client.ui_server",
                 "protocol_client.skin_source", "protocol_client.skin_sync",
                 "protocol_client.weapon_models", "protocol_client.weapon_assets",
                 "risk", "risk.config", "risk.paths", "risk.swfpatch", "risk.airdesc", "risk.lobby_streamer", "risk.microclient_streamer",
@@ -179,9 +188,51 @@ def main(argv=None):
     cmd += [
         str(ENTRY),
     ]
-    print("[*] %s" % " ".join('"%s"' % c if " " in c else c for c in cmd))
+    # 先生成 .spec，再过滤掉实测无用的 ~49 MB 二进制（opengl32sw / Qt6Quick / Qt6Qml / Qt6Pdf / Qt6OpenGL / PIL._avif / astc .iobj）
+    # makespec 不接受 --distpath / --workpath，需剔除后再传
+    _ms_args = []
+    _it = iter(cmd[cmd.index("--onefile"):])
+    for _tok in _it:
+        if _tok in ("--distpath", "--workpath"):
+            next(_it, None)
+            continue
+        _ms_args.append(_tok)
+    makespec_cmd = [
+        sys.executable, "-m", "PyInstaller.utils.cliutils.makespec",
+        *_ms_args,
+    ]
     t0 = time.time()
-    rc = subprocess.call(cmd, cwd=str(ROOT), env=build_env)
+    rc_spec = subprocess.call(makespec_cmd, cwd=str(ROOT), env=build_env)
+    spec_path = VERSION_DIR / "spec" / (name + ".spec")
+    if rc_spec != 0 or not spec_path.is_file():
+        print("[!] 生成 spec 失败，回退直接构建")
+        print("[*] %s" % " ".join('"%s"' % c if " " in c else c for c in cmd))
+        rc = subprocess.call(cmd, cwd=str(ROOT), env=build_env)
+    else:
+        spec_txt = spec_path.read_text(encoding="utf-8")
+        filter_snippet = (
+            "\n# ---- 自动剔除实测无用的大体积二进制（节省 ~49 MB 解压体积） ----\n"
+            "_DROP_SUBSTRS = (\n"
+            "    'opengl32sw.dll', 'qt6quick.dll', 'qt6qml.dll', 'qt6pdf.dll',\n"
+            "    'qt6opengl.dll', '_avif', '.iobj', 'qt6qmlmodels.dll', 'qt6qmlmeta.dll',\n"
+            "    'qt6qmlworkerscript.dll',\n"
+            ")\n"
+            "a.binaries = [b for b in a.binaries if not any(k in (b[0] + '|' + b[1]).lower() for k in _DROP_SUBSTRS)]\n"
+            "a.datas = [d for d in a.datas if not any(k in (d[0] + '|' + d[1]).lower() for k in _DROP_SUBSTRS)]\n"
+            "\n"
+        )
+        if "pyz = PYZ(" in spec_txt:
+            spec_txt = spec_txt.replace("pyz = PYZ(", filter_snippet + "pyz = PYZ(", 1)
+            spec_path.write_text(spec_txt, encoding="utf-8")
+        build_cmd = [
+            sys.executable, "-m", "PyInstaller",
+            "--noconfirm", "--clean",
+            "--distpath", str(dist),
+            "--workpath", str(VERSION_DIR / "work"),
+            str(spec_path),
+        ]
+        print("[*] %s" % " ".join('"%s"' % c if " " in c else c for c in build_cmd))
+        rc = subprocess.call(build_cmd, cwd=str(ROOT), env=build_env)
     if rc != 0:
         print("[!] PyInstaller 失败，退出码 %d" % rc)
         return rc

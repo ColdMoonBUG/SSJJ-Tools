@@ -23,6 +23,7 @@ const ui = {
   rooms: [],
   roomsLoading: false,
   roomPollTimer: null,
+  chatPollTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -134,8 +135,11 @@ function showModal(html, bindFn) {
   if (bindFn) bindFn(root);
 }
 function closeModal() {
-  $("modal-root").classList.add("hidden");
-  $("modal-root").innerHTML = "";
+  const root = $("modal-root");
+  if (root.dataset.statusTimer) clearInterval(Number(root.dataset.statusTimer));
+  root.dataset.statusTimer = "";
+  root.classList.add("hidden");
+  root.innerHTML = "";
 }
 
 /* ==================== 左侧 276px 原版人物与 5 背包常驻栏 ==================== */
@@ -419,6 +423,12 @@ function renderRoomBrowser(root) {
       || (r.raceName || "").toLowerCase().includes(kw)
       || String(r.roomDisplayId).includes(kw);
   });
+  if (ui.roomIdSort === "asc") {
+    filtered.sort((a, b) => Number(a.roomDisplayId || 0) - Number(b.roomDisplayId || 0));
+  } else if (ui.roomIdSort === "desc") {
+    filtered.sort((a, b) => Number(b.roomDisplayId || 0) - Number(a.roomDisplayId || 0));
+  }
+  const sortArrow = ui.roomIdSort === "asc" ? " ▲" : (ui.roomIdSort === "desc" ? " ▼" : " ⇅");
 
   root.innerHTML = `
     <div class="room-toolbar">
@@ -454,7 +464,7 @@ function renderRoomBrowser(root) {
       <table class="ssjj-table">
         <thead>
           <tr>
-            <th style="width:44px;">房号</th>
+            <th style="width:58px;cursor:pointer;user-select:none;" id="rm-sort-id" title="点击按房号从小到大/从大到小排序">房号${sortArrow}</th>
             <th>房间名称</th>
             <th style="width:94px;">地图</th>
             <th style="width:92px;">模式 / 规则</th>
@@ -469,8 +479,14 @@ function renderRoomBrowser(root) {
             const obsHtml = r.observerLimit > 0
               ? `<span class="obs-pill" title="支持 ${r.observerLimit} 个观战位">👁${r.observerNumber}/${r.observerLimit}</span>`
               : "";
+            const ownerTip = [
+              `房号: ${String(r.roomDisplayId).padStart(3, "0")} (${r.roomName})`,
+              `房主: ${r.ownerName || "未知"}${r.ownerId ? ` (ID:${r.ownerId})` : ""}${r.ownerVipLv ? ` · VIP${r.ownerVipLv}` : ""}`,
+              `模式: ${r.raceName}${r.ruleText ? ` (${r.ruleText})` : ""}`,
+              `地图: ${r.mapName}`,
+            ].join("\n");
             return `
-              <tr data-dbl-join="${r.roomId}" data-enc="${r.isEncrypt ? 1 : 0}">
+              <tr data-dbl-join="${r.roomId}" data-enc="${r.isEncrypt ? 1 : 0}" title="${esc(ownerTip)}">
                 <td class="mono" style="color:#9db0c7;">${String(r.roomDisplayId).padStart(3, "0")}</td>
                 <td>
                   ${r.isEncrypt ? `<span title="密码房">🔒 </span>` : ""}
@@ -532,6 +548,10 @@ function renderRoomBrowser(root) {
     refreshSearchResults(root, renderRoomBrowser, ".ssjj-table-wrap");
   };
   root.querySelector("#rm-refresh").onclick = () => loadRooms();
+  root.querySelector("#rm-sort-id")?.addEventListener("click", () => {
+    ui.roomIdSort = ui.roomIdSort === "asc" ? "desc" : (ui.roomIdSort === "desc" ? "" : "asc");
+    renderCenterStage();
+  });
   root.querySelector("#rm-quick-join").onclick = () => {
     const open = filtered.find((r) => !r.isEncrypt && r.battleNumber < r.gameLimitNumber && r.isJoin);
     if (!open) return toast("当前列表没有可直接加入的空余无密码房间", true);
@@ -744,6 +764,9 @@ function renderWarehouse1to1(root) {
     }
 
     const eq = Array.isArray(it.equippedBags) && it.equippedBags.includes(ui.activeBagIndex);
+    const eqBagsText = (Array.isArray(it.equippedBags) && it.equippedBags.length)
+      ? `已装备在背包 ${it.equippedBags.map((i) => i + 1).join("、")}`
+      : "";
     const bgStyle = it.bgUrl ? `background: url('${esc(it.bgUrl)}') center/cover no-repeat;` : "";
     return `
       <div class="ssjj-weapon-card rarity-${esc(it.rarity || "standard")} ${eq ? "is-equipped" : ""}" style="${bgStyle}">
@@ -755,6 +778,7 @@ function renderWarehouse1to1(root) {
           ${it.image
             ? `<img src="${esc(it.image)}" alt="${esc(it.name)}" loading="lazy" style="max-width:90%;max-height:58px;object-fit:contain;filter:drop-shadow(0 3px 6px rgba(0,0,0,0.78));" />`
             : `<span style="color:#9db0c7;font-size:11px;">#${it.tid}</span>`}
+          ${eqBagsText ? `<span style="position:absolute;bottom:2px;left:4px;font-size:9.5px;padding:1px 4px;border-radius:3px;background:rgba(16,42,67,0.88);border:1px solid #57c8ff;color:#7dd3fc;">${esc(eqBagsText)}</span>` : ""}
         </div>
         <div class="card-bottom-row">
           <span style="font-size:10.5px;color:#ffe596;text-shadow:0 1px 2px #000;">
@@ -941,19 +965,20 @@ function renderProfileView(root) {
 function renderLoginView(root) {
   const st = ui.state || {};
   const servers = st.servers || [];
+  const needCap = Boolean(ui.loginCaptchaSession || (st.lastError || "").includes("验证码"));
   root.innerHTML = `
     <div style="flex:1;display:grid;place-items:center;">
-      <div style="width:450px;background:#141e2d;border:1.5px solid #4c6687;padding:18px 20px;box-shadow:0 16px 44px rgba(0,0,0,0.7);">
+      <div style="width:460px;background:#141e2d;border:1.5px solid #4c6687;padding:18px 20px;box-shadow:0 16px 44px rgba(0,0,0,0.7);border-radius:10px;">
         <div style="font-size:15px;font-weight:900;color:#ffe26b;margin-bottom:4px;">
           4399 生死狙击 · 官服协议直连登录
         </div>
         <div style="color:#9db0c7;font-size:11.5px;margin-bottom:14px;line-height:1.5;">
-          实时读取官服个人仓库、5套背包、25个频道与全部8v8房间；开始战斗自动拉起本机对应大区官方 Unity 战斗端进入对局。
+          实时读取官服个人仓库、5套背包、25个频道与全部8v8房间；开始战斗自动拉起本机对应大区官方 Unity 战斗端进入对局（登录后自动持久化会话 Cookie 免重复验证）。
         </div>
 
         <div class="form-row">
           <span>4399 账号</span>
-          <input class="ssjj-input" id="lg-user" value="${esc(st.savedUsername || "")}" placeholder="输入 4399 账号" />
+          <input class="ssjj-input" id="lg-user" value="${esc(ui.pendingUser || st.savedUsername || "")}" placeholder="输入 4399 账号" />
         </div>
         <div class="form-row">
           <span>登录密码</span>
@@ -966,6 +991,15 @@ function renderLoginView(root) {
               <option value="${s.sid}" ${s.name === st.savedServer ? "selected" : ""}>${esc(s.name)} (sid=${s.sid})</option>
             `).join("")}
           </select>
+        </div>
+
+        <div id="lg-cap-row" class="form-row" style="${needCap ? "" : "display:none;"}">
+          <span>图形验证码</span>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input class="ssjj-input" id="lg-cap" placeholder="输入右侧4位验证码" style="flex:1;" autocomplete="off" />
+            <img id="lg-cap-img" src="${esc(ui.loginCaptchaImg || "")}" alt="验证码" title="点击刷新验证码"
+              style="height:28px;min-width:78px;border:1px solid #3c5473;border-radius:4px;cursor:pointer;background:#fff;" />
+          </div>
         </div>
 
         <div style="display:flex;gap:8px;margin-top:14px;">
@@ -985,25 +1019,54 @@ function renderLoginView(root) {
     </div>
   `;
 
+  const loadCaptcha = async () => {
+    const u = root.querySelector("#lg-user").value.trim();
+    try {
+      const cap = await api(`/api/login/captcha?username=${encodeURIComponent(u)}`);
+      ui.loginCaptchaSession = cap.sessionId || "";
+      ui.loginCaptchaImg = cap.imageDataUrl || "";
+      const row = root.querySelector("#lg-cap-row");
+      const img = root.querySelector("#lg-cap-img");
+      if (row) row.style.display = "";
+      if (img && ui.loginCaptchaImg) img.src = ui.loginCaptchaImg;
+    } catch (_) {}
+  };
+  if (needCap && !ui.loginCaptchaImg) loadCaptcha();
+  root.querySelector("#lg-cap-img")?.addEventListener("click", loadCaptcha);
+
   root.querySelector("#lg-submit").onclick = async () => {
     const username = root.querySelector("#lg-user").value.trim();
     const password = root.querySelector("#lg-pass").value;
     const sid = Number(root.querySelector("#lg-sid").value || 5);
+    const captchaCode = (root.querySelector("#lg-cap")?.value || "").trim();
     const serverName = root.querySelector("#lg-sid").selectedOptions[0]?.textContent?.split(" (")[0] || "";
     const msg = root.querySelector("#lg-msg");
+    ui.pendingUser = username;
     msg.style.color = "#57c8ff";
     msg.textContent = `正在握手 4399 官服 (${serverName})…`;
     try {
       const res = await api("/api/login", {
         method: "POST",
-        body: JSON.stringify({ username, password, sid, serverName }),
+        body: JSON.stringify({
+          username,
+          password,
+          sid,
+          serverName,
+          captchaCode,
+          captchaSession: ui.loginCaptchaSession || "",
+        }),
       });
+      ui.loginCaptchaSession = "";
+      ui.loginCaptchaImg = "";
       ui.tab = "hall";
       applyState(res.state);
       toast(`已连接 ${serverName}`);
     } catch (e) {
       msg.style.color = "#f87171";
       msg.textContent = e.message;
+      if (String(e.message || "").includes("验证码")) {
+        await loadCaptcha();
+      }
     }
   };
 
@@ -1013,12 +1076,17 @@ function renderLoginView(root) {
     msg.textContent = "正在读取工具箱 DPAPI 账号并直连官服…";
     try {
       const res = await api("/api/login", { method: "POST", body: JSON.stringify({ useSaved: true }) });
+      ui.loginCaptchaSession = "";
+      ui.loginCaptchaImg = "";
       ui.tab = "hall";
       applyState(res.state);
       toast("一键直连官服成功");
     } catch (e) {
       msg.style.color = "#f87171";
       msg.textContent = e.message;
+      if (String(e.message || "").includes("验证码")) {
+        await loadCaptcha();
+      }
     }
   };
 
@@ -1217,14 +1285,112 @@ async function loadRooms() {
 }
 
 async function joinRoom(roomId, isEncrypted) {
-  let password = "";
   if (isEncrypted) {
-    password = window.prompt("该房间设有密码，请输入：", "") ?? "";
+    const r = ui.rooms.find((x) => Number(x.roomId) === Number(roomId)) || {};
+    showModal(`
+      <div class="modal-title">
+        <span>🔒 加入密码房 #${String(r.roomDisplayId || "").padStart(3, "0")} ${esc(r.roomName || "")}</span>
+        <button type="button" class="card-mini-btn" id="pw-close">关闭</button>
+      </div>
+      <div class="form-row">
+        <span>房间密码</span>
+        <input class="ssjj-input" id="pw-input" placeholder="输入密码后直接加入" autocomplete="off" />
+      </div>
+      <div class="form-row">
+        <span>爆破范围</span>
+        <select class="ssjj-select" id="pw-mode">
+          <option value="common">常用弱口令（最快）</option>
+          <option value="short">常用 + 1~5 位纯数字</option>
+          <option value="all">全部（常用 → 1~5 位 → 6 位）</option>
+        </select>
+      </div>
+      <div id="pw-status" class="mono" style="font-size:11.5px;color:#9db2cc;min-height:18px;margin-bottom:8px;">
+        可直接输入密码进入，或点击「一键爆破并进房」自动尝试。
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="ssjj-btn-steel" id="pw-stop" style="display:none;">停止爆破</button>
+        <button type="button" class="ssjj-btn-blue" id="pw-crack">一键爆破并进房</button>
+        <button type="button" class="btn-recharge" id="pw-go">输入密码加入</button>
+      </div>
+    `, (modal) => {
+      const statusEl = modal.querySelector("#pw-status");
+      const stopBtn = modal.querySelector("#pw-stop");
+      const crackBtn = modal.querySelector("#pw-crack");
+      const goBtn = modal.querySelector("#pw-go");
+      let timer = null;
+      const cleanup = () => { if (timer) clearInterval(timer); timer = null; };
+      modal.querySelector("#pw-close").onclick = () => {
+        cleanup();
+        api("/api/room/crack/stop", { method: "POST", body: "{}" }).catch(() => {});
+        closeModal();
+      };
+      const doJoin = async (pwd) => {
+        try {
+          const res = await api("/api/room/join", {
+            method: "POST",
+            body: JSON.stringify({ roomId, password: pwd }),
+          });
+          cleanup();
+          closeModal();
+          ui.state.roomState = res.roomState;
+          ui.tab = "rooms";
+          renderAll();
+          startRoomPolling();
+          toast("已进入房间");
+        } catch (e) {
+          statusEl.style.color = "#f87171";
+          statusEl.textContent = `加入失败：${e.message}`;
+        }
+      };
+      goBtn.onclick = () => doJoin(modal.querySelector("#pw-input").value);
+      stopBtn.onclick = () => api("/api/room/crack/stop", { method: "POST", body: "{}" }).catch(() => {});
+      crackBtn.onclick = async () => {
+        crackBtn.disabled = true;
+        stopBtn.style.display = "";
+        statusEl.style.color = "#57c8ff";
+        statusEl.textContent = "正在启动密码爆破…";
+        try {
+          await api("/api/room/crack", {
+            method: "POST",
+            body: JSON.stringify({
+              roomId,
+              channelId: r.channelId || 0,
+              mode: modal.querySelector("#pw-mode").value,
+            }),
+          });
+          timer = setInterval(async () => {
+            try {
+              const st = await api("/api/room/crack/status");
+              const c = st.crack || {};
+              statusEl.textContent = `已尝试 ${c.tried || 0} 次 · ${c.message || ""}`;
+              if (!c.running) {
+                cleanup();
+                crackBtn.disabled = false;
+                stopBtn.style.display = "none";
+                if (c.ok && c.password) {
+                  statusEl.style.color = "#58d66c";
+                  await doJoin(c.password);
+                } else {
+                  statusEl.style.color = "#f5a623";
+                }
+              }
+            } catch (_) {}
+          }, 600);
+        } catch (e) {
+          crackBtn.disabled = false;
+          stopBtn.style.display = "none";
+          statusEl.style.color = "#f87171";
+          statusEl.textContent = e.message;
+        }
+      };
+      modal.querySelector("#pw-input").focus();
+    });
+    return;
   }
   try {
     const res = await api("/api/room/join", {
       method: "POST",
-      body: JSON.stringify({ roomId, password }),
+      body: JSON.stringify({ roomId, password: "" }),
     });
     ui.state.roomState = res.roomState;
     ui.tab = "rooms";
@@ -1319,6 +1485,127 @@ function stopRoomPolling() {
   }
 }
 
+/* ==================== 2C. 全局房间聊天悬浮窗（对局中也可收发） ==================== */
+function ensureChatDock() {
+  if ($("chat-dock")) return;
+  const dock = document.createElement("div");
+  dock.id = "chat-dock";
+  dock.style.cssText = "position:fixed;right:14px;bottom:14px;width:252px;background:rgba(9,17,28,0.94);" +
+    "border:1px solid #2c4361;border-radius:10px;z-index:900;box-shadow:0 8px 28px rgba(0,0,0,0.45);overflow:hidden;";
+  dock.innerHTML = `
+    <div id="chat-dock-head" style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:#16253a;cursor:pointer;user-select:none;">
+      <strong style="font-size:12px;color:#ffe26b;">💬 聊天窗口观察</strong>
+      <button type="button" id="chat-dock-settings" title="聊天模式设置" style="margin-left:6px;padding:1px 5px;font-size:10px;color:#9db0c7;background:transparent;border:1px solid #2c4361;border-radius:4px;cursor:pointer;">⚙</button>
+      <span id="chat-dock-status" style="font-size:10px;color:#9db0c7;margin-left:auto;margin-right:8px;">等待对局</span>
+      <span id="chat-dock-toggle" style="font-size:11px;color:#9db0c7;">－</span>
+    </div>
+    <div id="chat-dock-body">
+      <div id="chat-dock-list" style="height:132px;overflow-y:auto;padding:8px 10px;font-size:11.5px;line-height:1.55;color:#d9e7f5;"></div>
+      <form id="chat-dock-form" style="display:flex;gap:6px;padding:0 10px 9px;">
+        <input id="chat-dock-input" class="ssjj-input" maxlength="120" placeholder="输入房间消息…" style="height:28px;flex:1;" autocomplete="off" />
+        <button class="card-mini-btn" type="submit">发送</button>
+      </form>
+    </div>
+  `;
+  document.body.appendChild(dock);
+  dock.querySelector("#chat-dock-head").onclick = () => {
+    const body = dock.querySelector("#chat-dock-body");
+    const collapsed = body.style.display === "none";
+    body.style.display = collapsed ? "" : "none";
+    dock.querySelector("#chat-dock-toggle").textContent = collapsed ? "－" : "＋";
+  };
+  dock.querySelector("#chat-dock-settings").onclick = (event) => {
+    event.stopPropagation();
+    openRoomChatRelay();
+  };
+  dock.querySelector("#chat-dock-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = dock.querySelector("#chat-dock-input");
+    const text = (input?.value || "").trim();
+    if (!text) return;
+    input.value = "";
+    try {
+      const res = await api("/api/room/chat", { method: "POST", body: JSON.stringify({ text }) });
+      if (res.roomState) ui.state.roomState = res.roomState;
+      updateChatDock();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+}
+
+function updateChatDock() {
+  const dock = $("chat-dock");
+  if (!dock) return;
+  const visible = Boolean(ui.state && (ui.state.connected || ui.state.replayMode));
+  dock.style.display = visible ? "" : "none";
+  if (!visible) return;
+  const list = dock.querySelector("#chat-dock-list");
+  if (!list) return;
+  const roomState = ui.state?.roomState || {};
+  const rr = ui.remoteRelay || {};
+  const obs = ui.observerStatus || {};
+  const status = dock.querySelector("#chat-dock-status");
+  if (status) {
+    if (rr.url && rr.roomId) {
+      status.textContent = "● 远程中继已连接";
+      status.style.color = "#74e5a4";
+    } else if (obs.inRoom) {
+      status.textContent = "● 观战跟随中";
+      status.style.color = "#74e5a4";
+    } else {
+      status.textContent = roomState.chatCaptureActive ? "● 对局已连接" :
+        (roomState.inRoom ? "房间内 · 等待对局" : "点击⚙配置中继");
+      status.style.color = roomState.chatCaptureActive ? "#74e5a4" : "#9db0c7";
+    }
+  }
+  const keepAtBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+  const typeBadge = { battle_all: "[全体]", battle_team: "[队友]", personal: "[私聊]", battle_observer_all: "[观战]" };
+  let html = "";
+  if (rr.url && Array.isArray(rr.messages) && rr.messages.length) {
+    html = rr.messages.map((m) => {
+      const disp = String(m.display || "");
+      const sepIdx = disp.indexOf("：");
+      const who = sepIdx > 0 ? disp.slice(0, sepIdx) : (m.sender || "玩家");
+      const body = sepIdx > 0 ? disp.slice(sepIdx + 1) : (m.text || disp);
+      const badge = typeBadge[m.channel || ""] || "[中继]";
+      const color = m.relayed ? "#79e7a8" : "#ffe26b";
+      return `<div><span style="color:#7dd3fc;font-size:10.5px;">${badge} </span><strong style="color:${color};">${esc(who)}</strong>：${esc(body)}</div>`;
+    }).join("");
+  } else {
+    const msgs = roomState.chatMessages || [];
+    html = msgs.length
+      ? msgs.map((m) => {
+          const who = esc(m.sender || "系统");
+          const selfMsg = m.type === "self";
+          const badge = typeBadge[m.chatType || ""] || "";
+          const color = selfMsg ? "#7fd0ff" : (who === "系统" ? "#8fd48f" : "#ffe26b");
+          const source = (m.source === "battle-method-199" || m.type === "battle") ? "战斗" : "房间";
+          return `<div><span style="color:#9db0c7;font-size:10.5px;">${source} </span>${badge ? `<span style="color:#7dd3fc;font-size:10.5px;">${badge}</span>` : ""}<strong style="color:${color};">${who}</strong>：${esc(m.text || "")}</div>`;
+        }).join("")
+      : `<span style="color:#61758c;">暂无消息 · 可点右上角 ⚙ 连接 FRP 中继或启用观战小号实时收发</span>`;
+  }
+  list.innerHTML = html;
+  if (keepAtBottom) list.scrollTop = list.scrollHeight;
+}
+
+function startChatPoll() {
+  if (ui.chatPollTimer) return;
+  ui.chatPollTimer = setInterval(async () => {
+    if (!ui.state?.connected) return;
+    try {
+      const [rs, obsData] = await Promise.all([
+        api("/api/room/state"),
+        api("/api/observer/status").catch(() => ({})),
+      ]);
+      ui.state.roomState = rs;
+      if (obsData.observer) ui.observerStatus = obsData.observer;
+      if (obsData.remoteRelay) ui.remoteRelay = obsData.remoteRelay;
+      updateChatDock();
+    } catch (_) {}
+  }, 1500);
+}
+
 function navigate(tab) {
   ui.tab = tab;
   renderAll();
@@ -1349,6 +1636,240 @@ function renderAll() {
   renderTopAndCurrency();
   renderLeftDock();
   renderCenterStage();
+  ensureChatDock();
+  updateChatDock();
+}
+
+function openRoomChatRelay() {
+  const servers = ui.state?.servers || [{ name: "联通二区", sid: 5 }];
+  const curSid = Number(ui.state?.sid || 5);
+  const rrInit = ui.remoteRelay || {};
+  showModal(`
+    <div class="modal-title" style="min-width:440px;">
+      <span>聊天中继中心（远程接收发言 / 本机观战小号跟房）</span>
+      <button type="button" id="relay-close" class="card-mini-btn">关闭</button>
+    </div>
+
+    <div style="background:#111a28;border:1px solid #2b3e56;border-radius:8px;padding:10px 12px;margin-bottom:10px;">
+      <div style="font-weight:800;color:#7dd3fc;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
+        <span>一、从 FRP / 中继服务器实时收发房间聊天（车队队友端）</span>
+        <span id="rr-badge" class="mono" style="font-size:11px;color:#9db2cc;">未连接</span>
+      </div>
+      <div class="form-row">
+        <span>中继地址</span>
+        <input id="relay-address" class="ssjj-input" placeholder="http://zjc.rainplay.cn:25578 或 http://127.0.0.1:8765" autocomplete="off" />
+      </div>
+      <div class="form-row">
+        <span>发言身份</span>
+        <input id="relay-token" class="ssjj-input" placeholder="留空自动用当前游戏名(ID)，或填管理员分发的口令" autocomplete="off" />
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;">
+        <label style="font-size:11.5px;color:#cbd8e8;display:flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" id="relay-inject" checked />
+          <span>自动把房间消息实时同步到本机 Unity 战斗画面左下角</span>
+        </label>
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="rr-connect" class="ssjj-btn-blue" style="height:26px;padding:0 12px;">连接中继</button>
+          <button type="button" id="rr-disconnect" class="ssjj-btn-steel" style="height:26px;padding:0 10px;">断开</button>
+        </div>
+      </div>
+      <div id="rr-feed" style="margin-top:8px;height:126px;overflow-y:auto;background:#0a111b;border:1px solid #24354b;border-radius:6px;padding:6px 9px;font-size:11.5px;line-height:1.55;"></div>
+      <form id="rr-send-form" style="display:flex;gap:6px;margin-top:7px;">
+        <input id="rr-msg-input" class="ssjj-input" maxlength="100" placeholder="通过观战小号向房间公屏发言（显示为：你的名字(ID)说：内容）" style="flex:1;height:28px;" autocomplete="off" />
+        <button type="submit" class="btn-recharge" style="height:28px;padding:0 14px;">发送</button>
+      </form>
+    </div>
+
+    <div style="background:#111a28;border:1px solid #2b3e56;border-radius:8px;padding:10px 12px;">
+      <div style="font-weight:800;color:#ffe26b;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
+        <span>二、本机观战小号自动跟随（房主 / 中继提供端）</span>
+        <span id="obs-status" class="mono" style="font-size:11px;color:#9db2cc;">读取中…</span>
+      </div>
+      <div class="form-row">
+        <span>小号列表</span>
+        <textarea id="obs-pool" class="ssjj-input" rows="2" style="height:46px;padding:4px 8px;resize:vertical;font-family:Consolas,monospace;"
+          placeholder="每行一个备用小号（账号 密码），被占时自动切换下一个&#10;例如：123456789 your_password"></textarea>
+      </div>
+      <div class="form-row">
+        <span>所在大区</span>
+        <select id="obs-sid" class="ssjj-select">
+          ${servers.map((s) => `<option value="${s.sid}" ${s.sid === curSid ? "selected" : ""}>${esc(s.name)} (sid=${s.sid})</option>`).join("")}
+        </select>
+      </div>
+      <div class="form-row">
+        <span>转发范围</span>
+        <select id="obs-to-game" class="ssjj-select">
+          <option value="true">同时推入本机大号游戏画面 + 本机中继端口</option>
+          <option value="false">仅输出到中继端口供 FRP 分发</option>
+        </select>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:6px;">
+        <button type="button" id="obs-start" class="ssjj-btn-blue" style="height:26px;padding:0 12px;">启动小号跟随</button>
+        <button type="button" id="obs-stop" class="ssjj-btn-steel" style="height:26px;padding:0 10px;">停止跟随</button>
+      </div>
+    </div>
+  `, (root) => {
+    const addrInput = $("relay-address");
+    const tokInput = $("relay-token");
+    const injCheck = $("relay-inject");
+    const rrBadge = $("rr-badge");
+    const rrFeed = $("rr-feed");
+    const obsStatus = $("obs-status");
+
+    addrInput.value = rrInit.url || ui.relayAddress || "http://zjc.rainplay.cn:25578";
+    tokInput.value = rrInit.token || "";
+    injCheck.checked = rrInit.injectToGame !== false;
+    $("relay-close").onclick = closeModal;
+
+    const renderRemotePanel = (rr) => {
+      if (!rr || !rr.url) {
+        rrBadge.textContent = "未连接远程中继";
+        rrBadge.style.color = "#9db2cc";
+        rrFeed.innerHTML = `<span style="color:#657b94;">填写 FRP 地址（如 http://zjc.rainplay.cn:25578）点「连接中继」，即可实时接收观战小号所在房间的全部发言并在局内直接互通。</span>`;
+        return;
+      }
+      if (rr.error) {
+        rrBadge.textContent = rr.error;
+        rrBadge.style.color = "#f87171";
+      } else if (rr.roomId) {
+        rrBadge.textContent = `● 已同步 ${rr.roomName || ("房间 " + rr.roomId)} (${rr.inBattle ? "对局中" : "等待中"})`;
+        rrBadge.style.color = "#58d66c";
+      } else {
+        rrBadge.textContent = "● 中继在线（等待观战小号进房）";
+        rrBadge.style.color = "#ffd082";
+      }
+      const msgs = Array.isArray(rr.messages) ? rr.messages : [];
+      const atBottom = rrFeed.scrollHeight - rrFeed.scrollTop - rrFeed.clientHeight < 24;
+      rrFeed.innerHTML = msgs.length
+        ? msgs.map((m) => {
+            const disp = String(m.display || "");
+            const sep = disp.indexOf("：");
+            const who = sep > 0 ? disp.slice(0, sep) : (m.sender || "玩家");
+            const txt = sep > 0 ? disp.slice(sep + 1) : (m.text || disp);
+            return `<div><strong style="color:${m.relayed ? "#79e7a8" : "#ffe26b"};">${esc(who)}</strong>：${esc(txt)}</div>`;
+          }).join("")
+        : `<span style="color:#657b94;">${rr.roomId ? "当前房间暂无聊天消息…" : "观战小号尚未进入房间…"}</span>`;
+      if (atBottom) rrFeed.scrollTop = rrFeed.scrollHeight;
+    };
+
+    const refreshStatus = async () => {
+      try {
+        const data = await api("/api/observer/status");
+        const o = data.observer || {};
+        ui.observerStatus = o;
+        ui.remoteRelay = data.remoteRelay || {};
+        obsStatus.textContent = `${o.status || "未启动"}${o.error ? ` (${o.error})` : ""}`;
+        obsStatus.style.color = o.inRoom ? "#58d66c" : (o.error ? "#f87171" : "#9db2cc");
+        renderRemotePanel(ui.remoteRelay);
+        updateChatDock();
+      } catch (error) {
+        obsStatus.textContent = error.message;
+      }
+    };
+    refreshStatus();
+    root.dataset.statusTimer = setInterval(refreshStatus, 1300);
+
+    $("rr-connect").onclick = async () => {
+      const rawUrl = addrInput.value.trim();
+      if (!rawUrl) return toast("请输入 FRP 或本机中继地址", true);
+      ui.relayAddress = rawUrl;
+      try {
+        const data = await api("/api/relay/remote/configure", {
+          method: "POST",
+          body: JSON.stringify({
+            url: rawUrl,
+            token: tokInput.value.trim(),
+            injectToGame: injCheck.checked,
+          }),
+        });
+        ui.remoteRelay = data.remoteRelay;
+        renderRemotePanel(ui.remoteRelay);
+        updateChatDock();
+        toast("已连接远程聊天中继");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+
+    $("rr-disconnect").onclick = async () => {
+      try {
+        const data = await api("/api/relay/remote/configure", {
+          method: "POST",
+          body: JSON.stringify({ url: "", token: "", injectToGame: false }),
+        });
+        ui.remoteRelay = data.remoteRelay;
+        renderRemotePanel(ui.remoteRelay);
+        updateChatDock();
+        toast("已断开远程聊天中继");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+
+    $("rr-send-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const inp = $("rr-msg-input");
+      const text = inp.value.trim();
+      if (!text) return;
+      try {
+        const data = await api("/api/relay/remote/send", {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        });
+        inp.value = "";
+        if (data.remoteRelay) {
+          ui.remoteRelay = data.remoteRelay;
+          renderRemotePanel(ui.remoteRelay);
+          updateChatDock();
+        }
+        toast("已交由观战小号发送至房间");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+
+    $("obs-start").onclick = async () => {
+      const lines = $("obs-pool").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const accounts = [];
+      for (const ln of lines) {
+        const parts = ln.split(/[\s,:，：]+/);
+        if (parts.length >= 2) {
+          accounts.push({ username: parts[0], password: parts.slice(1).join(" ") });
+        }
+      }
+      if (!accounts.length) return toast("请按「账号 密码」格式填写至少一个小号", true);
+      const sel = $("obs-sid");
+      const sid = Number(sel.value) || 5;
+      const serverName = sel.selectedOptions[0]?.textContent?.split(" (")[0] || "联通二区";
+      try {
+        await api("/api/observer/configure", {
+          method: "POST",
+          body: JSON.stringify({
+            username: accounts[0].username,
+            password: accounts[0].password,
+            accounts,
+            sid,
+            serverName,
+            chatToGame: $("obs-to-game").value === "true",
+          }),
+        });
+        toast(`已启动小号池跟随（共 ${accounts.length} 个备用号）`);
+        refreshStatus();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    };
+
+    $("obs-stop").onclick = async () => {
+      try {
+        await api("/api/observer/stop", { method: "POST", body: "{}" });
+        toast("小号跟随已停止");
+        refreshStatus();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    };
+  });
 }
 
 // 绑定顶栏与右栏
@@ -1360,6 +1881,7 @@ $("rail-create-room").onclick = () => { navigate("rooms"); openCreateRoomModal()
 $("rail-warehouse").onclick = () => { ui.whMainTab = "weapons"; navigate("warehouse"); };
 $("rail-chars").onclick = () => { ui.whMainTab = "characters"; navigate("cosmetics"); };
 $("rail-account").onclick = () => navigate("login");
+$("rail-chat-relay").onclick = openRoomChatRelay;
 
 // 启动引导（若工具箱自动登录进行中则每秒轮询直至连接完成）
 async function boot() {
@@ -1372,6 +1894,7 @@ async function boot() {
     if (st.connected) {
       if (st.roomState?.inRoom) startRoomPolling();
       loadRooms();
+      startChatPoll();
     } else if (st.statusMessage && st.statusMessage.includes("正在登录")) {
       setTimeout(boot, 900);
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 import threading
 import socket
+import struct
 import io
 import json
 import os
@@ -182,31 +183,120 @@ class ProtocolClientTests(unittest.TestCase):
 
     def test_battle_does_not_launch_without_official_token_or_stage1_login(self) -> None:
         session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.main = None
         session.battle_pre_sock = None
         session._battle_pre_stop = None
+        session.battle_bridge = None
+        session.channel_rooms = {}
+        session.current_room = None
+        session.current_channel_id = 0
+        session.channels = {}
+        cfg_mock = MagicMock(
+            room_id=123,
+            battle_server_ip="127.0.0.1",
+            battle_server_tcp_port=1810,
+            battle_server_udp_port=1960,
+            char_id=987,
+            timestamp="123456",
+            sign="signed",
+        )
         ticket = {"roomId": 123}
-        with patch.object(session, "build_battle_launch_config", return_value=MagicMock()), patch.object(
+        with patch.object(session, "build_battle_launch_config", return_value=cfg_mock), patch.object(
             session, "request_battle_token", return_value=""
-        ), patch("protocol_client.session.pre_handshake_battle_server") as handshake, patch(
-            "protocol_client.session.launch_unity_battle"
-        ) as launch, patch("protocol_client.session.trace_protocol_event"):
+        ), patch("protocol_client.seamless_proxy.pre_handshake_battle_server") as handshake, patch(
+            "protocol_client.seamless_proxy.launch_unity_battle"
+        ) as launch, patch("protocol_client.session.trace_protocol_event"), patch(
+            "protocol_client.seamless_proxy.trace_protocol_event"
+        ):
             result = session.launch_battle_from_ticket(ticket)
             self.assertFalse(result["ok"])
             handshake.assert_not_called()
             launch.assert_not_called()
 
         pre_socket = MagicMock()
-        with patch.object(session, "build_battle_launch_config", return_value=MagicMock()), patch.object(
+        with patch.object(session, "build_battle_launch_config", return_value=cfg_mock), patch.object(
             session, "request_battle_token", return_value="issued-token"
-        ), patch("protocol_client.session.pre_handshake_battle_server",
+        ), patch("protocol_client.seamless_proxy.pre_handshake_battle_server",
                  return_value=(pre_socket, False, "login rejected")), patch(
-            "protocol_client.session.launch_unity_battle"
-        ) as launch, patch("protocol_client.session.trace_protocol_event"):
+            "protocol_client.seamless_proxy.time.sleep"
+        ), patch(
+            "protocol_client.seamless_proxy.launch_unity_battle"
+        ) as launch, patch("protocol_client.session.trace_protocol_event"), patch(
+            "protocol_client.seamless_proxy.trace_protocol_event"
+        ):
             result = session.launch_battle_from_ticket(ticket)
             self.assertFalse(result["ok"])
             self.assertFalse(result["pre_handshake_ok"])
-            pre_socket.close.assert_called_once()
+            self.assertEqual(pre_socket.close.call_count, 3)
             launch.assert_not_called()
+
+    def test_bomb_round_start_proactive_reconnect_and_auto_leave_room(self) -> None:
+        from protocol_client.seamless_proxy import (
+            SeamlessBattleBridge,
+            parse_room_race_type,
+        )
+
+        # Verify RoomData (method 12) raceType parser
+        room_data_bomb = field_varint(1, 2) + field_varint(2, 12)
+        self.assertEqual(parse_room_race_type(room_data_bomb), 2)
+
+        lobby = MagicMock()
+        lobby.joined_room = True
+        lobby.channel_rooms = {}
+        lobby.current_room = {"roomId": 12345, "raceType": 2, "roomName": "爆破房"}
+        lobby.current_channel_id = 82
+        lobby.channels = {82: {"name": "爆破频道"}}
+        cfg = BattleLaunchConfig(
+            resource_base="http://cdn.4399ssjj.com/s5",
+            battle_server_ip="127.0.0.1",
+            battle_server_tcp_port=1810,
+            battle_server_udp_port=1960,
+            room_id=12345,
+            user_id=100,
+            char_id=200,
+            timestamp="1700000000",
+            sign="sig",
+        )
+        bridge = SeamlessBattleBridge(
+            lobby,
+            cfg,
+            initial_race_type=2,
+            auto_leave_room=True,
+            proactive_bomb_reconnect=True,
+        )
+        self.assertTrue(bridge.is_bomb_mode)
+
+        # 1) Auto leave room triggers once upon entering battle
+        bridge._leave_lobby_room_once()
+        for _ in range(20):
+            if lobby.leave_room.called:
+                break
+            threading.Event().wait(0.02)
+        lobby.leave_room.assert_called_once()
+        bridge._leave_lobby_room_once()
+        lobby.leave_room.assert_called_once()
+
+        # 2) Bomb new round start (62 -> 13) triggers proactive seamless reconnect after 1s delay
+        bridge.entered_map.set()
+        bridge.last_connect_ts = 0.0
+        called_reasons: list[str] = []
+
+        def fake_reconnect(reason: str, headless: bool) -> bool:
+            called_reasons.append(reason)
+            return True
+
+        with patch.object(bridge, "reconnect_upstream", side_effect=fake_reconnect), patch(
+            "protocol_client.seamless_proxy.time.sleep"
+        ) as mocked_sleep:
+            bridge._trigger_proactive_round_start_reconnect(headless=True, delay_sec=1.0)
+            for _ in range(20):
+                if called_reasons:
+                    break
+                threading.Event().wait(0.03)
+        mocked_sleep.assert_any_call(1.0)
+        self.assertEqual(called_reasons, ["bomb_round_start_1s"])
+        bridge.close()
 
     def test_room_start_reports_battle_preflight_failure_to_ui(self) -> None:
         session = MagicMock()
@@ -252,6 +342,356 @@ class ProtocolClientTests(unittest.TestCase):
         self.assertEqual(room["limitNumber"], 16)
         self.assertEqual(room["gameLimitNumber"], 0)
         self.assertTrue(room["observerFlag"])
+
+    def test_room_chat_uses_official_create_message_and_battle_uses_create_battle_message(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.main = MagicMock()
+        session.channel = None
+        session.joined_room = True
+        session.user_info = {"playerName": "测试玩家", "characterId": 77}
+        session.user_id = 77
+        session.room_chat_messages = []
+        session._last_self_chat = None
+        session._chat_send_times = []
+        with patch("protocol_client.session._send") as send:
+            result = session.send_room_chat("你好，房间")
+            self.assertTrue(result["ok"])
+            self.assertEqual(send.call_args.args[0], session.main)
+            self.assertEqual(send.call_args.args[1], "createMessage")
+            self.assertIn('type="current"', send.call_args.args[2][0])
+            self.assertEqual(session.get_room_chat(limit=1)[0]["text"], "你好，房间")
+
+            send.reset_mock()
+            result2 = session.send_room_chat("包点有人", channel="battle_team", native=True)
+            self.assertTrue(result2["ok"])
+            self.assertEqual(send.call_args.args[1], "createBattleMessage")
+            self.assertIn('type="battle_team"', send.call_args.args[2][0])
+
+    def test_main_rpc_wait_keeps_interleaved_chat_push(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.user_id = 77
+        session.user_info = {"characterId": 77}
+        session.current_room = None
+        session.room_users = []
+        session.room_chat_messages = []
+        session._last_self_chat = None
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.settimeout(1)
+            session.main = client
+            messages = [
+                ("callBackAddBattleMessage", [
+                    '<message from="Bob" type="battle_all"><body>hello</body></message>'
+                ]),
+                ("onSelectBag", [2]),
+            ]
+            for function, params in messages:
+                frame = encode_apc(function, params)
+                peer.sendall(struct.pack(">I", len(frame) + 1) + b"\x00" + frame)
+            result = session.select_bag(2)
+        self.assertEqual(result["selectedBagIndex"], 2)
+        self.assertEqual(session.get_room_chat()[0]["text"], "hello")
+
+    def test_main_push_drain_routes_chat_to_history(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.main, peer = socket.socketpair()
+        session.room_chat_messages = []
+        session.current_room = None
+        session.room_users = []
+        session.user_id = 77
+        session.user_info = {"characterId": 77}
+        session._last_self_chat = None
+        xml = ('<message from="Bob" type="current">'
+               '<body>%7B%22arr%22%3A%5B%7B%22type%22%3A3%2C%22text%22%3A%22hi%22%7D%5D%7D</body></message>')
+        frame = encode_apc("callBackAddMessage", [xml])
+        peer.sendall(struct.pack(">I", len(frame) + 1) + b"\x00" + frame)
+        import time as _time
+        _time.sleep(0.15)
+        session.drain_main_pushes()
+        self.assertEqual(session.get_room_chat()[0]["sender"], "Bob")
+        self.assertEqual(session.get_room_chat()[0]["text"], "hi")
+
+    def test_room_chat_push_is_normalized(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.user_id = 77
+        session.user_info = {"characterId": 77}
+        session.current_room = None
+        session.room_users = []
+        session.room_chat_messages = []
+        session._handle_channel_push({"functionName": "callBackAddBattleMessage", "parameters": [
+            '<message from="Alice" type="current"><body>%7B%22arr%22%3A%5B%7B%22type%22%3A3%2C%22text%22%3A%22hello%22%7D%5D%7D</body></message>'
+        ]})
+        self.assertEqual(session.get_room_chat()[0]["sender"], "Alice")
+        self.assertEqual(session.get_room_chat()[0]["text"], "hello")
+
+    def test_channel_drop_keeps_room_snapshot_for_restore(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.channel, peer = socket.socketpair()
+        session.joined_room = True
+        session.current_channel_id = 82
+        session.current_room = {"roomId": 82 * (1 << 38) + 7}
+        session.room_users = [{"characterId": 77}]
+        session._room_password = "pw"
+        session.channel_rooms = {}
+        try:
+            with patch("protocol_client.session.trace_protocol_event"):
+                session._drop_channel("test")
+            self.assertFalse(session.joined_room)
+            self.assertEqual(session._room_reconnect_snapshot["room_id"], 82 * (1 << 38) + 7)
+            self.assertEqual(session._room_reconnect_snapshot["password"], "pw")
+        finally:
+            peer.close()
+
+    def test_room_chat_endpoint_sends_official_message(self) -> None:
+        session = MagicMock()
+        session.main = object()
+        session.battle_bridge = None  # 明确无对局代理 → 走大厅房间聊天分支
+        session.send_room_chat.return_value = {"ok": True}
+        state = MagicMock()
+        state.session = session
+        state._room_state_dict.return_value = {"inRoom": True}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        try:
+            worker.start()
+            req = Request(f"http://127.0.0.1:{server.server_port}/api/room/chat",
+                          data=json.dumps({"text": "gl hf"}).encode("utf-8"),
+                          headers={"Content-Type": "application/json"}, method="POST")
+            body = json.loads(urlopen(req, timeout=3).read())
+            self.assertTrue(body["ok"])
+            session.send_room_chat.assert_called_once_with("gl hf", channel="current")
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)
+
+    def test_battle_chat_send_frame_matches_official_wire(self) -> None:
+        from protocol_client.seamless_proxy import (
+            SeamlessBattleBridge,
+            build_send_battle_chat_frame,
+            parse_packet_chat_xml,
+        )
+
+        # 上行帧：mid 23 UnityProxyData{Type=CALLMSG, Func=sendBattleChatMessage, Params[0]=JSON}
+        frame = build_send_battle_chat_frame("gl hf", "battle_all", "sig")
+        method, content = parse_battle_frame(frame)
+        self.assertEqual(method, 23)
+        fields = {f.number: f.value for f in decode_fields(content)}
+        self.assertEqual(fields[1], 1)  # Type=CALLMSG
+        self.assertEqual(fields[2], b"sig")  # Key=Sign
+        self.assertEqual(fields[3], b"sendBattleChatMessage")
+        payload = json.loads(fields[4])
+        self.assertEqual(payload, [{"content": "gl hf", "type": "battle_all"}])
+
+        # 下行 XML 解析（ChatJobSystem.cs:439-556 形状，含 XML 转义）
+        info = parse_packet_chat_xml(
+            '<message from="A&amp;B&lt;Sender&gt;" fromCid="111" to="" type="battle_all">'
+            '<body>&lt;&amp; &quot;hello&quot;&gt;</body></message>')
+        self.assertEqual(info["sender"], "A&B<Sender>")
+        self.assertEqual(info["fromCid"], "111")
+        self.assertEqual(info["type"], "battle_all")
+        self.assertEqual(info["text"], '<& "hello">')
+
+        # bridge.send_battle_chat 走 up_tcp 并带 sign
+        lobby = MagicMock()
+        cfg = BattleLaunchConfig(
+            resource_base="http://cdn.invalid/s5",
+            battle_server_ip="127.0.0.1", battle_server_tcp_port=1810,
+            battle_server_udp_port=1960, room_id=1, user_id=1, char_id=1,
+            timestamp="1", sign="sig",
+        )
+        bridge = SeamlessBattleBridge(lobby, cfg, initial_race_type=2)
+        bridge.up_tcp = MagicMock()
+        bridge.send_battle_chat("gg", "battle_team")
+        sent = bridge.up_tcp.sendall.call_args.args[0]
+        method, content = parse_battle_frame(sent)
+        self.assertEqual(method, 23)
+        fields = {f.number: f.value for f in decode_fields(content)}
+        self.assertEqual(json.loads(fields[4]), [{"content": "gg", "type": "battle_team"}])
+
+    def test_s2c_battle_chat_199_mirrors_to_lobby_and_queue(self) -> None:
+        from protocol_client.seamless_proxy import mirror_chat_queue
+
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.user_id = 77
+        session.user_info = {"characterId": 77}
+        session.current_room = None
+        session.room_users = []
+        session.room_chat_messages = []
+        session._last_self_chat = None
+        from protocol_client.seamless_proxy import SeamlessBattleBridge
+        cfg = BattleLaunchConfig(
+            resource_base="http://cdn.invalid/s5",
+            battle_server_ip="127.0.0.1", battle_server_tcp_port=1810,
+            battle_server_udp_port=1960, room_id=1, user_id=1, char_id=1,
+            timestamp="1", sign="sig",
+        )
+        bridge = SeamlessBattleBridge(session, cfg, initial_race_type=2)
+        bridge._record_battle_chat(
+            '<message from="队友甲" fromCid="999" to="" type="battle_team"><body>包点</body></message>')
+        mirror = mirror_chat_queue()
+        self.assertEqual(mirror[-1]["sender"], "队友甲")
+        self.assertEqual(mirror[-1]["text"], "包点")
+        self.assertEqual(mirror[-1]["type"], "battle_team")
+        decoded = session.get_room_chat()
+        self.assertEqual(decoded[-1]["sender"], "队友甲")
+        self.assertEqual(decoded[-1]["text"], "包点")
+        self.assertEqual(decoded[-1]["source"], "battle-method-199")
+
+    def test_battle_chat_http_reads_both_sources_without_polling_lobby(self) -> None:
+        state = MagicMock()
+        sess = state.session
+        sess.joined_room = True
+        sess.battle_bridge.up_tcp = object()
+        sess.get_room_chat.return_value = [
+            {"source": "lobby", "text": "大厅回调"},
+            {"source": "battle-method-199", "text": "战斗回调"},
+        ]
+        with ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state)) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/api/battle/chat"
+                with urlopen(url, timeout=3) as response:
+                    payload = json.load(response)
+                self.assertTrue(payload["chatCaptureActive"])
+                self.assertEqual(payload["chatMessages"], sess.get_room_chat.return_value)
+                sess.poll_channel_events.assert_not_called()
+                sess.maintain_channel.assert_not_called()
+
+                state.session = None
+                with urlopen(url, timeout=3) as response:
+                    self.assertEqual(json.load(response), {
+                        "chatMessages": [], "chatCaptureActive": False,
+                    })
+            finally:
+                server.shutdown()
+                worker.join(timeout=2)
+
+    def test_battle_chat_relay_builds_client_xml(self) -> None:
+        from protocol_client.seamless_proxy import SeamlessBattleBridge
+
+        # The genuine lobby push reaches Unity even without a Stage-1 connection.
+        cfg = BattleLaunchConfig(
+            resource_base="http://cdn.invalid/s5",
+            battle_server_ip="127.0.0.1", battle_server_tcp_port=1810,
+            battle_server_udp_port=1960, room_id=1, user_id=1, char_id=1,
+            timestamp="1", sign="sig",
+        )
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.user_id = 77
+        session.user_info = {"characterId": 77}
+        session.current_room = None
+        session.room_users = []
+        session.room_chat_messages = []
+        session._last_self_chat = None
+        bridge = SeamlessBattleBridge(session, cfg, initial_race_type=2)
+        bridge.down_tcp = MagicMock()
+        bridge.entered_map.set()
+        bridge.up_tcp = MagicMock()
+        lobby_xml = ('<message from="%E6%B5%8B%E8%AF%95%E7%8E%A9%E5%AE%B6" fromCid="88" to="" type="current">'
+                     '<body>%7B%22arr%22%3A%5B%7B%22type%22%3A3%2C%22text%22%3A%22%E4%BD%A0%E5%A5%BD%22%7D%5D%7D</body></message>')
+        res = bridge.relay_chat_to_client(lobby_xml)
+        self.assertTrue(res["ok"])
+        bridge.up_tcp.sendall.assert_not_called()
+        sent = bridge.down_tcp.sendall.call_args.args[0]
+        method, content = parse_battle_frame(sent)
+        self.assertEqual(method, 199)
+        fields = {f.number: f.value for f in decode_fields(content)}
+        self.assertEqual(fields[3], b"packetBattleChatMessage")
+        xml = fields[4].decode("utf-8")
+        self.assertIn('from="测试玩家"', xml)
+        self.assertIn('<body>你好</body>', xml)
+        self.assertIn('type="battle_all"', xml)  # current → battle_all
+
+        bridge.down_tcp.reset_mock()
+        self_xml = ('<message from="%E6%B5%8B%E8%AF%95%E7%8E%A9%E5%AE%B6" fromCid="77" to="" type="battle_team">'
+                    '<body>%7B%22arr%22%3A%5B%7B%22type%22%3A3%2C%22text%22%3A%221%22%7D%5D%7D</body></message>')
+        self.assertTrue(bridge.relay_chat_to_client(self_xml)["ok"])
+        self_sent = bridge.down_tcp.sendall.call_args.args[0]
+        _, self_content = parse_battle_frame(self_sent)
+        self_fields = {f.number: f.value for f in decode_fields(self_content)}
+        self.assertIn('from="我"', self_fields[4].decode("utf-8"))
+
+    def test_native_chat_submits_lobby_rpc_without_self_echo(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.main = MagicMock()
+        session.joined_room = True
+        session.user_info = {"playerName": "Alice", "characterId": 77}
+        session.room_chat_messages = []
+        payload = json.dumps([{"content": "hello", "type": "battle_team",
+                               "to": "", "toCid": ""}]).encode()
+        with patch("protocol_client.session._send") as send, patch(
+            "protocol_client.session.trace_protocol_event"
+        ):
+            session.submit_native_battle_chat(payload)
+        conn, rpc, params = send.call_args.args
+        self.assertIs(conn, session.main)
+        self.assertEqual(rpc, "createBattleMessage")
+        self.assertIn('type="battle_team"', params[0])
+        self.assertEqual(session.room_chat_messages, [])
+
+    def test_channel_push_relays_chat_to_battle_bridge(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.user_id = 77
+        session.user_info = {"characterId": 77}
+        session.current_room = None
+        session.room_users = []
+        session.room_chat_messages = []
+        session._last_self_chat = None
+        bridge = MagicMock()
+        bridge.relay_chat_to_client.return_value = {"ok": True}
+        session.battle_bridge = bridge
+        session._handle_channel_push({"functionName": "callBackAddBattleMessage", "parameters": [
+            '<message from="Bob" type="battle_all"><body>hi</body></message>']})
+        bridge.relay_chat_to_client.assert_called_once()
+        self.assertIn("Bob", session.get_room_chat()[-1]["sender"])
+
+    def test_auto_leave_room_defaults_on_and_rpg2_chat_relays_after_leave(self) -> None:
+        session = LobbySession.__new__(LobbySession)
+        session.lock = threading.RLock()
+        session.user_id = 77
+        session.user_info = {"characterId": 77, "globalCharId": 1000900000077}
+        session.current_room = None
+        session.room_chat_messages = []
+        session._last_self_chat = None
+        session._rpg2_battle_room_id = 22655027722199
+        session._rpg2_seen_ids = set()
+        with patch.dict(os.environ, {"SSJJ_AUTO_LEAVE_ROOM": ""}, clear=False):
+            self.assertTrue(session._auto_leave_room_enabled())
+        with patch.dict(os.environ, {"SSJJ_AUTO_LEAVE_ROOM": "0"}, clear=False):
+            self.assertFalse(session._auto_leave_room_enabled())
+
+        bridge = MagicMock()
+        bridge.relay_chat_to_client.return_value = {"ok": True}
+        session.battle_bridge = bridge
+        session._handle_rpg2_chat_packet({
+            "functionName": "onSyncNewMessage",
+            "parameters": [[{
+                "$class": "bean.ChatMessage",
+                "id": 9001,
+                "windowId": "roomBattleCamp-22655027722199-2",
+                "fromCid": 1000900000888,
+                "fromName": "队友乙",
+                "content": "A包已下",
+                "extraData": {"VIP_LV": 4},
+            }]],
+        })
+        bridge.relay_chat_to_client.assert_called_once()
+        forwarded_xml = bridge.relay_chat_to_client.call_args.args[0]
+        self.assertIn('type="battle_team"', forwarded_xml)
+        self.assertIn("队友乙", forwarded_xml)
+        self.assertIn("A包已下", forwarded_xml)
+        self.assertEqual(session.get_room_chat()[-1]["text"], "A包已下")
 
     def test_closed_channel_is_forgotten_before_next_room_request(self) -> None:
         session = LobbySession.__new__(LobbySession)

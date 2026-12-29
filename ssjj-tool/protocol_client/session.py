@@ -34,6 +34,8 @@ from .login_probe import quick_login
 
 
 BIO_Z_MODES = {134, 145, 146, 147, 170}
+# 官方 ChannelsProxy.rapid_channels = [106]（疾速频道，服务端强制只开放背包 1-2）
+RAPID_BAG_LIMIT_CHANNELS = {106}
 ROOM_NAME_MAX_CHARS = 12
 DEFAULT_ROOM_NAME = "生死狙击，来战个痛快！"
 
@@ -80,22 +82,63 @@ class LobbyError(RuntimeError):
     pass
 
 
-def fetch_lobby_page(username: str, password: str, sid: int) -> bytes:
-    """Get the official one-time launcher page; keep tokens in memory only."""
-    ok, entry, captcha = quick_login.get_login_url(username, password, sid)
+def _detect_micro_version() -> str:
+    """读取本机官方微端版本号（对应 lobby.php 中 wdapp.getMicoVersion()）。"""
+    try:
+        conf = Path(quick_login.P.GAME_DIR) / "patch_version.conf"
+        if conf.is_file():
+            ver = conf.read_text(encoding="utf-8", errors="ignore").strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return "1.0.1.477"
+
+
+def fetch_lobby_page(username: str, password: str, sid: int,
+                     captcha_code: str = "", captcha_session: str = "") -> bytes:
+    """Get the official one-time launcher page with MicroClient identity cookies."""
+    if captcha_code or captcha_session:
+        ok, entry, captcha = quick_login.get_login_url(
+            username, password, sid,
+            captcha_code=captcha_code, captcha_session=captcha_session,
+        )
+    else:
+        ok, entry, captcha = quick_login.get_login_url(username, password, sid)
     if not ok:
-        raise LobbyError(f"4399 login failed (captcha={captcha}): {entry}")
+        if captcha:
+            raise LobbyError(
+                "4399 当前触发图形验证码风控（请检查账号密码是否正确，或在下方输入图形验证码后重试）："
+                + str(entry)
+            )
+        raise LobbyError(f"4399 登录未通过：{entry}")
     if urlsplit(entry).hostname != "login.4399ssjj.com":
         raise LobbyError("unexpected entry host")
-    opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    cj = http.cookiejar.CookieJar()
+    opener = build_opener(HTTPCookieProcessor(cj))
     with opener.open(Request(entry, headers={"User-Agent": quick_login.UA}), timeout=20) as response:
         landing = urlsplit(response.url)
         if landing.hostname != "cdn.4399ssjj.com" or not landing.path.endswith("/lobby.php"):
             raise LobbyError("unexpected lobby landing page")
         target = urlunsplit((landing.scheme, landing.netloc,
                              landing.path[:-9] + "lobby_truly.php", landing.query, ""))
-        with opener.open(Request(target, headers={"User-Agent": quick_login.UA}),
-                         timeout=20) as lobby:
+        # 复刻 lobby.php 里 CEF 微端注入的 wdapp JS Cookie，否则 lobby_truly.php 默认按网页 Flash
+        # 生成 flashvars.extParams.isMicroClient=0，导致官服偶发按网页 Flash 锁死 3-5 号背包（仅开放 1-2 背包）
+        micro_ver = _detect_micro_version()
+        wd_cookies = (
+            f"ssjj_isMicroClient=1; ssjj_microVersion={micro_ver}; ssjj_lobbyScale=1"
+        )
+        jar_cookies = "; ".join(f"{c.name}={c.value}" for c in cj)
+        cookie_hdr = f"{jar_cookies}; {wd_cookies}" if jar_cookies else wd_cookies
+        req_truly = Request(
+            target,
+            headers={
+                "User-Agent": quick_login.UA,
+                "Referer": response.url,
+                "Cookie": cookie_hdr,
+            },
+        )
+        with opener.open(req_truly, timeout=20) as lobby:
             page = lobby.read(4 * 1024 * 1024)
     return page
 
@@ -228,6 +271,7 @@ class LobbySession:
         self.channel: socket.socket | None = None
         self.battle_pre_sock: socket.socket | None = None
         self._battle_pre_stop: threading.Event | None = None
+        self.battle_bridge: Any = None
         self.token = ""
         self.channels: dict[int, dict] = {}
         self.user_id: int | None = None
@@ -238,7 +282,21 @@ class LobbySession:
         self.channel_rooms: dict[int, dict[str, Any]] = {}
         self.current_room: dict[str, Any] | None = None
         self.room_users: list[dict[str, Any]] = []
+        self.room_chat_messages: list[dict[str, Any]] = []
+        self._room_password = ""
+        self._room_reconnect_snapshot: dict[str, Any] | None = None
+        self._room_restore_retry_at: float = 0.0
+        self._last_self_chat: dict[str, Any] | None = None
+        self._chat_send_times: list[float] = []
+        self._rpg2_chat_sock: socket.socket | None = None
+        self._rpg2_chat_host_port: tuple[str, int] | None = None
+        self._rpg2_battle_room_id: int = 0
+        self._rpg2_battle_camp: int = 1
+        self._rpg2_seen_ids: set[int] = set()
+        self._rpg2_last_heartbeat: float = 0.0
         self.pending_battle_ticket: dict[str, Any] | None = None
+        self.in_game_server: bool = False
+        self._cached_micro_json: str = ""
         self.last_room_error: str = ""
         self.game_start_count: int = 0
         self._last_heartbeat: float = 0.0
@@ -262,6 +320,12 @@ class LobbySession:
 
     def close(self) -> None:
         with self.lock:
+            if getattr(self, "battle_bridge", None) is not None:
+                try:
+                    self.battle_bridge.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.battle_bridge = None
             if self._battle_pre_stop:
                 self._battle_pre_stop.set()
             if self.joined_room and self.channel:
@@ -270,16 +334,21 @@ class LobbySession:
                 except OSError:
                     pass
                 self.joined_room = False
-            for conn in (self.battle_pre_sock, self.channel, self.main):
+            for conn in (getattr(self, "_rpg2_chat_sock", None), self.battle_pre_sock, self.channel, self.main):
                 if conn:
                     try:
                         conn.close()
                     except OSError:
                         pass
+            self._rpg2_chat_sock = None
+            self._rpg2_chat_host_port = None
             self.battle_pre_sock = self.channel = self.main = None
             self.token = ""
             self.current_room = None
             self.room_users = []
+            self.room_chat_messages = []
+            self._room_password = ""
+            self._room_reconnect_snapshot = None
             self.pending_battle_ticket = None
             self.current_channel_id = None
             self.channel_rooms.clear()
@@ -343,6 +412,18 @@ class LobbySession:
                             self.user_id = int(raw_id)
                         self.main = conn
                         self._last_heartbeat = time.monotonic()
+                        # 登录大厅后立即预声明 Unity 微端战斗标记 (battleFlag=1)，
+                        # 确保无论是自己点开始还是房主开局推送 callBackStartGame，服务端都按 Unity 5 背包构建对局快照
+                        try:
+                            username = str(self.user_info.get("username") or vars.get("username") or "")
+                            if username:
+                                _send(conn, "loginBattle", [username, 1])
+                                b_rep = _await(conn, {"callbackLoginBattle"})
+                                b_params = b_rep.get("parameters") or []
+                                if b_params and b_params[0]:
+                                    self._cached_micro_json = str(b_params[0])
+                        except Exception:  # noqa: BLE001
+                            pass
                         # 记忆可用登录节点（下次直连，等价 StrikeGod 缓存 LOGIN_SERVER）
                         save_endpoint(host, port)
                         return True
@@ -364,12 +445,39 @@ class LobbySession:
                 return
             raise LobbyError("lobby connection failed: " + ", ".join(errors))
 
+    def _await_main(self, names: set[str], limit: int = 40) -> dict:
+        return _await(self.main, names, limit=limit, on_other=self._handle_channel_push)
+
+    def drain_main_pushes(self, max_packets: int = 32) -> None:
+        """排空大厅主连接上的异步推送包并路由到推送处理器（聊天推送走主连接）。"""
+        with self.lock:
+            if not self.main:
+                return
+            for _ in range(max_packets):
+                try:
+                    readable, _, _ = select.select([self.main], [], [], 0.0)
+                    if not readable:
+                        break
+                    msg = decode_apc(read_packet(self.main))
+                    if isinstance(msg, dict):
+                        self._handle_channel_push(msg)
+                except Exception:  # noqa: BLE001
+                    break
+
     def send_heartbeat(self) -> None:
         with self.lock:
+            self.drain_main_pushes()
+            self._poll_rpg2_chat_events()
             now = time.monotonic()
             if now - self._last_heartbeat < 18.0:
                 return
             self._last_heartbeat = now
+            rpg2_sock = getattr(self, "_rpg2_chat_sock", None)
+            if rpg2_sock is not None:
+                try:
+                    _send(rpg2_sock, "heartBeat", [])
+                except OSError:
+                    self._close_rpg2_chat()
             for conn in (self.main, self.channel):
                 if conn:
                     try:
@@ -391,7 +499,7 @@ class LobbySession:
             if not self.main:
                 raise LobbyError("not connected")
             _send(self.main, "getUserDataByLogin", [])
-            reply = _await(self.main, {"callBackGetUserDataByLogin"})
+            reply = self._await_main({"callBackGetUserDataByLogin"})
             params = reply.get("parameters") or []
             if params and isinstance(params[0], dict):
                 self.user_info = params[0]
@@ -403,7 +511,7 @@ class LobbySession:
             if not self.main:
                 raise LobbyError("not connected")
             _send(self.main, "selectBag", [int(bag_index)])
-            reply = _await(self.main, {"onSelectBag"})
+            reply = self._await_main({"onSelectBag"})
             params = reply.get("parameters") or []
             chosen = int(params[0]) if params and isinstance(params[0], (int, float)) else int(bag_index)
             self.user_info["selectedBagIndex"] = chosen
@@ -414,26 +522,30 @@ class LobbySession:
             if not self.main:
                 raise LobbyError("not connected")
             _send(self.main, "equip", [int(bag_index), str(storage_id)])
-            reply = _await(self.main, {"onEquip"})
+            reply = self._await_main({"onEquip"}, limit=60)
             params = reply.get("parameters") or []
             ok = (len(params) < 3) or (params[2] == 1)
+            err_code = int(params[2]) if len(params) >= 3 and isinstance(params[2], (int, float)) else 1
+            error = {1: "", -1: "该物品不能装备到此背包", -2: "背包槽位不匹配或物品已装备",
+                     -3: "该物品已过期或无权限"}.get(err_code, f"装备失败（{err_code}）")
             if ok:
                 try:
                     self.refresh_user_data()
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
-            return {"ok": ok, "bagIndex": int(bag_index), "storageId": str(storage_id), "raw": params}
+            return {"ok": ok, "error": error, "bagIndex": int(bag_index),
+                    "storageId": str(storage_id), "raw": params}
 
     def unequip_item(self, bag_index: int, storage_id: str) -> dict[str, Any]:
         with self.lock:
             if not self.main:
                 raise LobbyError("not connected")
             _send(self.main, "unequip", [int(bag_index), str(storage_id)])
-            reply = _await(self.main, {"onUnequip"})
+            reply = self._await_main({"onUnequip"}, limit=60)
             params = reply.get("parameters") or []
             try:
                 self.refresh_user_data()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
             return {"ok": True, "bagIndex": int(bag_index), "storageId": str(storage_id), "raw": params}
 
@@ -442,7 +554,7 @@ class LobbySession:
             if not self.main:
                 raise LobbyError("not connected")
             _send(self.main, "avatarChanged", [int(team)])
-            reply = _await(self.main, {"callbackAvatarChanged"})
+            reply = self._await_main({"callbackAvatarChanged"})
             params = reply.get("parameters") or []
             new_team = int(params[0]) if params and isinstance(params[0], (int, float)) else int(team)
             self.user_info["clientTeam"] = new_team
@@ -457,7 +569,7 @@ class LobbySession:
             if not isinstance(bags, list) or not 0 <= bag_index < len(bags):
                 raise LobbyError("角色背包序号无效")
             _send(self.main, "selectAvatarBag", [int(bag_index)])
-            reply = _await(self.main, {"callBackSelectAvatarBag"})
+            reply = self._await_main({"callBackSelectAvatarBag"})
             params = reply.get("parameters") or []
             code = int(params[0]) if params else 0
             if code == 1:
@@ -479,7 +591,7 @@ class LobbySession:
             if not isinstance(owned, dict) or str(avatar_id) not in owned:
                 raise LobbyError("该角色未在官服个人仓库中")
             _send(self.main, "equipRootAvatar", [int(bag_index), int(avatar_id)])
-            reply = _await(self.main, {"callBackEquipRootAvatar"})
+            reply = self._await_main({"callBackEquipRootAvatar"})
             params = reply.get("parameters") or []
             code = int(params[0]) if params else 0
             if code == 1 and len(params) > 1 and isinstance(params[1], list):
@@ -494,7 +606,7 @@ class LobbySession:
                 raise LobbyError("not connected")
             username = str(self.user_info.get("username") or self.vars.get("username") or "")
             _send(self.main, "loginBattle", [username, int(battle_flag)])
-            reply = _await(self.main, {"callbackLoginBattle"})
+            reply = self._await_main({"callbackLoginBattle"})
             params = reply.get("parameters") or []
             return str(params[0]) if params and params[0] is not None else ""
 
@@ -509,11 +621,11 @@ class LobbySession:
             # 默认 limit=40 不够，callChannelList 会被挤到后面导致超时。
             # 这里放宽到 300，并容忍中途推送。
             try:
-                reply = _await(self.main, {"callChannelList"}, limit=300)
+                reply = self._await_main({"callChannelList"}, limit=300)
             except LobbyError:
                 # 极端情况下再补发一次请求
                 _send(self.main, "getRoomChannel", [])
-                reply = _await(self.main, {"callChannelList"}, limit=300)
+                reply = self._await_main({"callChannelList"}, limit=300)
             params = reply.get("parameters") or []
             rows = params[0] if params and isinstance(params[0], list) else []
             self.channels = {int(row["id"]): row for row in rows
@@ -544,7 +656,7 @@ class LobbySession:
             if not channel:
                 raise LobbyError(f"频道 {channel_id} 不存在")
             _send(self.main, "channelAvaliable", [channel_id])
-            available = _await(self.main, {"onChannelAvaliable"})
+            available = self._await_main({"onChannelAvaliable"})
             result = available.get("parameters") or []
             if len(result) < 2 or result[0] != channel_id or result[1] != 1:
                 raise LobbyError(f"频道 {channel.get('name', channel_id)} 当前不可用")
@@ -569,8 +681,16 @@ class LobbySession:
                 raise
 
     def _drop_channel(self, reason: str) -> None:
-        """Forget a closed channel socket so the next room request can reconnect."""
+        """Drop a dead channel while retaining enough state to restore the room."""
         trace_protocol_event(f"lobby channel_drop={reason}")
+        if self.joined_room and self.current_room:
+            self._room_reconnect_snapshot = {
+                "channel_id": self.current_channel_id,
+                "room_id": int(self.current_room.get("roomId") or 0),
+                "password": getattr(self, "_room_password", ""),
+                "room": dict(self.current_room),
+                "users": list(self.room_users),
+            }
         if self.channel:
             try:
                 self.channel.close()
@@ -582,6 +702,37 @@ class LobbySession:
         self.current_room = None
         self.room_users = []
         self.channel_rooms.clear()
+
+    def _restore_room_after_channel_drop(self) -> bool:
+        snapshot = self._room_reconnect_snapshot
+        if not snapshot or not self.main or self.channel:
+            return bool(self.channel)
+        now = time.monotonic()
+        if now < self._room_restore_retry_at:
+            return False
+        self._room_restore_retry_at = now + 2.0
+        channel_id = int(snapshot.get("channel_id") or 0)
+        room_id = int(snapshot.get("room_id") or 0)
+        if channel_id <= 0 or room_id <= 0:
+            return False
+        try:
+            self.ensure_channel(channel_id)
+            if not self.channel:
+                return False
+            _send(self.channel, "joinRoom", [room_id, str(snapshot.get("password") or "")])
+            joined = _await(self.channel, {
+                "callBackJoinRoom", "callBackRoomNotExist", "callBackRoomFull",
+                "callBackJoinRoomFail", "callBackEnterRoomPasswordFalse", "callBackRoomBlackUser",
+            }, on_other=self._handle_channel_push)
+            self._apply_join_reply(joined, fallback_room_id=room_id)
+            if self.joined_room:
+                self._room_reconnect_snapshot = None
+                trace_protocol_event(f"lobby room_restored room_id={room_id}")
+                return True
+        except (OSError, LobbyError, ValueError) as exc:
+            trace_protocol_event(f"lobby room_restore_error={type(exc).__name__}")
+            self._drop_channel("room_restore_failed")
+        return False
 
     def pick_default_channel_id(self) -> int:
         if not self.channels:
@@ -596,13 +747,19 @@ class LobbySession:
             normal = list(self.channels.values())
         if not normal:
             raise LobbyError("未获取到可用频道")
-        # Prefer populated normal channels (e.g. 自由频道 / 爆破频道 / 娱乐频道)
-        normal.sort(key=lambda c: (-int(c.get("number") or 0), int(c.get("position") or 999)))
+        # Prefer populated normal channels and avoid rapid_channels (106 疾速频道 restricts bags to 1-2)
+        normal.sort(key=lambda c: (
+            1 if int(c.get("id") or 0) in RAPID_BAG_LIMIT_CHANNELS else 0,
+            -int(c.get("number") or 0),
+            int(c.get("position") or 999),
+        ))
         return int(normal[0]["id"])
 
     def list_channel_rooms(self, channel_id: int | None = None) -> list[dict[str, Any]]:
         """Enter channel and fetch full live room list via official roomList -> callBackShowRoomList."""
         with self.lock:
+            if not self.channel and self._room_reconnect_snapshot and self._restore_room_after_channel_drop():
+                return list(self.channel_rooms.values())
             cid = int(channel_id) if channel_id else (self.current_channel_id or self.pick_default_channel_id())
             for attempt in range(2):
                 self.ensure_channel(cid)
@@ -639,9 +796,419 @@ class LobbySession:
             if race_type <= 0:
                 raise ValueError("race_type must be positive")
             _send(self.main, "searchRoomListAllChannel", [race_type, sub_race_type, map_id])
-            reply = _await(self.main, {"onSearchRoomListAllChannel"})
+            reply = self._await_main({"onSearchRoomListAllChannel"})
             params = reply.get("parameters") or []
             return params[0] if params and isinstance(params[0], list) else []
+
+    def _close_rpg2_chat(self) -> None:
+        sock = getattr(self, "_rpg2_chat_sock", None)
+        self._rpg2_chat_sock = None
+        self._rpg2_chat_host_port = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def rebind_rpg2_battle_chat(self, room_id: int = 0) -> bool:
+        """Reconnect Rpg2ChatServer after battle disconnect/relink clears server-side room binding."""
+        with self.lock:
+            rid = int(room_id or getattr(self, "_rpg2_battle_room_id", 0) or 0)
+            camp = int(getattr(self, "_rpg2_battle_camp", 1) or 1)
+            self._close_rpg2_chat()
+            return self._ensure_rpg2_chat_server(rid, camp=camp) if rid > 0 else False
+
+    def _ensure_rpg2_chat_server(self, room_id: int, camp: int = 1, window_type: str = "roomBattle") -> bool:
+        """Connect to official Rpg2ChatServer (assistant-base.4399ssjj.com) for room/battle chat."""
+        with self.lock:
+            if room_id > 0:
+                self._rpg2_battle_room_id = int(room_id)
+            if camp in (1, 2):
+                self._rpg2_battle_camp = int(camp)
+            if getattr(self, "_rpg2_chat_sock", None) is not None:
+                return True
+            if not getattr(self, "main", None) or not getattr(self, "token", ""):
+                return False
+            try:
+                _send(self.main, "applyChatWindowId", [{
+                    "$class": "bean.WindowParamBean",
+                    "type": window_type,
+                    "toGCid": None,
+                }])
+                rep = self._await_main({"callbackApplyChatWindowId"}, limit=40)
+                params = rep.get("parameters") or []
+                ep: dict[str, Any] | None = None
+                if len(params) >= 3 and params[0] == 1 and isinstance(params[2], dict):
+                    win_str = str(params[1] or "")
+                    if "-" in win_str:
+                        tail = win_str.split("-", 2)[1]
+                        if tail.isdigit() and int(tail) > 0:
+                            self._rpg2_battle_room_id = int(tail)
+                    ep = params[2]
+                elif getattr(self, "_rpg2_last_endpoint", None):
+                    ep = self._rpg2_last_endpoint
+                if not isinstance(ep, dict):
+                    return False
+                self._rpg2_last_endpoint = dict(ep)
+                host = str(ep.get("domain") or ep.get("ip") or "").strip()
+                port = int(ep.get("port") or 0)
+                if not host or not (0 < port < 65536):
+                    return False
+                cs = socket.create_connection((host, port), timeout=5.0)
+                cs.settimeout(5.0)
+                _send(cs, "enterChatServer", [self.token])
+                ec = _await(cs, {"callbackEnterChatServer"}, limit=20, on_other=self._handle_rpg2_chat_packet)
+                if (ec.get("parameters") or [None])[0] != 1:
+                    cs.close()
+                    return False
+                self._rpg2_chat_sock = cs
+                self._rpg2_chat_host_port = (host, port)
+                if self.joined_room:
+                    for extra_wtype in ("roomBattleTeam", "roomBattle", "roomBattleCamp"):
+                        if extra_wtype == window_type:
+                            continue
+                        try:
+                            _send(self.main, "applyChatWindowId", [{
+                                "$class": "bean.WindowParamBean",
+                                "type": extra_wtype,
+                                "toGCid": None,
+                            }])
+                            camp_rep = self._await_main({"callbackApplyChatWindowId"}, limit=24)
+                            c_params = camp_rep.get("parameters") or []
+                            c_win = str(c_params[1] or "") if len(c_params) > 1 else ""
+                            parts = c_win.split("-")
+                            if extra_wtype == "roomBattleCamp" and len(parts) >= 3 and parts[-1] in ("1", "2"):
+                                self._rpg2_battle_camp = int(parts[-1])
+                        except Exception:  # noqa: BLE001
+                            pass
+                self._poll_rpg2_chat_events()
+                trace_protocol_event(f"battle_chat rpg2_connected room_id={self._rpg2_battle_room_id} camp={self._rpg2_battle_camp}")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                trace_protocol_event(f"battle_chat rpg2_connect_error={type(exc).__name__}")
+                self._close_rpg2_chat()
+                return False
+
+    def _poll_rpg2_chat_events(self, max_packets: int = 24) -> None:
+        with self.lock:
+            cs = getattr(self, "_rpg2_chat_sock", None)
+            if cs is None:
+                return
+            for _ in range(max_packets):
+                try:
+                    readable, _, _ = select.select([cs], [], [], 0.0)
+                except (OSError, ValueError):
+                    self._close_rpg2_chat()
+                    break
+                if not readable:
+                    break
+                try:
+                    cs.settimeout(1.5)
+                    pkt = decode_apc(read_packet(cs))
+                except TimeoutError:
+                    break
+                except (OSError, ValueError):
+                    self._close_rpg2_chat()
+                    break
+                finally:
+                    if getattr(self, "_rpg2_chat_sock", None) is cs:
+                        cs.settimeout(5.0)
+                if isinstance(pkt, dict):
+                    self._handle_rpg2_chat_packet(pkt)
+
+    def _handle_rpg2_chat_packet(self, msg: dict[str, Any]) -> None:
+        fn = msg.get("functionName")
+        params = msg.get("parameters") or []
+        if fn != "onSyncNewMessage" or not params or not isinstance(params[0], list):
+            return
+        rid = int(getattr(self, "_rpg2_battle_room_id", 0) or 0)
+        if rid <= 0:
+            room = getattr(self, "current_room", None) or {}
+            rid = int(room.get("roomId") or 0)
+        seen = getattr(self, "_rpg2_seen_ids", None)
+        if seen is None:
+            seen = set()
+            self._rpg2_seen_ids = seen
+        my_ids = self._my_char_ids()
+        for item in params[0]:
+            if not isinstance(item, dict):
+                continue
+            win_id = str(item.get("windowId") or "")
+            wtype = win_id.split("-", 1)[0]
+            if wtype not in ("roomBattle", "roomBattleCamp", "roomBattleTeam", "roomBattleObserver", "team", "friend"):
+                continue
+            if wtype.startswith("roomBattle") and rid > 0 and f"-{rid}" not in win_id:
+                continue
+            mid_raw = item.get("id")
+            if isinstance(mid_raw, (int, float)) and int(mid_raw) > 0:
+                mid_int = int(mid_raw)
+                if mid_int in seen:
+                    continue
+                seen.add(mid_int)
+                if len(seen) > 600:
+                    seen.clear()
+                    seen.add(mid_int)
+            from_gcid = int(item.get("fromCid") or 0) if isinstance(item.get("fromCid"), (int, float)) else 0
+            from_cid = (from_gcid % 100000000) if from_gcid >= 100000000 else from_gcid
+            sender = str(item.get("fromName") or "玩家")
+            content = str(item.get("content") or "")
+            if not content:
+                continue
+            extra = item.get("extraData") if isinstance(item.get("extraData"), dict) else {}
+            vip_lv = int(extra.get("VIP_LV") or 0) if isinstance(extra.get("VIP_LV"), (int, float)) else 0
+            if wtype in ("roomBattle", "roomBattleTeam"):
+                ctype = "battle_all"
+            elif wtype == "roomBattleCamp":
+                ctype = "battle_team"
+            elif wtype == "roomBattleObserver":
+                ctype = "battle_observer_all"
+            elif wtype == "friend":
+                ctype = "personal"
+            else:
+                ctype = "team"
+            from xml.sax.saxutils import escape, quoteattr
+            display_from = "我" if (from_gcid in my_ids or from_cid in my_ids) else sender
+            xml_client = (
+                f'<message from={quoteattr(display_from)} fromCid="{from_cid}" to="" '
+                f'vipLv="{vip_lv}" type="{ctype}"><body>{escape(content)}</body></message>'
+            )
+            xml_hist = (
+                f'<message from={quoteattr(sender)} fromCid="{from_cid}" to="" '
+                f'vipLv="{vip_lv}" type="{ctype}"><body>{escape(content)}</body></message>'
+            )
+            bridge = getattr(self, "battle_bridge", None)
+            if bridge is not None and hasattr(bridge, "relay_chat_to_client"):
+                try:
+                    bridge.relay_chat_to_client(xml_client)
+                except Exception:  # noqa: BLE001
+                    pass
+            is_self_echo = (
+                (from_gcid in my_ids or from_cid in my_ids)
+                and self._last_self_chat is not None
+                and self._last_self_chat.get("text") == content
+                and time.time() - self._last_self_chat.get("ts", 0) < 15.0
+            )
+            if not is_self_echo:
+                if not hasattr(self, "room_chat_messages"):
+                    self.room_chat_messages = []
+                self.room_chat_messages.append({
+                    "type": "battle",
+                    "source": "rpg2-chat",
+                    "raw": xml_hist,
+                    "time": time.time(),
+                })
+                del self.room_chat_messages[:-200]
+
+    def send_rpg2_battle_chat(self, text: str, *, channel: str = "battle_all",
+                              recipient: str = "", recipient_id: str = "") -> bool:
+        """Send in-battle or post-leaveRoom chat directly through Rpg2ChatServer."""
+        with self.lock:
+            rid = int(getattr(self, "_rpg2_battle_room_id", 0) or 0)
+            if rid <= 0:
+                bridge = getattr(self, "battle_bridge", None)
+                if bridge is not None and getattr(bridge, "cfg", None) is not None:
+                    rid = int(getattr(bridge.cfg, "room_id", 0) or 0)
+            if rid <= 0 and getattr(self, "current_room", None):
+                rid = int(self.current_room.get("roomId") or 0)
+            if rid <= 0:
+                return False
+            camp = int(getattr(self, "_rpg2_battle_camp", 0) or self.user_info.get("clientTeam") or 1)
+            if camp not in (1, 2):
+                camp = 1
+            if not self._ensure_rpg2_chat_server(rid, camp):
+                return False
+            cs = getattr(self, "_rpg2_chat_sock", None)
+            if cs is None:
+                return False
+            if channel == "battle_team":
+                win_id = f"roomBattleCamp-{rid}-{camp}"
+            elif channel == "battle_observer_all":
+                win_id = f"roomBattleObserver-{rid}"
+            elif channel == "current":
+                win_id = f"roomBattleTeam-{rid}"
+            elif channel == "team":
+                lid = int(self.user_info.get("loginId") or 9)
+                tid = int(self.user_info.get("teamId") or 0)
+                if tid <= 0:
+                    return False
+                win_id = f"team-{lid}-{tid}"
+            else:
+                win_id = f"roomBattle-{rid}"
+            try:
+                if recipient:
+                    _send(cs, "sendMessageWithExtra", [win_id, text, {"toName": recipient}])
+                else:
+                    _send(cs, "sendMessage", [win_id, text])
+                self._poll_rpg2_chat_events()
+                trace_protocol_event(f"battle_chat rpg2_sent win={win_id} len={len(text)}")
+                return True
+            except OSError:
+                self._close_rpg2_chat()
+                return False
+
+    def submit_native_battle_chat(self, payload: bytes) -> None:
+        """Handle the Unity input delivered to the lobby over Stage-1 or Stage-2 proxy."""
+        rows = json.loads(payload)
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ValueError("invalid Unity chat payload")
+        entry = rows[0]
+        text = entry.get("content")
+        kind = entry.get("type")
+        if not isinstance(text, str) or kind not in (
+            "battle_all", "battle_team", "battle_observer_all", "team", "personal", "friend"
+        ):
+            raise ValueError("invalid Unity chat content or type")
+        hook = getattr(self, "external_battle_chat_sender", None)
+        if not self.joined_room and callable(hook) and kind in ("battle_all", "battle_team", "battle_observer_all"):
+            if hook(text, kind):
+                return
+        self.send_room_chat(text, channel=kind, native=True, local_echo=False,
+                            recipient=str(entry.get("to") or ""), recipient_id=str(entry.get("toCid") or ""))
+
+    def send_room_chat(self, text: str, *, channel: str = "current", native: bool = False,
+                       recipient: str = "", recipient_id: str = "",
+                       local_echo: bool = True) -> dict[str, Any]:
+        """Send official chat via createBattleMessage on the MAIN lobby connection.
+
+        Official AS3: ServersLogic.sendChatMsg/sendBattleChatMsg (main ServersProtocol
+        connection) -> callRemote("createMessage"/"createBattleMessage"). The channel
+        socket carries only the pushes (LobbyProtocol/BaseChannelProtocol
+        callBackAddMessage), not the send RPC.
+        """
+        with self.lock:
+            if not self.main:
+                raise LobbyError("尚未登录官方服务器")
+            text = str(text or "").strip()
+            if not text:
+                raise ValueError("聊天内容不能为空")
+            if len(text) > 120:
+                raise ValueError("聊天内容不能超过120个字符")
+            in_battle = getattr(self, "battle_bridge", None) is not None
+            if not self.joined_room and not in_battle:
+                raise LobbyError("当前不在房间或对局内，无法发送房间聊天")
+            now = time.monotonic()
+            self._chat_send_times = [t for t in getattr(self, "_chat_send_times", []) if now - t < 20.0]
+            if len(self._chat_send_times) >= 5:
+                raise LobbyError("发送过于频繁（官服限制 20 秒 5 条），请稍后再试")
+            self._chat_send_times.append(now)
+            username = str(self.user_info.get("playerName") or self.user_info.get("username") or "玩家")
+            char_id = int(self.user_info.get("characterId") or self.user_id or 0)
+            import urllib.parse
+            body = json.dumps({"arr": [{"type": 3, "text": text}]}, ensure_ascii=False, separators=(",", ":"))
+            encoded_name = urllib.parse.quote(username, safe="")
+            encoded_body = urllib.parse.quote(body, safe="")
+            attrs = {"from": encoded_name, "fromCid": str(char_id), "type": channel,
+                     "to": urllib.parse.quote(recipient, safe="")}
+            if recipient_id.isdecimal() and int(recipient_id) > 0:
+                attrs["toCid"] = recipient_id
+            message = ET.Element("message", attrs)
+            ET.SubElement(message, "body").text = encoded_body
+            xml = ET.tostring(message, encoding="unicode")
+            # 官方 AS3 (SendClassicChatMsgCommand / SendBattleChatMessageCommand):
+            # 大厅房间内等待聊天 (current) 及战队/私聊 (team/personal/friend) 走 createMessage；
+            # 局内对战聊天 (battle_all / battle_team / battle_observer_all) 走 createBattleMessage。
+            if channel in ("current", "team", "personal", "friend"):
+                rpc = "createMessage"
+            else:
+                rpc = "createBattleMessage"
+            sent_rpg2 = False
+            if channel in ("battle_all", "battle_team", "battle_observer_all", "current", "team") and (
+                getattr(self, "_rpg2_chat_sock", None) is not None
+                or (not self.joined_room and in_battle)
+            ):
+                sent_rpg2 = self.send_rpg2_battle_chat(
+                    text, channel=channel, recipient=recipient, recipient_id=recipient_id
+                )
+                if sent_rpg2:
+                    rpc = "rpg2:sendMessage"
+            if self.joined_room or not sent_rpg2:
+                _send(self.main, rpc if self.joined_room else ("createMessage" if channel in ("current", "team", "personal", "friend") else "createBattleMessage"), [xml])
+            if sent_rpg2 and not self.joined_room and local_echo:
+                # 退房后的纯直连形态：若独立聊天服未回推自身消息，保证本地战斗端左栏与网页历史立即回显。
+                bridge = getattr(self, "battle_bridge", None)
+                if bridge is not None and hasattr(bridge, "relay_chat_to_client"):
+                    try:
+                        bridge.relay_chat_to_client(xml)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not hasattr(self, "room_chat_messages"):
+                    self.room_chat_messages = []
+                self.room_chat_messages.append({"type": "self", "source": "rpg2-chat", "raw": xml, "time": time.time()})
+                del self.room_chat_messages[:-200]
+                self._last_self_chat = {"text": text, "ts": time.time()}
+            if native:
+                trace_protocol_event(f"battle_chat lobby_sent rpc={rpc} type={channel} len={len(text)}")
+                return {"ok": True}
+            if local_echo:
+                # 立即上屏自己这条；若服务端也回推给自己的 callBackAddMessage / onSyncNewMessage，
+                # 推送处理器会按 _last_self_chat 去重，不会显示两条。
+                if not hasattr(self, "room_chat_messages"):
+                    self.room_chat_messages = []
+                self.room_chat_messages.append({"type": "self", "raw": xml, "time": time.time()})
+                del self.room_chat_messages[:-200]
+                self._last_self_chat = {"text": text, "ts": time.time()}
+            return {"ok": True}
+
+    @staticmethod
+    def _decode_chat_xml(raw: str) -> dict[str, Any] | None:
+        """Decode official chat XML.
+
+        大厅房间聊天：from=encodeURI(name)、body=encodeURI(JSON arr)。
+        对局战斗聊天（mid 199 packetBattleChatMessage）：XML 属性 + body 纯文本。
+        """
+        try:
+            import urllib.parse
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            return None
+        sender = urllib.parse.unquote(root.attrib.get("from", "玩家"))
+        body = root.findtext("body") or ""
+        try:
+            decoded_body = urllib.parse.unquote(body)
+            parsed = json.loads(decoded_body)
+            if isinstance(parsed, dict) and isinstance(parsed.get("arr"), list):
+                text = "".join(str(part.get("text") or "") for part in parsed["arr"] if isinstance(part, dict))
+            else:
+                text = body
+        except ValueError:
+            text = body
+        try:
+            cid = int(root.attrib.get("fromCid") or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        return {
+            "sender": sender,
+            "text": text or raw,
+            "chatType": str(root.attrib.get("type") or ""),
+            "fromCid": cid,
+        }
+
+    def get_room_chat(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.room_chat_messages[-max(1, min(int(limit), 200)):]
+            output: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                item.setdefault("source", "lobby")
+                raw = str(item.pop("raw", ""))
+                decoded = self._decode_chat_xml(raw) if raw else None
+                if decoded:
+                    item.update(decoded)
+                else:
+                    item["sender"] = "系统"
+                    if item.get("type") == "notify":
+                        item["text"] = "房间聊天发送失败" if item.get("code") == -25 else str(raw or item.get("code") or "系统消息")
+                    else:
+                        item["text"] = raw
+                output.append(item)
+            return output
+
+    def maintain_channel(self) -> bool:
+        """Restore a previously joined room after a transient channel disconnect."""
+        with self.lock:
+            if self.channel:
+                return True
+            return self._restore_room_after_channel_drop()
 
     def enter_room(self, room_id: int, password: str = "") -> dict:
         with self.lock:
@@ -666,6 +1233,14 @@ class LobbySession:
                 on_other=self._handle_channel_push,
             )
             self._apply_join_reply(joined, fallback_room_id=room_id)
+            if self.joined_room:
+                self._room_password = str(password or "")
+                self._room_reconnect_snapshot = None
+                if hasattr(self, "room_chat_messages"):
+                    self.room_chat_messages.clear()
+                self._close_rpg2_chat()
+                cur_rid = int((self.current_room or {}).get("roomId") or room_id)
+                self._ensure_rpg2_chat_server(cur_rid, window_type="roomBattleTeam")
             return joined
 
     def create_room(
@@ -731,6 +1306,15 @@ class LobbySession:
                 on_other=self._handle_channel_push,
             )
             self._apply_join_reply(joined, fallback_room_id=0)
+            if getattr(self, "joined_room", False):
+                self._room_password = str(password or "")
+                self._room_reconnect_snapshot = None
+                if hasattr(self, "room_chat_messages"):
+                    self.room_chat_messages.clear()
+                self._close_rpg2_chat()
+                cur_rid = int((getattr(self, "current_room", None) or {}).get("roomId") or 0)
+                if cur_rid > 0:
+                    self._ensure_rpg2_chat_server(cur_rid, window_type="roomBattleTeam")
             return joined
 
     def _apply_join_reply(self, joined: dict[str, Any], fallback_room_id: int) -> None:
@@ -758,6 +1342,11 @@ class LobbySession:
                 }
                 self.last_room_error = err_map.get(fn, fn)
 
+    def _ensure_channel_for_request(self) -> bool:
+        if self.channel:
+            return True
+        return self._restore_room_after_channel_drop()
+
     def request_rejoin_ticket(self, timeout: float = 4.0, rpc_name: str = "startGame",
                               params: list[Any] | None = None) -> dict[str, Any] | None:
         """对局进行中再要一张战斗票 —— 就是大厅里「进战斗」按钮做的事。
@@ -767,7 +1356,7 @@ class LobbySession:
         房间不用动，人在房间里，反复走这条路就能反复重进同一场对局。
         """
         with self.lock:
-            if not self.channel:
+            if not self._ensure_channel_for_request():
                 raise LobbyError("当前不在频道，无法请求重进票据")
             self.pending_battle_ticket = None
             _send(self.channel, rpc_name, list(params or []))
@@ -805,6 +1394,8 @@ class LobbySession:
             self.joined_room = False
             self.current_room = None
             self.room_users = []
+            self._room_password = ""
+            self._room_reconnect_snapshot = None
             self.pending_battle_ticket = None
 
     def change_team(self, team: int, observer: bool = False) -> dict[str, Any]:
@@ -835,6 +1426,14 @@ class LobbySession:
                 raise LobbyError("当前不在房间内")
             self.pending_battle_ticket = None
             self.last_room_error = ""
+            # 发 startGame 前先刷新一次 loginBattle(username, 1)，显式锁定 Unity 客户端标记（避免回退 Flash 1-2 背包限制）
+            try:
+                self.drain_main_pushes()
+                tok = self.request_battle_token(battle_flag=1)
+                if tok:
+                    self._cached_micro_json = tok
+            except Exception:  # noqa: BLE001
+                pass
             race_type = int((self.current_room or {}).get("raceType") or 0)
             if race_type in BIO_Z_MODES:
                 _send(self.channel, "syncBattleBioEquip", [])
@@ -861,6 +1460,8 @@ class LobbySession:
     def poll_channel_events(self, timeout: float = 0.05) -> list[str]:
         events: list[str] = []
         with self.lock:
+            if not self.channel and self._room_reconnect_snapshot:
+                self._restore_room_after_channel_drop()
             if not self.channel:
                 return events
             for _ in range(24):
@@ -894,7 +1495,39 @@ class LobbySession:
         owner_id = int((self.current_room or {}).get("createCharacterId") or 0)
         my_ids = self._my_char_ids()
 
-        if fn == "callBackStartGame" and len(params) >= 6:
+        if fn in ("callBackAddMessage", "callBackAddBattleMessage") and params:
+            raw = str(params[0] or "")
+            # 官方链路：战斗服把房间聊天广播到大厅连接，官方 Flash 客户端
+            # （ServersLogic.callBackAddBattleMessage）再转成 mid 199 给战斗端渲染。
+            # 这里做同样转发：大厅收到 XML → 战斗代理 → mid 199 packetBattleChatMessage。
+            bridge = getattr(self, "battle_bridge", None)
+            if bridge is not None and hasattr(bridge, "relay_chat_to_client"):
+                try:
+                    result = bridge.relay_chat_to_client(raw)
+                    trace_protocol_event(f"battle_chat lobby_push rpc={fn} forwarded={bool(result.get('ok'))}")
+                except Exception as exc:  # noqa: BLE001
+                    trace_protocol_event(f"battle_chat lobby_push_error={type(exc).__name__}")
+            info = self._decode_chat_xml(raw)
+            is_self_echo = (
+                info is not None
+                and info.get("fromCid") in my_ids
+                and self._last_self_chat is not None
+                and self._last_self_chat.get("text") == info.get("text")
+                and time.time() - self._last_self_chat.get("ts", 0) < 15.0
+            )
+            if not is_self_echo:
+                self.room_chat_messages.append({
+                    "type": "battle" if fn == "callBackAddBattleMessage" else "chat",
+                    "raw": raw,
+                    "time": time.time(),
+                })
+                del self.room_chat_messages[:-200]
+        elif fn == "callbackNotifyChatMessage" and params:
+            if isinstance(params[0], (int, float)):
+                trace_protocol_event(f"battle_chat lobby_notify code={params[0]}")
+            self.room_chat_messages.append({"type": "notify", "code": params[0], "raw": str(params[1] if len(params) > 1 else ""), "time": time.time()})
+            del self.room_chat_messages[:-200]
+        elif fn == "callBackStartGame" and len(params) >= 6:
             self.pending_battle_ticket = {
                 "characterId": int(params[0]),
                 "roomId": int(params[1]),
@@ -953,18 +1586,24 @@ class LobbySession:
                 if u["characterId"] == cid:
                     u["ready"] = (ready_val == 1)
                     u["inGame"] = in_game
+            if cid in my_ids:
+                self.in_game_server = in_game
         elif fn == "callBackRefreshReadyUsersStatusStartGame" and params and isinstance(params[0], list):
             cids = {int(x) for x in params[0] if isinstance(x, (int, float))}
             for u in self.room_users:
                 if u["characterId"] in cids:
                     u["ready"] = True
                     u["inGame"] = True
+            if cids & my_ids:
+                self.in_game_server = True
         elif fn == "callBackRefreshUserEndGame" and params and isinstance(params[0], list):
             cids = {int(x) for x in params[0] if isinstance(x, (int, float))}
             for u in self.room_users:
                 if u["characterId"] in cids:
                     u["ready"] = False
                     u["inGame"] = False
+            if cids & my_ids:
+                self.in_game_server = False
         elif fn == "callBackChangeTeam" and len(params) >= 2:
             cid = int(params[0])
             new_team = int(params[1])
@@ -1099,6 +1738,21 @@ class LobbySession:
         except OSError:
             pass
         return str(os.environ.get("SSJJ_AUTO_RECONNECT") or "").strip() in ("1", "true", "yes", "on")
+
+    def _auto_leave_room_enabled(self) -> bool:
+        """进图自动退房开关（默认开启以释放房间位置；设 SSJJ_AUTO_LEAVE_ROOM=0 或写 no_auto_leave_room.txt 可关闭）。"""
+        raw = str(os.environ.get("SSJJ_AUTO_LEAVE_ROOM") or "").strip().lower()
+        if raw in ("0", "false", "no", "off"):
+            return False
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        try:
+            root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            if (root / "ssjj-toolbox" / "no_auto_leave_room.txt").exists():
+                return False
+        except OSError:
+            pass
+        return True
 
     def _rejoin_every_ms(self) -> int:
         """定时重拉战斗端（无限丢枪用）：%LOCALAPPDATA%\\ssjj-toolbox\\rejoin_every_ms.txt。
@@ -1339,7 +1993,16 @@ class LobbySession:
         self._last_ticket = ticket
         cfg = self.build_battle_launch_config(ticket)
         self._last_cfg = cfg
-        if not dry_run:
+        if dry_run:
+            res = launch_unity_battle(cfg, dry_run=True)
+            res["pre_handshake_ok"] = True
+            res["pre_handshake_msg"] = "dry_run"
+            return res
+
+        self.drain_main_pushes()
+        micro_json = getattr(self, "_cached_micro_json", "") or ""
+        self._cached_micro_json = ""
+        if not micro_json:
             try:
                 micro_json = self.request_battle_token(battle_flag=1)
                 trace_protocol_event(f"lobby battle_token_present={bool(micro_json)}")
@@ -1347,86 +2010,70 @@ class LobbySession:
                 trace_protocol_event(f"lobby battle_token_error={type(exc).__name__}")
                 return {"ok": False, "error": "官服战斗令牌获取失败，已取消启动",
                         "pre_handshake_ok": False}
-            if not micro_json:
-                return {"ok": False, "error": "官服未下发战斗令牌，已取消启动",
-                        "pre_handshake_ok": False}
-            if self.battle_pre_sock:
-                if self._battle_pre_stop:
-                    self._battle_pre_stop.set()
-                try:
-                    self.battle_pre_sock.close()
-                except OSError:
-                    pass
-                self.battle_pre_sock = None
-            sock, pre_ok, pre_msg = (None, True, "跳过 Fake 预登录（SSJJ_SKIP_FAKE_LOGIN）") \
-                if skip_fake_login() else pre_handshake_battle_server(cfg, micro_json)
-            if not pre_ok:
-                if sock:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-                return {"ok": False, "error": "战斗服预登录失败，已取消启动",
-                        "pre_handshake_ok": False, "pre_handshake_msg": pre_msg}
-            self.battle_pre_sock = sock
-            if sock and pre_ok:
-                cached_room = self.channel_rooms.get(cfg.room_id) or {}
-                room = self.current_room or cached_room
-                ch_id = int(room.get("channelId") or self.current_channel_id or (cfg.room_id // (1 << 38)) or 0)
-                channel = self.channels.get(ch_id, {})
-                room_display_id = int(
-                    room.get("roomDisplayId")
-                    or cached_room.get("roomDisplayId")
-                    or (cfg.room_id % 10000)
-                )
-                room_info = {
-                    "channelName": str(channel.get("name") or ""),
-                    "channelId": ch_id,
-                    "roomId": room_display_id,
-                    "roomName": str(room.get("roomName") or cached_room.get("roomName") or ""),
-                    "limitNumber": int(room.get("limitNumber") or cached_room.get("limitNumber") or 0),
-                    "battleType": 0,
-                }
-                stop = threading.Event()
-                self._battle_pre_stop = stop
-                threading.Thread(target=run_battle_proxy_relay,
-                                 args=(sock, room_info, cfg.sign, stop),
-                                 daemon=True, name="ssjj-battle-proxy").start()
         else:
-            pre_ok, pre_msg = True, "dry_run"
+            trace_protocol_event("lobby battle_token_reused_pre_start=True")
+        if not micro_json:
+            return {"ok": False, "error": "官服未下发战斗令牌，已取消启动",
+                    "pre_handshake_ok": False}
 
-        res = launch_unity_battle(cfg, dry_run=dry_run)
-        if not dry_run:
-            self._last_battle_pid = res.get("pid")
-            self._arm_reconnect()
-            # 「退房间但留在局里」实验：leaveRoom 只摘掉大厅侧的房间成员状态，
-            # 战斗服已经接纳的战斗连接不受影响。用来验证 234 是不是按房间成员下发。
+        if getattr(self, "battle_bridge", None) is not None:
             try:
-                leave_after = leave_room_after_ms()
-            except Exception:  # noqa: BLE001 - 任何异常都不能影响进局
-                leave_after = 0
-            if leave_after > 0:
-                def _leave_later() -> None:
-                    try:
-                        self.leave_room()
-                        trace_protocol_event(f"lobby leave_room_after_ms={leave_after}")
-                    except Exception as exc:  # noqa: BLE001
-                        trace_protocol_event(
-                            f"lobby leave_room_error={type(exc).__name__}")
-                timer = threading.Timer(leave_after / 1000.0, _leave_later)
-                timer.daemon = True
-                timer.start()
-        if not res.get("ok") and not dry_run:
+                self.battle_bridge.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.battle_bridge = None
+        # 单战斗端保证：拉新战斗端前先关掉上一局进程，
+        # 否则新旧两个战斗端同账号同时在线（服务端互踢 + 双窗口）。
+        prev_pid = getattr(self, "_last_battle_pid", None)
+        if prev_pid and _pid_alive(int(prev_pid)):
+            try:
+                subprocess.run(["taskkill", "/PID", str(prev_pid), "/F"],
+                               capture_output=True, timeout=5)
+                trace_protocol_event(f"battle previous_killed pid={prev_pid}")
+            except (OSError, subprocess.SubprocessError):
+                pass
+            deadline = time.time() + 3.0
+            while _pid_alive(int(prev_pid)) and time.time() < deadline:
+                time.sleep(0.1)
+        if self.battle_pre_sock:
             if self._battle_pre_stop:
                 self._battle_pre_stop.set()
-            if self.battle_pre_sock:
-                try:
-                    self.battle_pre_sock.close()
-                except OSError:
-                    pass
-                self.battle_pre_sock = None
-        res["pre_handshake_ok"] = pre_ok
-        res["pre_handshake_msg"] = pre_msg
+            try:
+                self.battle_pre_sock.close()
+            except OSError:
+                pass
+            self.battle_pre_sock = None
+
+        from .seamless_proxy import SeamlessBattleBridge, build_room_info_dict
+
+        cached_room = getattr(self, "channel_rooms", {}).get(cfg.room_id) or {}
+        room = getattr(self, "current_room", None) or cached_room
+        init_race = int(room.get("raceType") or cached_room.get("raceType") or 0)
+        rinfo = build_room_info_dict(self, cfg.room_id)
+
+        # 在进局退房前先绑定官服 Rpg2ChatServer 房间战斗频道 (roomBattle-<roomId> / roomBattleCamp-<roomId>-<team>)，
+        # 确保 leaveRoom 释放大厅房间座位后，局内全员/队伍聊天仍可双向原生收发并渲染到 Unity 左侧聊天栏。
+        uinfo = getattr(self, "user_info", None) or {}
+        my_camp = int(uinfo.get("clientTeam") or 1)
+        for u in getattr(self, "room_users", []) or []:
+            if u.get("isSelf") and u.get("team") in (1, 2):
+                my_camp = int(u["team"])
+                break
+        self._close_rpg2_chat()
+        self._ensure_rpg2_chat_server(cfg.room_id, camp=my_camp)
+
+        bridge = SeamlessBattleBridge(
+            self,
+            cfg,
+            initial_race_type=init_race,
+            room_info=rinfo,
+            auto_leave_room=self._auto_leave_room_enabled(),
+            proactive_bomb_reconnect=True,
+        )
+        res = bridge.start_unity_session(initial_micro_json=micro_json)
+        if res.get("ok"):
+            self.battle_bridge = bridge
+            self._last_battle_pid = res.get("pid")
         return res
 
 

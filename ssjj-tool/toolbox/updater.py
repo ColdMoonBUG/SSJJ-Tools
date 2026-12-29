@@ -19,7 +19,7 @@ try:
 except ModuleNotFoundError:
     from toolbox import lanzou_update
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 GITHUB_OWNER = "ColdMoonBUG"
 GITHUB_REPO = "SSJJ-Tools"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases/latest" % (GITHUB_OWNER, GITHUB_REPO)
@@ -365,15 +365,23 @@ def check_update_github(timeout=12):
     return base
 
 
-def check_update(timeout=12):
-    """默认走 GitHub Release（国内加速镜像 + 免限流 Web 双通道）检查更新，失败时兜底蓝奏云。"""
-    gh = check_update_github(timeout=timeout)
-    if gh.get("ok"):
-        return gh
+def check_update(timeout=15):
+    """默认走蓝奏云会员高速直链检查更新，失败时自动兜底 GitHub Release。"""
     lz = check_update_lanzou(timeout=timeout)
     if lz.get("ok"):
         return lz
-    return gh
+    gh = check_update_github(timeout=min(12, timeout))
+    if gh.get("ok"):
+        return gh
+    return lz
+
+
+def _is_lanzou_url(url):
+    host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    if not host:
+        return False
+    cfg_host = (urllib.parse.urlsplit(lanzou_update.FOLDER_URL).hostname or "").lower()
+    return host == cfg_host or ("lanzou" in host and host.endswith(".com"))
 
 
 def check_update_lanzou(timeout=15):
@@ -575,7 +583,8 @@ def _emit_status(progress_cb, status_cb, got, total, speed=0.0, eta=-1.0,
 
 
 def _download_via_curl(url, tmp_path, mirror_name, expected_size=0,
-                       progress_cb=None, status_cb=None, cancel_event=None):
+                       progress_cb=None, status_cb=None, cancel_event=None,
+                       referer="", user_agent=""):
     """使用 Popen(curl.exe -C -) 断点续传下载，每 0.15s 轮询文件大小计算实时速度与 ETA。"""
     cmd = [
         "curl.exe", "-sS", "-L", "--fail",
@@ -583,7 +592,11 @@ def _download_via_curl(url, tmp_path, mirror_name, expected_size=0,
         "--connect-timeout", "10",
         "--speed-limit", "10240",
         "--speed-time", "20",
-        "-A", UA,
+        "-A", user_agent or UA,
+    ]
+    if referer:
+        cmd += ["-H", "Referer: " + referer]
+    cmd += [
         "-o", str(tmp_path),
         url,
     ]
@@ -775,8 +788,9 @@ def _write_replace_script(staged_path, final_path, same_as_running):
 
 
 def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
-                    cancel_event=None, status_cb=None, expected_sha256="", in_place=True):
-    """多源测速 + 断点续传下载新版 .exe 并严格校验，返回 (ok, msg, saved_exe_path, launch_script_path)。"""
+                    cancel_event=None, status_cb=None, expected_sha256="", in_place=True,
+                    source=""):
+    """蓝奏云会员直链 / GitHub 国内多镜像测速 + 断点续传下载新版 .exe 并严格校验。"""
     if not download_url:
         return False, "该 Release 未附带 .exe 安装包", "", ""
     safe_name = os.path.basename(asset_name or "生死狙击工具箱-new.exe")
@@ -807,30 +821,37 @@ def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
     save_mode = "replace" if same_as_running else ("fallback_appdata" if is_fallback else "side_by_side")
     staged_path = (target_dir / (safe_name + ".new")) if same_as_running else final_path
 
-    # 1. 先并发测速所有中国专属加速镜像，选择最快线路；全部不可达时再追加 GitHub 直连兜底
-    cn_candidates = build_mirror_urls(download_url, mirrors=CHINA_DOWNLOAD_MIRRORS)
-    _emit_status(progress_cb, status_cb, 0, expected_size, 0.0, -1.0, "国内多线路测速中", "probing")
-    probe_res = probe_mirrors(cn_candidates, timeout=5.0, cancel_event=cancel_event, return_stats=True)
-    if isinstance(probe_res, tuple) and len(probe_res) == 2:
-        ordered, probe_stats = probe_res
+    is_lanzou = (str(source or "").lower() == "lanzou") or _is_lanzou_url(download_url)
+    verify_size = 0 if is_lanzou else expected_size
+    if is_lanzou:
+        # 蓝奏云直链有效期短，下载前实时解析；如首条失败则重解析重试一次
+        ordered = []
+        probe_stats = []
     else:
-        ordered, probe_stats = list(probe_res), []
-    if probe_stats:
-        _emit_status(
-            progress_cb, status_cb, 0, expected_size, 0.0, -1.0,
-            ordered[0][0] if ordered else "", "probed",
-            extra={"probe_stats": probe_stats},
-        )
-    # 末尾追加直连兜底（仅当所有国内镜像都下载失败时才用到）
-    direct_pairs = [p for p in build_mirror_urls(download_url, mirrors=[("GitHub 直连（兜底）", "")])
-                    if p[1] not in {u for _n, u in ordered}]
-    ordered = list(ordered) + direct_pairs
+        # 1. 先并发测速所有中国专属加速镜像，选择最快线路；全部不可达时再追加 GitHub 直连兜底
+        cn_candidates = build_mirror_urls(download_url, mirrors=CHINA_DOWNLOAD_MIRRORS)
+        _emit_status(progress_cb, status_cb, 0, expected_size, 0.0, -1.0, "国内多线路测速中", "probing")
+        probe_res = probe_mirrors(cn_candidates, timeout=5.0, cancel_event=cancel_event, return_stats=True)
+        if isinstance(probe_res, tuple) and len(probe_res) == 2:
+            ordered, probe_stats = probe_res
+        else:
+            ordered, probe_stats = list(probe_res), []
+        if probe_stats:
+            _emit_status(
+                progress_cb, status_cb, 0, expected_size, 0.0, -1.0,
+                ordered[0][0] if ordered else "", "probed",
+                extra={"probe_stats": probe_stats},
+            )
+        # 末尾追加直连兜底（仅当所有国内镜像都下载失败时才用到）
+        direct_pairs = [p for p in build_mirror_urls(download_url, mirrors=[("GitHub 直连（兜底）", "")])
+                        if p[1] not in {u for _n, u in ordered}]
+        ordered = list(ordered) + direct_pairs
 
     if cancel_event is not None and cancel_event.is_set():
         return False, "已取消下载", "", ""
 
     # 若已有残留 .downloading 且超过期望大小（明显错乱），先清理
-    if tmp_path.is_file() and expected_size > 0:
+    if tmp_path.is_file() and expected_size > 0 and not is_lanzou:
         try:
             if tmp_path.stat().st_size > expected_size:
                 tmp_path.unlink()
@@ -841,47 +862,83 @@ def download_update(download_url, asset_name, expected_size=0, progress_cb=None,
     errors = []
     used_mirror = ""
     success = False
-    for mirror_name, cand_url in ordered:
-        if cancel_event is not None and cancel_event.is_set():
-            return False, "已取消下载", "", ""
-        try:
-            _download_via_curl(
-                cand_url, tmp_path, mirror_name,
-                expected_size=expected_size,
-                progress_cb=progress_cb,
-                status_cb=status_cb,
-                cancel_event=cancel_event,
-            )
-            _verify_downloaded_exe(tmp_path, expected_size=expected_size, expected_sha256=expected_sha256)
-            os.replace(str(tmp_path), str(staged_path))
-            used_mirror = mirror_name
-            success = True
-            break
-        except _DownloadCancelled:
-            return False, "已取消下载", "", ""
-        except _IntegrityError as e:
-            errors.append("%s: %s" % (mirror_name, e))
+    if is_lanzou:
+        for attempt in range(1, 3):
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "已取消下载", "", ""
+            label = "蓝奏云高速直链" if attempt == 1 else "蓝奏云高速直链（重试）"
+            _emit_status(progress_cb, status_cb, 0, expected_size, 0.0, -1.0, "正在解析蓝奏云直链", "probing")
             try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
-        except Exception as e:
-            errors.append("%s: %s" % (mirror_name, e))
-            # 保留 .downloading 供下一条线路 -C - 断点续传；但若文件小于 1KB 且非 MZ（可能是错误 HTML），清理
+                direct_url = lanzou_update.resolve_file_url(download_url)
+                _download_via_curl(
+                    direct_url, tmp_path, label,
+                    expected_size=expected_size,
+                    progress_cb=progress_cb,
+                    status_cb=status_cb,
+                    cancel_event=cancel_event,
+                    referer=download_url,
+                    user_agent=lanzou_update.USER_AGENT,
+                )
+                _verify_downloaded_exe(tmp_path, expected_size=verify_size, expected_sha256=expected_sha256)
+                os.replace(str(tmp_path), str(staged_path))
+                used_mirror = label
+                success = True
+                break
+            except _DownloadCancelled:
+                return False, "已取消下载", "", ""
+            except _IntegrityError as e:
+                errors.append("%s: %s" % (label, e))
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+            except Exception as e:
+                errors.append("%s: %s" % (label, e))
+        ordered_count = 2
+    else:
+        ordered_count = len(ordered)
+        for mirror_name, cand_url in ordered:
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "已取消下载", "", ""
             try:
-                if tmp_path.is_file():
-                    sz_now = tmp_path.stat().st_size
-                    if 0 < sz_now < 4096:
-                        with open(tmp_path, "rb") as f:
-                            if f.read(2) != b"MZ":
-                                tmp_path.unlink()
-            except OSError:
-                pass
+                _download_via_curl(
+                    cand_url, tmp_path, mirror_name,
+                    expected_size=expected_size,
+                    progress_cb=progress_cb,
+                    status_cb=status_cb,
+                    cancel_event=cancel_event,
+                )
+                _verify_downloaded_exe(tmp_path, expected_size=verify_size, expected_sha256=expected_sha256)
+                os.replace(str(tmp_path), str(staged_path))
+                used_mirror = mirror_name
+                success = True
+                break
+            except _DownloadCancelled:
+                return False, "已取消下载", "", ""
+            except _IntegrityError as e:
+                errors.append("%s: %s" % (mirror_name, e))
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+            except Exception as e:
+                errors.append("%s: %s" % (mirror_name, e))
+                # 保留 .downloading 供下一条线路 -C - 断点续传；但若文件小于 1KB 且非 MZ（可能是错误 HTML），清理
+                try:
+                    if tmp_path.is_file():
+                        sz_now = tmp_path.stat().st_size
+                        if 0 < sz_now < 4096:
+                            with open(tmp_path, "rb") as f:
+                                if f.read(2) != b"MZ":
+                                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     if not success:
         detail = "；".join(errors[-2:]) if errors else "所有下载线路均失败"
-        return False, "下载失败（已尝试 %d 条线路）：%s" % (len(ordered), detail), "", ""
+        return False, "下载失败（已尝试 %d 条线路）：%s" % (ordered_count, detail), "", ""
 
     final_sz = staged_path.stat().st_size if staged_path.is_file() else expected_size
     script_path = ""

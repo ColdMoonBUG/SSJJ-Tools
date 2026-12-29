@@ -16,7 +16,10 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "toolbox"))
+for _p in (ROOT / "toolbox", ROOT / "services" / "engine"):
+    _s = str(_p)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
 import quick_login  # noqa: E402
 
 

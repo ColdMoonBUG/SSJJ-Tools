@@ -34,16 +34,33 @@ __pycache__/
 
 # ---- 本机账号 / 个人配置 / 私钥：绝不上传 ----
 ssjj-tool/quick_login.json
+ssjj-tool/toolbox/ptlogin_cookie_*.lwp
+ssjj-tool/toolbox/local-client-start-*.json
+ssjj-tool/ptlogin_cookie_*.lwp
+ssjj-tool/local-client-start-*.json
 ssjj-tool/toolbox_settings.json
 ssjj-tool/risk_config.json
 ssjj-tool/risk_config.*.json
 ssjj-tool/risk_exit_*.txt
 ssjj-tool/risk_https_seen.json
 ssjj-tool/upstream.json
+ssjj-tool/toolbox/observer_profile.json
+ssjj-tool/toolbox/skin_catalog_live.json
+ssjj-tool/versions/
+ssjj-tool/installer/assets/
+ssjj-tool/installer/dist/
+ssjj-tool/installer/work*/
+ssjj-tool/tools/lanzou_cookies.json
+lanzou_cookies.json
+.release-v1.2.6
 
 # ---- 外部数据 / 反编译中间产物 ----
 _analysis/
+_archive/
 .workbuddy/
+.workbuddy-ai/
+.pytest_cache/
+dist/
 *.dmp
 *.pyc
 *.log

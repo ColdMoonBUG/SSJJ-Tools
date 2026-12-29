@@ -313,7 +313,7 @@ class MainWindow(QWidget):
                 tools_page.apply_update_info(info)
             from PySide6.QtWidgets import QMessageBox
             latest = info.get("latest") or info.get("tag") or "新版本"
-            src_name = "蓝奏云备用" if info.get("source") == "lanzou" else "GitHub 国内加速"
+            src_name = "蓝奏云直链" if info.get("source") == "lanzou" else "GitHub 国内加速"
             box = QMessageBox(self)
             box.setWindowTitle("发现新版本 v%s" % latest)
             box.setText("检测到新版本 v%s（当前 v%s，来源：%s）。是否立即热更新？" % (latest, backend.app_version(), src_name))

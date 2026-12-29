@@ -100,7 +100,9 @@ class HotUpdateDialog(QDialog):
         self._finished = False
         self._script_path = ""
         ver = self._info.get("latest") or self._info.get("tag") or "最新版"
-        self.setWindowTitle("热更新至 v%s（GitHub 国内加速）" % ver)
+        src = str(self._info.get("source") or "")
+        src_title = "蓝奏云高速直链" if src == "lanzou" else "GitHub 国内加速"
+        self.setWindowTitle("热更新至 v%s（%s）" % (ver, src_title))
         self.setModal(True)
         self.resize(500, 210)
 
@@ -119,7 +121,12 @@ class HotUpdateDialog(QDialog):
         self.bar.setMinimumHeight(20)
         lay.addWidget(self.bar)
 
-        self.lb_detail = dim("正在并发测速中国大陆专属加速线路（gh-proxy.org / gh.catmak.name / hk.gh-proxy.org / gh-proxy.com）…", small=True)
+        hint = (
+            "正在实时解析蓝奏云直链并准备断点续传下载…"
+            if src == "lanzou"
+            else "正在并发测速中国大陆专属加速线路（gh-proxy.org / gh.catmak.name / hk.gh-proxy.org / gh-proxy.com）…"
+        )
+        self.lb_detail = dim(hint, small=True)
         self.lb_detail.setWordWrap(True)
         lay.addWidget(self.lb_detail)
 
@@ -140,10 +147,11 @@ class HotUpdateDialog(QDialog):
 
     def _run_download(self):
         info = self._info
-        url = str(info.get("download_url") or info.get("asset_url") or "")
+        url = str(info.get("download_url") or info.get("asset_url") or info.get("file_share_url") or "")
         name = str(info.get("asset_name") or "生死狙击工具箱.exe")
         size = int(info.get("asset_size") or 0)
         sha = str(info.get("asset_sha256") or "")
+        src = str(info.get("source") or "")
         try:
             ok, msg, saved, script = backend.download_update(
                 url, name,
@@ -151,6 +159,7 @@ class HotUpdateDialog(QDialog):
                 expected_sha256=sha,
                 cancel_event=self._cancel,
                 status_cb=lambda payload: self._status_sig.emit(dict(payload)),
+                source=src,
             )
             self._done_sig.emit(bool(ok), str(msg), str(saved), str(script))
         except Exception as exc:
@@ -165,7 +174,10 @@ class HotUpdateDialog(QDialog):
         speed = float(s.get("speed") or 0) / 1048576.0
         eta = float(s.get("eta") if s.get("eta") is not None else -1)
         if stage == "probing":
-            self.lb_title.setText("正在并发测速中国大陆专属加速线路…")
+            if "蓝奏云" in mirror:
+                self.lb_title.setText("正在解析蓝奏云高速直链…")
+            else:
+                self.lb_title.setText("正在并发测速中国大陆专属加速线路…")
             self.bar.setRange(0, 0)
             return
         if stage == "probed":
@@ -379,7 +391,7 @@ class SettingsPage(ScrollPage):
         sys_lay.addWidget(dcard)
 
         # ---------------- 4. 软件更新 & 诊断导出 & 常用目录
-        ucard = Card("软件更新与诊断", "GitHub 国内加速一键热更新（多镜像测速 + 断点续传 + 自动重启替换），保留蓝奏云备用", glyph="\uE895")
+        ucard = Card("软件更新与诊断", "默认走蓝奏云会员高速直链一键热更新（断点续传 + 自动重启替换），GitHub 自动兜底", glyph="\uE895")
         self.badge_upd = Badge("当前 v%s" % backend.app_version())
         ucard.add_header_widget(self.badge_upd)
 
@@ -393,7 +405,7 @@ class SettingsPage(ScrollPage):
         self.btn_hot_upd.clicked.connect(self._hot_update)
         self.btn_probe_mirrors = QPushButton("国内线路测速")
         self.btn_probe_mirrors.clicked.connect(self._probe_mirrors)
-        self.btn_open_upd = QPushButton("蓝奏云备用")
+        self.btn_open_upd = QPushButton("蓝奏云目录")
         self.btn_open_upd.clicked.connect(self._open_update)
         self.btn_export = QPushButton("导出脱敏诊断日志")
         self.btn_export.clicked.connect(self._export_diagnostics)
@@ -405,7 +417,8 @@ class SettingsPage(ScrollPage):
         ru.addStretch(1)
         ucard.add_layout(ru)
 
-        self.lb_upd_msg = dim("默认走 GitHub 国内加速镜像（gh-proxy.org / gh.catmak.name / hk.gh-proxy.org）一键热更新 · 备用蓝奏云提取码：%s" % FOLDER_PASSWORD, small=True)
+        _pwd_tip = (" · 提取码：%s" % FOLDER_PASSWORD) if FOLDER_PASSWORD else ""
+        self.lb_upd_msg = dim("默认走蓝奏云会员直链热更新（自动解析直链 + 断点续传），失败时自动兜底 GitHub%s" % _pwd_tip, small=True)
         self.lb_upd_msg.setWordWrap(True)
         ucard.add(self.lb_upd_msg)
 
@@ -589,16 +602,16 @@ class SettingsPage(ScrollPage):
                 st = drv.status()
             except Exception as exc:
                 return {"error": repr(exc)}
-            import subprocess
-            running = False
-            try:
-                r = subprocess.run(["sc.exe", "query", drv.SERVICE_NAME],
-                                   capture_output=True, text=True, encoding="gbk",
-                                   errors="replace", timeout=4, creationflags=0x08000000)
-                running = "RUNNING" in (r.stdout or "")
-            except Exception:
-                pass
-            st["running"] = running
+            if "running" not in st:
+                running = False
+                try:
+                    r = subprocess.run(["sc.exe", "query", drv.SERVICE_NAME],
+                                       capture_output=True, text=True, encoding="gbk",
+                                       errors="replace", timeout=4, creationflags=0x08000000)
+                    running = "RUNNING" in (r.stdout or "")
+                except Exception:
+                    pass
+                st["running"] = running
             return st
 
         def done(r):
@@ -609,15 +622,28 @@ class SettingsPage(ScrollPage):
                 return
             running = r.get("running")
             enabled = r.get("enabled")
+            env = r.get("environment") or {}
             self.badge_drv.setText("运行中" if running else ("已启用·未加载" if enabled else "已关闭"))
             self.badge_drv.state("ok" if running else "warn")
+            env_txt = ""
+            env = r.get("environment") or {}
+            if env:
+                sb = "开" if env.get("secure_boot") else ("关" if env.get("secure_boot") is False else "未知")
+                vbs = "开" if env.get("vbs_policy") else ("关" if env.get("vbs_policy") is False else "未知")
+                adm = "是" if env.get("elevated") else ("否" if env.get("elevated") is False else "未知")
+                env_txt = "\n环境：管理员=%s · Secure Boot=%s · VBS=%s" % (adm, sb, vbs)
+                if running is False and (env.get("secure_boot") or env.get("vbs_policy")):
+                    env_txt += "\n提示：系统代码完整性保护会拦截未签名驱动，工具箱已自动降级运行"
+            drv_path = str(r.get("deployed_path") or "-")
+            if not drv_path.isascii():
+                drv_path += "（路径含中文，建议设置 SSJJ_DRIVER_DIR 为纯英文目录）"
             self.lb_drv.setText(
-                "开关：%s　运行：%s\n驱动文件：%s（%s）\n服务名：%s"
+                "开关：%s　运行：%s\n驱动文件：%s（%s）\n服务名：%s%s"
                 % ("开" if enabled else "关",
                    "运行中" if running else "未运行",
-                   r.get("deployed_path", "-"),
+                   drv_path,
                    ("已部署" if r.get("deployed") else "未部署"),
-                   "DsmFxHost"))
+                   "DsmFxHost", env_txt))
 
         self.app.run(job, on_done=done)
 
@@ -662,14 +688,14 @@ class SettingsPage(ScrollPage):
             self.btn_hot_upd.setEnabled(False)
         elif info.get("has_update"):
             self.badge_upd.set_state("有新版 v%s" % (info.get("latest") or ""), "warn")
-            has_dl = bool(info.get("download_url") or info.get("asset_url")) and info.get("source") != "lanzou"
+            has_dl = bool(info.get("download_url") or info.get("asset_url") or info.get("file_share_url"))
             self.btn_hot_upd.setEnabled(has_dl)
         else:
             self.badge_upd.set_state("已是最新", "ok")
             self.btn_hot_upd.setEnabled(False)
 
     def _check_update(self):
-        self.lb_upd_msg.setText("正在通过 GitHub 国内加速镜像检查更新…")
+        self.lb_upd_msg.setText("正在通过蓝奏云会员直链检查更新…")
         self.btn_check_upd.setEnabled(False)
 
         def job(_w):
@@ -679,11 +705,11 @@ class SettingsPage(ScrollPage):
             self.btn_check_upd.setEnabled(True)
             if not isinstance(info, dict) or not info.get("ok"):
                 err = (info or {}).get("error") if isinstance(info, dict) else ""
-                self.lb_upd_msg.setText("检查更新失败（%s），可点击「蓝奏云备用」。" % (err or "网络超时"))
+                self.lb_upd_msg.setText("检查更新失败（%s），可点击「蓝奏云目录」。" % (err or "网络超时"))
                 self.apply_update_info(info)
                 return
             self.apply_update_info(info)
-            src_label = "蓝奏云备用" if info.get("source") == "lanzou" else "GitHub 国内加速"
+            src_label = "蓝奏云高速直链" if info.get("source") == "lanzou" else "GitHub 国内加速"
             if info.get("has_update"):
                 sz_mb = (int(info.get("asset_size") or 0) / 1048576.0)
                 sz_txt = (" · 约 %.1f MB" % sz_mb) if sz_mb > 0 else ""
@@ -724,11 +750,8 @@ class SettingsPage(ScrollPage):
 
     def _hot_update(self):
         info = self._latest_info
-        if not isinstance(info, dict) or not (info.get("download_url") or info.get("asset_url")):
+        if not isinstance(info, dict) or not (info.get("download_url") or info.get("asset_url") or info.get("file_share_url")):
             self.lb_upd_msg.setText("请先点击「检查更新」获取新版下载地址。")
-            return
-        if info.get("source") == "lanzou":
-            self._open_update()
             return
         dlg = HotUpdateDialog(info, self)
         dlg.exec()

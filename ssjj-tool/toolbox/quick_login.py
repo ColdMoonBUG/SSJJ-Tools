@@ -29,6 +29,8 @@ DATA = boot.bootstrap()
 import ssjj_paths as P
 
 CONFIG_PATH = Path(DATA) / "quick_login.json"
+OBSERVER_CONFIG_PATH = Path(DATA) / "observer_profile.json"
+COOKIE_CACHE_PATH = Path(DATA) / "quick_login_cookies.json"
 
 UA = ("Mozilla/5.0 (Windows NT 6.1; Win64; x64; rv:56.0) Gecko/20100101 "
       "Firefox/56.0 BrowserDefine Wooduan/SSJJ1")
@@ -156,6 +158,103 @@ def save_profile(username, password, server_name, remember=True):
     return True, "已保存账号配置（%s · %s）" % (username or "未填账号", server_name)
 
 
+def load_observer_profile():
+    """读取聊天观察小号配置（与主账号档案分开保存，支持多小号轮询池与远程接收端配置）。"""
+    default = {
+        "username": "",
+        "password": "",
+        "server": "联通二区",
+        "sid": 5,
+        "chatToGame": False,
+        "relayPort": 8765,
+        "members": {},
+        "accounts": [],
+        "remoteUrl": "",
+        "remoteToken": "",
+    }
+    if not OBSERVER_CONFIG_PATH.is_file():
+        return default
+    try:
+        d = json.loads(OBSERVER_CONFIG_PATH.read_text(encoding="utf-8"))
+        srv = d.get("server") or "联通二区"
+        sid = int(d.get("sid") or SERVER_BY_NAME.get(srv, 5))
+        if sid not in SERVER_BY_SID:
+            sid = SERVER_BY_NAME.get(srv, 5)
+        srv = SERVER_BY_SID.get(sid, srv)
+        members = d.get("members")
+        if not isinstance(members, dict):
+            members = {}
+        accounts = []
+        for item in (d.get("accounts") if isinstance(d.get("accounts"), list) else []):
+            if not isinstance(item, dict):
+                continue
+            u = str(item.get("username") or "").strip()
+            p = _dpapi_unprotect(item.get("password_enc") or "") or str(item.get("password") or "")
+            if u and p:
+                accounts.append({"username": u, "password": p})
+        primary_user = str(d.get("username") or "").strip()
+        primary_pwd = _dpapi_unprotect(d.get("password_enc") or "")
+        if primary_user and primary_pwd and not any(a["username"] == primary_user for a in accounts):
+            accounts.insert(0, {"username": primary_user, "password": primary_pwd})
+        if not primary_user and accounts:
+            primary_user = accounts[0]["username"]
+            primary_pwd = accounts[0]["password"]
+        return {
+            "username": primary_user,
+            "password": primary_pwd,
+            "server": srv,
+            "sid": sid,
+            "chatToGame": bool(d.get("chatToGame", False)),
+            "relayPort": int(d.get("relayPort") or 8765),
+            "members": {str(k): str(v) for k, v in members.items() if str(k).strip() and str(v).strip()},
+            "accounts": accounts,
+            "remoteUrl": str(d.get("remoteUrl") or "").strip(),
+            "remoteToken": str(d.get("remoteToken") or "").strip(),
+        }
+    except Exception:
+        return default
+
+
+def save_observer_profile(username, password, server_name, *, chat_to_game=False,
+                          relay_port=8765, members=None, accounts=None,
+                          remote_url="", remote_token=""):
+    """加密保存观察小号（支持多小号池）、中继端口、成员令牌及远程接收端地址。"""
+    username = (username or "").strip()
+    sid = SERVER_BY_NAME.get(server_name, 5)
+    server_name = SERVER_BY_SID.get(sid, "联通二区")
+    norm_accounts = []
+    seen_users = set()
+    if username and password:
+        seen_users.add(username)
+        norm_accounts.append({"username": username, "password_enc": _dpapi_protect(password)})
+    for item in (accounts if isinstance(accounts, list) else []):
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("username") or "").strip()
+        p = str(item.get("password") or "")
+        if u and p and u not in seen_users:
+            seen_users.add(u)
+            norm_accounts.append({"username": u, "password_enc": _dpapi_protect(p)})
+    if not username and norm_accounts:
+        username = norm_accounts[0]["username"]
+        password = _dpapi_unprotect(norm_accounts[0]["password_enc"])
+    payload = {
+        "username": username,
+        "password_enc": _dpapi_protect(password) if password else "",
+        "server": server_name,
+        "sid": sid,
+        "chatToGame": bool(chat_to_game),
+        "relayPort": max(1, min(65535, int(relay_port or 8765))),
+        "members": members if isinstance(members, dict) else {},
+        "accounts": norm_accounts,
+        "remoteUrl": str(remote_url or "").strip(),
+        "remoteToken": str(remote_token or "").strip(),
+    }
+    OBSERVER_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OBSERVER_CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return True, "已保存小号配置（%s · %s）" % (username or "未填账号", server_name)
+
+
 # ---------------------------------------------------------------- 登录与拉起微端
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -207,20 +306,87 @@ def find_microclient_exe():
     return None
 
 
-def _build_opener():
+def _build_opener(no_redirect=False):
     cj = http.cookiejar.CookieJar()
-    ctx = ssl.create_default_context()
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPCookieProcessor(cj),
-        urllib.request.HTTPSHandler(context=ctx),
-        _NoRedirect(),
-    )
+    handlers = [urllib.request.HTTPCookieProcessor(cj)]
+    if no_redirect:
+        handlers.append(_NoRedirect())
+    opener = urllib.request.build_opener(*handlers)
     return opener, cj
 
 
-def get_login_url(username, password, sid, emit=None):
+def _cookie_cache_file(username):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (username or "").strip().lower()) or "default"
+    return Path(DATA) / ("ptlogin_cookie_%s.lwp" % safe)
+
+
+def _try_play_url_with_cj(cj, sid, srv_name):
+    no_redir = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(cj),
+        _NoRedirect(),
+    )
+    play_url = (
+        "https://my.4399.com/yxssjj/play-sid-%d-site-2_11-ref-wd-channel-my-randsj-%s"
+        % (sid, random.random())
+    )
+    req2 = urllib.request.Request(
+        play_url,
+        headers={"Referer": "https://my.4399.com/yxssjj/wd"},
+    )
+    loc = None
+    try:
+        r2 = no_redir.open(req2, timeout=20)
+        loc = r2.headers.get("Location")
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            loc = e.headers.get("Location")
+        else:
+            return False, "选区接口返回 HTTP %d" % e.code
+    except Exception as e:
+        return False, "获取区服入口失败：%r" % (e,)
+
+    if not loc or "login.php" not in loc:
+        return False, "未能获取【%s】的登录入口（可能该区服维护中或无访问权限）" % srv_name
+    return True, loc
+
+
+def fetch_ptlogin_captcha(username):
+    """按需向 4399 ptlogin 申请一张对应账号的图形验证码图片（供用户在界面内手动输入，绝不打开裸 captcha.do）。"""
+    import time as _time
+
+    username = (username or "").strip()
+    frame_url = "https://ptlogin.4399.com/ptlogin/loginFrame.do?v=1&appId=www_home&bizId=2100001792"
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    captcha_id = ""
+    try:
+        verify_url = (
+            "https://ptlogin.4399.com/ptlogin/verify.do?username=%s&appId=www_home&t=%d&inputWidth=iptw2"
+            % (urllib.parse.quote(username), int(_time.time() * 1000))
+        )
+        v_txt = opener.open(
+            urllib.request.Request(verify_url, headers={"Referer": frame_url}), timeout=10
+        ).read().decode("utf-8", "replace").strip()
+        m_cid = re.search(r"captchaId=([^'\"&\s>]+)", v_txt)
+        if m_cid:
+            captcha_id = m_cid.group(1)
+    except Exception:
+        pass
+    if not captcha_id:
+        captcha_id = "captchaReq%x" % random.getrandbits(60)
+    img_url = "https://ptlogin.4399.com/ptlogin/captcha.do?captchaId=%s" % urllib.parse.quote(captcha_id)
+    img_bytes = opener.open(
+        urllib.request.Request(img_url, headers={"Referer": frame_url}), timeout=10
+    ).read()
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    return {"sessionId": captcha_id, "imageDataUrl": "data:image/png;base64," + b64}
+
+
+def get_login_url(username, password, sid, emit=None, captcha_code="", captcha_session=""):
     """执行 4399 官方认证并获取指定区服的一次性免登跳转 URL。
 
+    优先复用本机缓存的 4399 Uauth 会话 Cookie 直取 login.php（零 ptlogin 风控）；
+    仅在无缓存或会话过期时才请求 ptlogin/login.do 重新签发并持久化。
     返回 (ok, url_or_err_msg, need_captcha)
     """
     username = (username or "").strip()
@@ -228,11 +394,42 @@ def get_login_url(username, password, sid, emit=None):
         return False, "请先填写 4399 账号和密码", False
     sid = int(sid)
     srv_name = SERVER_BY_SID.get(sid, "区服 %d" % sid)
+
+    cookie_file = _cookie_cache_file(username)
+    if not captcha_code and cookie_file.is_file():
+        try:
+            cached_cj = http.cookiejar.LWPCookieJar(str(cookie_file))
+            cached_cj.load(ignore_discard=True, ignore_expires=False)
+            if "Uauth" in {c.name for c in cached_cj}:
+                ok_cached, loc_cached = _try_play_url_with_cj(cached_cj, sid, srv_name)
+                if ok_cached:
+                    if emit:
+                        emit("已复用 4399 会话获取【%s】入口链接…" % srv_name)
+                    return True, loc_cached, False
+        except Exception:
+            pass
+
     if emit:
         emit("正在登录 4399 账号 %s…" % username)
 
-    opener, cj = _build_opener()
-    form = urllib.parse.urlencode({
+    cj = http.cookiejar.LWPCookieJar(str(cookie_file))
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    frame_url = "https://ptlogin.4399.com/ptlogin/loginFrame.do?v=1&appId=www_home&bizId=2100001792"
+    session_id = (captcha_session or "").strip()
+    if not session_id:
+        try:
+            frame_html = opener.open(
+                urllib.request.Request(frame_url), timeout=15
+            ).read().decode("utf-8", "replace")
+            m_sid = re.search(
+                r"name=['\"]sessionId['\"][^>]*value=['\"]([^'\"]*)['\"]", frame_html
+            )
+            if m_sid:
+                session_id = m_sid.group(1)
+        except Exception:
+            pass
+
+    form_fields = {
         "loginFrom": "uframe",
         "postLoginHandler": "default",
         "layoutSelfAdapting": "true",
@@ -241,29 +438,22 @@ def get_login_url(username, password, sid, emit=None):
         "layout": "vertical",
         "bizId": "2100001792",
         "appId": "www_home",
-        "gameId": "",
-        "css": "",
-        "redirectUrl": "",
-        "sessionId": "",
-        "mainDivId": "popup_login_div",
-        "includeFcmInfo": "false",
         "level": "8",
         "regLevel": "8",
-        "userIdTip": "请输入4399用户名",
         "username": username,
         "password": password,
         "autoLogin": "true",
-    }).encode("utf-8")
+    }
+    if session_id:
+        form_fields["sessionId"] = session_id
+    if captcha_code:
+        form_fields["inputCaptcha"] = str(captcha_code).strip()
+    form = urllib.parse.urlencode(form_fields).encode("utf-8")
 
     req = urllib.request.Request(
         "https://ptlogin.4399.com/ptlogin/login.do?v=1",
         data=form,
-        headers={
-            "User-Agent": UA,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": "https://ptlogin.4399.com/ptlogin/loginFrame.do?v=1&appId=www_home",
-        },
-        method="POST",
+        headers={"Referer": frame_url},
     )
     try:
         resp = opener.open(req, timeout=20)
@@ -275,48 +465,38 @@ def get_login_url(username, password, sid, emit=None):
 
     cnames = {c.name for c in cj}
     if "Uauth" not in cnames:
-        # 优先提取 4399 返回的具体错误信息（如密码错误、账号不存在、验证码提示等）
+        if "请稍后再试" in body:
+            return False, "4399 登录过于频繁触发短时限流（请稍候 30~60 秒后再试）", False
+        m_cb = re.search(r"__errorCallback\(\s*['\"]([^'\"]+)['\"]", body)
         m_err = re.search(r"loginErrorMsg\s*=\s*['\"]([^'\"]+)", body)
-        err_txt = m_err.group(1).strip() if m_err else ""
-        need_cap = (
+        err_txt = (m_cb.group(1).strip() if m_cb else "") or (m_err.group(1).strip() if m_err else "")
+        # 注意：4399 loginFrame 失败回包只要不是密码/账号明确报错，只有真正出现验证码错误提示时才判定为需要图形验证码
+        explicit_non_captcha = any(
+            kw in err_txt for kw in ("密码错误", "账号不存在", "不存在", "封号", "冻结", "请稍后")
+        )
+        need_cap = (not explicit_non_captcha) and (
             ("验证码" in err_txt)
-            or ("captcha.do" in body)
-            or ("inputCaptcha" in body and "none" not in body[max(0, body.find("inputCaptcha") - 80):body.find("inputCaptcha") + 80].lower())
+            or ("id='captcha'" in body and not err_txt)
+            or ('id="captcha"' in body and not err_txt)
         )
         if need_cap:
-            return False, "4399 要求完成图形验证码，已为你打开官方登录器，请手动登录后再试", True
+            msg = err_txt or "4399 当前要求完成一次图形验证码验证"
+            return False, msg, True
         if err_txt:
             return False, "登录失败：%s" % err_txt, False
         return False, "4399 登录未通过，请检查账号或密码是否正确", False
 
+    try:
+        cookie_file.parent.mkdir(parents=True, exist_ok=True)
+        cj.save(ignore_discard=True, ignore_expires=False)
+    except Exception:
+        pass
+
     if emit:
         emit("认证成功，正在获取【%s】入口链接…" % srv_name)
 
-    play_url = ("https://my.4399.com/yxssjj/play-sid-%d-site-2_11-ref-wd-channel-my-randsj-%s"
-                % (sid, random.random()))
-    req2 = urllib.request.Request(
-        play_url,
-        headers={
-            "User-Agent": UA,
-            "Referer": "https://my.4399.com/yxssjj/wd",
-        },
-    )
-    loc = None
-    try:
-        r2 = opener.open(req2, timeout=20)
-        loc = r2.headers.get("Location")
-    except urllib.error.HTTPError as e:
-        if e.code in (301, 302, 303, 307, 308):
-            loc = e.headers.get("Location")
-        else:
-            return False, "选区接口返回 HTTP %d" % e.code, False
-    except Exception as e:
-        return False, "获取区服入口失败：%r" % (e,), False
-
-    if not loc or "login.php" not in loc:
-        return False, "未能获取【%s】的登录入口（可能该区服维护中或无访问权限）" % srv_name, False
-
-    return True, loc, False
+    ok_loc, loc_or_err = _try_play_url_with_cj(cj, sid, srv_name)
+    return ok_loc, loc_or_err, False
 
 
 WM_CLOSE = 0x0010

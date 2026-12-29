@@ -192,7 +192,11 @@ class StreamerPage(ScrollPage):
                 cb.blockSignals(False)
             self._refresh_chat_mute_ui(cfg=d["mute_cfg"], recent=d["recent"])
 
-        self.app.run(job, on_done=done, quiet=True)
+        run_fn = getattr(self.app, "run", None)
+        if callable(run_fn):
+            run_fn(job, on_done=done, quiet=True)
+        else:
+            done(job(None))
 
     def _save_streamer(self):
         enabled = self.chk_enabled.isChecked()
